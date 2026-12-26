@@ -1,0 +1,16 @@
+[package]
+name = "praxis-client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"], optional = true }
+jsonrpsee = { version = "0.26", features = ["async-client", "jsonrpsee-types"] }
+schemars = "1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["rt", "time", "net", "io-util", "process"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros"] }

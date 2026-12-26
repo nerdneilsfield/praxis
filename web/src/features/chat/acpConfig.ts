@@ -1,4 +1,4 @@
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 
 export interface AcpConfigChoice {
   value: string;

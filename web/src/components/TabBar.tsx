@@ -21,7 +21,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { rpc } from "../rpc/client";
+import { rpc } from "../rpc/connection";
 import type { SessionSummary, TerminalInfo } from "../rpc/types.generated";
 import { copyText } from "../utils/clipboard";
 import {

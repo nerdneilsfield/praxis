@@ -1,8 +1,6 @@
-use crate::{
-    Result,
-    config::{Log, LogRotation},
-};
+use crate::Result;
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
@@ -21,6 +19,110 @@ use tracing_appender::{
     rolling::{RollingFileAppender, Rotation},
 };
 use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+
+/// How Praxis rotates log files, set by the user.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogRotation {
+    #[default]
+    Daily,
+    Hourly,
+    Never,
+}
+
+impl LogRotation {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Hourly => "hourly",
+            Self::Never => "never",
+        }
+    }
+}
+
+/// How Praxis emits diagnostic logs, set by the user.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Log {
+    /// Minimum level for the log file (`off`, `error`, `warn`, `info`, `debug`,
+    /// `trace`) or an `EnvFilter` directive.
+    pub file_level: String,
+    /// Minimum level for `stderr`; `None` lets the run mode pick (`warn` for
+    /// daemon/proxy/acp, `off` for TUI and CLI commands).
+    pub stderr_level: Option<String>,
+    /// Minimum level for `stdout` (defaults to `off`).
+    pub stdout_level: String,
+    /// Optional path to write rotated logs to (supports `~` and env vars).
+    /// Defaults to `<state_dir>/logs/praxis.log`.
+    pub file: Option<PathBuf>,
+    /// How log files rotate (`daily`, `hourly`, `never`).
+    pub rotation: LogRotation,
+    /// Number of rotated log files to keep (`0` disables pruning).
+    pub max_files: usize,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            file_level: "warn".into(),
+            stderr_level: None,
+            stdout_level: "off".into(),
+            file: None,
+            rotation: LogRotation::Daily,
+            max_files: 7,
+        }
+    }
+}
+
+/// Environment overrides that take precedence over the `[log]` section.
+#[derive(Clone, Debug, Default)]
+pub struct LogEnv {
+    pub file_level: Option<String>,
+    pub log: Option<String>,
+    pub rust_log: Option<String>,
+    pub file: Option<String>,
+    pub stderr: Option<String>,
+    pub stdout: Option<String>,
+}
+
+impl LogEnv {
+    /// The process environment's log overrides.
+    pub fn from_process() -> Self {
+        Self {
+            file_level: non_empty_env("PRAXIS_LOG_FILE_LEVEL"),
+            log: non_empty_env("PRAXIS_LOG"),
+            rust_log: non_empty_env("RUST_LOG"),
+            file: non_empty_env("PRAXIS_LOG_FILE"),
+            stderr: non_empty_env("PRAXIS_LOG_STDERR"),
+            stdout: non_empty_env("PRAXIS_LOG_STDOUT"),
+        }
+    }
+}
+
+/// How the configured log sources are reported.
+#[derive(Clone, Copy, Debug)]
+pub struct LogSources<'a> {
+    pub file_level: &'a str,
+    pub stderr_level: &'a str,
+    pub stdout_level: &'a str,
+    pub file: &'a str,
+}
+
+/// The log parameters resolved once from the file and the environment.
+#[derive(Clone, Debug)]
+pub struct ResolvedLog {
+    pub file_level: String,
+    pub file_level_source: String,
+    pub stderr_level: Option<String>,
+    pub stderr_level_source: String,
+    pub stderr_configured: bool,
+    pub stdout_level: String,
+    pub stdout_level_source: String,
+    pub file: Option<PathBuf>,
+    pub file_source: String,
+    pub rotation: LogRotation,
+    pub max_files: usize,
+}
 
 #[derive(Clone, Debug)]
 pub struct ActiveLogConfig {
@@ -417,6 +519,87 @@ pub fn resolve_file_from<'a>(
     Ok((None, "default"))
 }
 
+/// Resolve the log levels and output target once, with the environment
+/// taking precedence over the `[log]` section. Callers validate the returned
+/// filters and report the source they came from.
+impl Log {
+    pub fn resolve(&self, env: &LogEnv, sources: LogSources<'_>) -> Result<ResolvedLog> {
+        let (file_level, file_level_source) = resolve_file_level_from(
+            env.file_level.as_deref(),
+            env.log.as_deref(),
+            env.rust_log.as_deref(),
+            &self.file_level,
+            sources.file_level,
+        );
+        let (stderr_level, stderr_level_source, stderr_configured) = match env
+            .stderr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(level) => (Some(level.to_owned()), "PRAXIS_LOG_STDERR".to_owned(), true),
+            None => match self.stderr_level.as_deref() {
+                Some(level) => (
+                    Some(level.trim().to_owned()),
+                    sources.stderr_level.to_owned(),
+                    true,
+                ),
+                None => (None, "default".to_owned(), false),
+            },
+        };
+        let (stdout_level, stdout_level_source) = resolve_stream_level_from(
+            env.stdout.as_deref(),
+            "PRAXIS_LOG_STDOUT",
+            Some(&self.stdout_level),
+            sources.stdout_level,
+            "off",
+        );
+        let (file, file_source) =
+            resolve_file_from(env.file.as_deref(), self.file.as_deref(), sources.file)?;
+        Ok(ResolvedLog {
+            file_level,
+            file_level_source: file_level_source.to_owned(),
+            stderr_level,
+            stderr_level_source,
+            stderr_configured,
+            stdout_level,
+            stdout_level_source: stdout_level_source.to_owned(),
+            file,
+            file_source: file_source.to_owned(),
+            rotation: self.rotation,
+            max_files: self.max_files,
+        })
+    }
+}
+
+/// Bridge output stays outside the tracing pipeline; keep one backup when the
+/// file grows past the cap, so a restart does not append forever.
+pub const MAX_BRIDGE_LOG_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn rotate_bridge_log(log_path: &Path) {
+    let Ok(meta) = fs::metadata(log_path) else {
+        return;
+    };
+    if meta.len() < MAX_BRIDGE_LOG_BYTES {
+        return;
+    }
+    let mut backup = log_path.as_os_str().to_os_string();
+    backup.push(".1");
+    if let Err(error) = fs::rename(log_path, &backup) {
+        tracing::warn!(
+            path = %log_path.display(),
+            error = %error,
+            "failed to rotate oversized bridge log"
+        );
+    } else {
+        tracing::info!(
+            path = %log_path.display(),
+            bytes = meta.len(),
+            "rotated oversized bridge log"
+        );
+    }
+}
+
 fn non_empty_env(name: &str) -> Option<String> {
     env::var(name).ok().filter(|s| !s.trim().is_empty())
 }
@@ -515,46 +698,31 @@ fn init_inner(
     default_stderr_level: &str,
     allow_stdout: bool,
 ) -> Result<()> {
-    let praxis_file_level = non_empty_env("PRAXIS_LOG_FILE_LEVEL");
-    let praxis_log = non_empty_env("PRAXIS_LOG");
-    let rust_log = non_empty_env("RUST_LOG");
-    let (file_level, _) = resolve_file_level_from(
-        praxis_file_level.as_deref(),
-        praxis_log.as_deref(),
-        rust_log.as_deref(),
-        &log.file_level,
-        "config",
-    );
+    let env = LogEnv::from_process();
+    let resolved = log.resolve(
+        &env,
+        LogSources {
+            file_level: "config",
+            stderr_level: "config",
+            stdout_level: "config",
+            file: "config",
+        },
+    )?;
+    let file_level = resolved.file_level;
     let file_filter = parse_optional_filter(&file_level)?;
 
-    let praxis_stderr = non_empty_env("PRAXIS_LOG_STDERR");
-    let (stderr_level, _) = resolve_stream_level_from(
-        praxis_stderr.as_deref(),
-        "PRAXIS_LOG_STDERR",
-        log.stderr_level.as_deref(),
-        "config",
-        default_stderr_level,
-    );
+    let stderr_level = resolved
+        .stderr_level
+        .unwrap_or_else(|| default_stderr_level.to_owned());
     let stderr_filter = parse_optional_filter(&stderr_level)?;
 
     let (stdout_level, stdout_filter) = if allow_stdout {
-        let praxis_stdout = non_empty_env("PRAXIS_LOG_STDOUT");
-        let (level, _) = resolve_stream_level_from(
-            praxis_stdout.as_deref(),
-            "PRAXIS_LOG_STDOUT",
-            Some(&log.stdout_level),
-            "config",
-            "off",
-        );
-        let filter = parse_optional_filter(&level)?;
-        (level, filter)
+        let filter = parse_optional_filter(&resolved.stdout_level)?;
+        (resolved.stdout_level, filter)
     } else {
         ("off".to_owned(), None)
     };
-
-    let praxis_log_file = non_empty_env("PRAXIS_LOG_FILE");
-    let (explicit_file, _) =
-        resolve_file_from(praxis_log_file.as_deref(), log.file.as_deref(), "config")?;
+    let explicit_file = resolved.file;
     let pid = std::process::id();
 
     let (appender_and_path, active_file) = match (&file_filter, explicit_file, default_file) {
@@ -1428,14 +1596,13 @@ pub fn resolve_target_files(
 #[cfg(test)]
 mod tests {
     use super::{
-        FollowFilterState, LogFilter, MAX_PENDING_CONT_LINES, build_file_appender,
+        FollowFilterState, LogFilter, LogRotation, MAX_PENDING_CONT_LINES, build_file_appender,
         counter_directive_for, counter_filter_for, filter_lines_by_level,
         filter_lines_by_level_stateful, filter_lines_stateful, list_log_files, parse_filter,
         parse_line_header, parse_time_bound_at, read_tail_lines, read_tail_lines_filtered,
         read_tail_lines_with_state, redact_secrets, resolve_file_level_from,
         resolve_stream_level_from,
     };
-    use crate::config::LogRotation;
     use chrono::DateTime;
     use std::{borrow::Cow, fs, io::Write, time::SystemTime};
 

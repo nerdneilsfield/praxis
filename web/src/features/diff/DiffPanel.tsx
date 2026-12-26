@@ -21,7 +21,8 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { rpc, newClientMsgId } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
+import { newClientMsgId } from "../../rpc/client";
 import type { DiffScope, WorkspaceGitActionParams1 } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { DiffViewer } from "../../components/DiffViewer";
@@ -38,6 +39,8 @@ interface TurnDiffFile {
 }
 
 interface TurnDiffResult {
+  review_version?: number | null;
+  reviews?: Array<{ note: string; actor: { role: string; device?: string; user?: string; session?: string } }>;
   turns?: string[];
   complete?: boolean;
   missing?: string[];
@@ -282,6 +285,7 @@ export const DiffPanel: React.FC<{
 
   const turnDiff = (turnDiffRaw ?? null) as TurnDiffResult | null;
   const turnFiles = turnDiff?.files ?? [];
+  const [sendingReview, setSendingReview] = useState(false);
 
   const renderedTurnDiff = useMemo(() => {
     if (turnFiles.length === 0) return "";
@@ -1507,6 +1511,44 @@ export const DiffPanel: React.FC<{
                 );
               })}
             </div>
+          )}
+
+          {sessionId && turnDiff?.review_version != null && (
+            <section className="border-b border-[var(--border)] px-3 py-2 text-xs">
+              <div className="max-h-32 overflow-auto">
+                {turnDiff.reviews?.map(({ note, actor }, index) => (
+                  <p key={index} className="whitespace-pre-wrap break-words pb-1">
+                    <strong>{actor.user ?? actor.device ?? actor.session ?? actor.role}</strong> · {note}
+                  </p>
+                ))}
+              </div>
+              <form
+                key={`${sessionId}/${turnDiff.review_version}`}
+                className="flex items-center gap-2"
+                onSubmit={async (event) => {
+                  event.preventDefault();
+                  const form = event.currentTarget;
+                  const note = String(new FormData(form).get("note") ?? "").trim();
+                  if (!note || sendingReview || turnDiff.review_version == null) return;
+                  setSendingReview(true);
+                  try {
+                    await rpc.call("session/review", {
+                      session_id: sessionId, turn_id: fromTurn.trim(), version: turnDiff.review_version, note,
+                    });
+                    form.reset();
+                    await refetchTurn();
+                  } catch (error) {
+                    pushToast("warn", error instanceof Error ? error.message : String(error));
+                  } finally {
+                    setSendingReview(false);
+                  }
+                }}
+              >
+                <input name="note" aria-label="回合审阅意见" placeholder="对这个回合的改动留下意见" required
+                  disabled={sendingReview} className="min-w-0 flex-1 rounded border border-[var(--border)] bg-transparent p-2" />
+                <button type="submit" disabled={sendingReview} className="btn btn-sm">提交审阅</button>
+              </form>
+            </section>
           )}
 
           <div

@@ -184,6 +184,8 @@ pub enum Command {
     /// `/expand [n]`: the light view of the nth latest execution.
     Expand(usize),
     Diff(Option<String>),
+    /// `/turn-review <备注>`: leave a review note on the latest turn.
+    Review(String),
     Revert,
     /// `/name <名字>`
     Name(String),
@@ -966,6 +968,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/expand" => Ok(Command::Expand(arg.trim().parse().unwrap_or(1).max(1))),
         "/diff" if arg.starts_with("turn ") => Ok(Command::Query(Query::TurnDiff(arg[5..].into()))),
         "/diff" => Ok(Command::Diff((!arg.is_empty()).then(|| arg.to_owned()))),
+        "/turn-review" => Ok(Command::Review(text_arg("/turn-review <备注>")?)),
         "/revert" => bare(Command::Revert),
         "/usage" => bare(Command::Query(Query::Usage)),
         "/recap" if arg == "deep" => Ok(Command::Btw(BtwCommand::Ask(
@@ -1166,6 +1169,7 @@ impl Command {
                 | Command::Workspace { .. }
                 | Command::External(_)
                 | Command::Star(_)
+                | Command::Review(_)
         )
     }
 
@@ -1184,7 +1188,7 @@ impl Command {
                     | ControlOp::Pin(_)
                     | ControlOp::Unpin(_)
             ),
-            Self::Turn(_) | Self::Revert => false,
+            Self::Turn(_) | Self::Revert | Self::Review(_) => false,
             _ => true,
         }
     }
@@ -1489,6 +1493,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/diff",
         "查看相对 HEAD 的差异",
         "/diff [提交] · Tab 切换 HEAD、暂存、未暂存和未跟踪。\n/diff turn t1 [t2] [-- 路径] 查看回合净变化。",
+    ),
+    (
+        "/turn-review",
+        "为最近回合留下审阅备注 · <备注>",
+        "为当前会话最近回合留下审阅备注 · `/turn-review <备注>`。\n审阅记录绑定该回合已提交的工作区快照；没有工作区改动时无法记录。",
     ),
     (
         "/revert",
@@ -1856,6 +1865,7 @@ pub fn takes_argument(name: &str) -> bool {
             | "/source"
             | "/workspace"
             | "/external"
+            | "/turn-review"
             | "!sh"
             | "!py"
     )
@@ -2183,6 +2193,19 @@ mod tests {
         assert!(takes_argument("/source"));
         assert!(takes_argument("!sh"));
         assert!(takes_argument("!py"));
+    }
+
+    #[test]
+    fn review_command_requires_a_note() {
+        assert!(matches!(
+            parse("/turn-review 核对边界").unwrap(),
+            Command::Review(ref note) if note == "核对边界"
+        ));
+        assert!(parse("/turn-review").is_err());
+        assert!(parse("/turn-review   ").is_err());
+        assert!(takes_argument("/turn-review"));
+        assert!(parse("/turn-review 核对边界").unwrap().needs_daemon());
+        assert!(!parse("/turn-review 核对边界").unwrap().runs_during_turn());
     }
 
     #[test]

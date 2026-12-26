@@ -12,7 +12,7 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import { mintArtifactDownloadUrl } from "../../rpc/auth";
 import type { ScheduleKind } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
@@ -161,9 +161,13 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
     }
   };
 
-  const removeSchedule = async (id: string) => {
+  const removeSchedule = async (row: { id: string; created_by?: string | null; purpose?: string; version?: number }) => {
+    if (row.purpose === "quota_park" || row.created_by === "quota-park") {
+      pushToast("warn", "限流恢复任务不能作为普通计划移除");
+      return;
+    }
     try {
-      await rpc.call("schedule/remove", { id });
+      await rpc.call("schedule/remove", row.version === undefined ? { id: row.id } : { id: row.id, version: row.version });
       void refetchSchedules();
       void queryClient.invalidateQueries({ queryKey: ["schedules"] });
       pushToast("ok", "已删除定时任务");
@@ -174,7 +178,11 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
 
   const jobs = jobsData?.jobs ?? [];
   const artifacts = artifactsData?.artifacts ?? [];
-  const schedules = schedulesData?.schedules ?? [];
+  const schedules = (schedulesData?.schedules ?? []).filter(
+    (row) =>
+      (row as { purpose?: string }).purpose !== "quota_park" &&
+      row.created_by !== "quota-park",
+  );
 
   return (
     <div className="flex h-full flex-col text-xs">
@@ -433,7 +441,7 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
                           type="button"
                           onClick={() => {
                             setConfirmRemoveScheduleId(null);
-                            void removeSchedule(sc.id);
+                            void removeSchedule(sc);
                           }}
                           className="rounded px-1.5 py-0.5 text-[10px] font-medium"
                           style={{ background: "var(--danger)", color: "var(--text-inverse)" }}

@@ -31,8 +31,17 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+#[derive(clap::Args)]
+pub struct Args {
+    /// Local registration name. Omit for the original default relay.
+    #[arg(long, global = true, value_parser = site_name, default_value = "default")]
+    site: String,
+    #[command(subcommand)]
+    action: Action,
+}
+
 #[derive(Subcommand)]
-pub enum Action {
+enum Action {
     /// Register this host. Takes effect on the next daemon start.
     Enable {
         /// HTTP or HTTPS URL for registration, control and uploads (optional port)
@@ -59,7 +68,7 @@ pub enum Action {
     Status,
     /// List paired owner devices
     Devices,
-    /// Immediately disconnect and forget an approved browser
+    /// Disconnect and forget this device fingerprint across all relay sites
     Revoke { device: String },
     /// Stop remote access and forget this registration and its devices
     Disable,
@@ -107,6 +116,7 @@ struct Settings {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Device {
     key: String,
     #[serde(skip)]
@@ -115,37 +125,148 @@ struct Device {
 
 type Devices = BTreeMap<String, Device>;
 
-pub(crate) fn configure(state: &Path, daemon: &mut Daemon) -> Result<()> {
-    if !state.join("relay/config.json").is_file() {
-        return Ok(());
+fn site_name(raw: &str) -> std::result::Result<String, String> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw.len() > 32
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    {
+        return Err("use 1–32 lowercase ASCII letters, digits, hyphens or underscores, without a leading hyphen".into());
     }
-    if daemon.bridge.iter().any(|b| b.name == "praxis-relay") {
-        return Err("the managed relay reserves bridge praxis-relay".into());
+    Ok(raw.into())
+}
+
+fn site_dir(state: &Path, site: &str) -> PathBuf {
+    let root = state.join("relay");
+    if site == "default" {
+        root
+    } else {
+        root.join("sites").join(site)
     }
-    daemon.bridge.push(Bridge {
-        name: "praxis-relay".into(),
-        command: std::env::current_exe()?.to_string_lossy().into_owned(),
-        args: vec![
+}
+
+fn control_socket(dir: &Path) -> PathBuf {
+    dir.join("ctl")
+}
+
+fn check_socket(path: &Path) -> Result<()> {
+    std::os::unix::net::SocketAddr::from_pathname(path)
+        .map_err(|e| format!("invalid relay control socket {}: {e}", path.display()))?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct Registrations {
+    sites: BTreeMap<String, PathBuf>,
+    errors: Vec<String>,
+}
+
+impl Registrations {
+    fn inspect(&mut self, site: &str, dir: PathBuf) {
+        match dir.join("config.json").try_exists() {
+            Ok(true) => {
+                self.sites.insert(site.to_owned(), dir);
+            }
+            Ok(false) => (),
+            Err(e) => self.errors.push(format!("{site}: {e}")),
+        }
+    }
+}
+
+fn registrations(state: &Path) -> Registrations {
+    let mut found = Registrations::default();
+    let root = site_dir(state, "default");
+    let named = root.join("sites");
+    found.inspect("default", root);
+    let entries = match fs::read_dir(&named) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                found.errors.push(format!("{}: {e}", named.display()));
+            }
+            return found;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                found.errors.push(format!("{}: {e}", named.display()));
+                continue;
+            }
+        };
+        let site = entry.file_name().to_string_lossy().into_owned();
+        match entry.file_type() {
+            Err(e) => found.errors.push(format!("{site}: {e}")),
+            Ok(kind) if !kind.is_dir() => (),
+            Ok(_) if site == "default" || site_name(&site).is_err() => {
+                found.errors.push(format!("invalid relay site: {site}"));
+            }
+            Ok(_) => found.inspect(&site, entry.path()),
+        }
+    }
+    found
+}
+
+pub(crate) fn configure(state: &Path, daemon: &mut Daemon) -> Result<BTreeMap<String, PathBuf>> {
+    let mut configs = BTreeMap::new();
+    let found = registrations(state);
+    for error in found.errors {
+        tracing::warn!(%error, "skipping unreadable relay registration");
+    }
+    for (site, dir) in found.sites {
+        if let Err(error) = check_socket(&control_socket(&dir)) {
+            tracing::warn!(%site, %error, "skipping unusable relay registration");
+            continue;
+        }
+        let mut name = String::from("praxis-relay");
+        let mut args = vec![
             "--state-dir".into(),
             state.to_string_lossy().into_owned(),
             "relay".into(),
             "connect".into(),
-        ],
-        env: BTreeMap::from([("PRAXIS_REMOTE".into(), String::new())]),
-        login_shell: Some(false),
-    });
-    Ok(())
+        ];
+        if site != "default" {
+            name.push_str(&format!("-{site}"));
+            args.extend(["--site".into(), site]);
+        }
+        if daemon.bridge.iter().any(|b| b.name == name) {
+            return Err(format!("the managed relay reserves bridge {name}").into());
+        }
+        configs.insert(name.clone(), dir.join("config.json"));
+        daemon.bridge.push(Bridge {
+            name,
+            command: std::env::current_exe()?.to_string_lossy().into_owned(),
+            args,
+            env: BTreeMap::from([("PRAXIS_REMOTE".into(), String::new())]),
+            login_shell: Some(false),
+        });
+    }
+    Ok(configs)
 }
 
-fn lock(dir: &Path) -> Result<fs::File> {
+struct ConnectorLock(fs::File);
+
+impl Drop for ConnectorLock {
+    fn drop(&mut self) {
+        // A concurrent fork may still hold a duplicate descriptor until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(dir: &Path) -> Result<ConnectorLock> {
     let file = fs::File::create(dir.join("lock"))?;
-    file.try_lock()
-        .map_err(|_| "connector is already running")?;
-    Ok(file)
+    match file.try_lock() {
+        Ok(()) => Ok(ConnectorLock(file)),
+        Err(fs::TryLockError::WouldBlock) => Err("connector is already running".into()),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 fn load_devices(dir: &Path) -> Result<Devices> {
     let file = dir.join("owners.json");
-    if !file.exists() {
+    if !file.try_exists()? {
         return Ok(Devices::new());
     }
     Ok(serde_json::from_slice(&fs::read(file)?)?)
@@ -165,10 +286,14 @@ fn http() -> Result<reqwest::Client> {
         .build()?)
 }
 
-pub async fn run(action: Action, state: &Path, config: Option<&Path>) -> Result<()> {
-    let dir = state.join("relay");
+pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> {
+    let Args { site, action } = args;
+    if let Action::Revoke { device } = action {
+        return revoke_all(state, &device).await;
+    }
+    let dir = site_dir(state, &site);
     let path = dir.join("config.json");
-    let socket = dir.join("ctl");
+    let socket = control_socket(&dir);
     if let Action::Enable {
         relay_url,
         down_url,
@@ -176,6 +301,7 @@ pub async fn run(action: Action, state: &Path, config: Option<&Path>) -> Result<
         name,
     } = action
     {
+        check_socket(&socket)?;
         if name.trim().is_empty() || name.len() > 96 || name.chars().any(char::is_control) {
             return Err("provide a nonempty host name of at most 96 bytes".into());
         }
@@ -229,7 +355,7 @@ pub async fn run(action: Action, state: &Path, config: Option<&Path>) -> Result<
         store_devices(&dir, &Devices::new())?;
         config::write_atomic(&path, &serde_json::to_vec(&settings)?)?;
         println!(
-            "Relay registered. Start the daemon, or restart it when idle, then run praxis relay pair. Devices default to read access to all trusted projects."
+            "Relay registered. Start the daemon, or restart it when idle, then run praxis relay pair --site {site}. Confirming a new device grants full Owner access, including daemon control."
         );
         return Ok(());
     }
@@ -258,7 +384,7 @@ pub async fn run(action: Action, state: &Path, config: Option<&Path>) -> Result<
                 dir: dir.clone(),
                 state: state.to_owned(),
                 #[cfg(feature = "web")]
-                web: web::Gateway::new(state, config),
+                web_config: config.map(Path::to_owned),
                 http: http()?,
                 access: Mutex::new(Access {
                     online: false,
@@ -293,9 +419,6 @@ pub async fn run(action: Action, state: &Path, config: Option<&Path>) -> Result<
                     let _lock = lock(&dir)?;
                     return match action {
                         Action::Disable => remove_config(&dir),
-                        Action::Revoke { device } => {
-                            revoke(&dir, &mut load_devices(&dir)?, &device)
-                        }
                         _ => Err("connector offline; start the daemon with relay enabled".into()),
                     };
                 }
@@ -308,7 +431,6 @@ pub async fn run(action: Action, state: &Path, config: Option<&Path>) -> Result<
                 }
                 Action::Disable => json!("disable"),
                 Action::Status => json!("status"),
-                Action::Revoke { device } => json!({"revoke":device}),
                 _ => unreachable!(),
             };
             stream
@@ -350,20 +472,66 @@ pub async fn run(action: Action, state: &Path, config: Option<&Path>) -> Result<
     }
 }
 
-fn revoke(dir: &Path, devices: &mut Devices, id: &str) -> Result<()> {
+// A verified key identifies the same Principal on every route. Each connector
+// owns its live cancellation tokens and is the only writer while running.
+async fn revoke_all(state: &Path, id: &str) -> Result<()> {
+    let mut removed = false;
+    let Registrations { sites, mut errors } = registrations(state);
+    let requests = sites.into_iter().map(|(site, dir)| async move {
+        let result = timeout(Duration::from_secs(5), revoke_site(&dir, id)).await;
+        (site, result)
+    });
+    for (site, result) in futures_util::future::join_all(requests).await {
+        match result {
+            Ok(Ok(found)) => removed |= found,
+            Ok(Err(e)) => errors.push(format!("{site}: {e}")),
+            Err(_) => errors.push(format!("{site}: connector timed out")),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!("revocation incomplete: {}", errors.join(", ")).into());
+    }
+    if !removed {
+        return Err("unknown device".into());
+    }
+    println!("Device revoked across all relay sites");
+    Ok(())
+}
+
+async fn revoke_site(dir: &Path, id: &str) -> Result<bool> {
+    let Ok(mut stream) = UnixStream::connect(control_socket(dir)).await else {
+        let _lock = lock(dir)?;
+        return revoke(dir, &mut load_devices(dir)?, id);
+    };
+    let cmd = json!({"revoke":id});
+    stream.write_all(format!("{cmd}\n").as_bytes()).await?;
+    let mut response = String::new();
+    BufReader::new(stream).read_line(&mut response).await?;
+    match response.trim_end() {
+        "Device revoked" => Ok(true),
+        "error unknown device" => Ok(false),
+        "" => Err("connector closed".into()),
+        error => Err(error.to_owned().into()),
+    }
+}
+
+fn revoke(dir: &Path, devices: &mut Devices, id: &str) -> Result<bool> {
     let mut changed = devices.clone();
-    let device = changed.remove(id).ok_or("unknown device")?;
+    let Some(device) = changed.remove(id) else {
+        return Ok(false);
+    };
     store_devices(dir, &changed)?;
     *devices = changed;
     device.revoked.cancel();
-    Ok(())
+    tracing::info!(target: "praxis::audit", device = id, "owner revoked");
+    Ok(true)
 }
 
 struct Host {
     dir: PathBuf,
     state: PathBuf,
     #[cfg(feature = "web")]
-    web: web::Gateway,
+    web_config: Option<PathBuf>,
     settings: Settings,
     signing: PqdsaKeyPair,
     http: reqwest::Client,
@@ -429,7 +597,8 @@ impl Host {
                 )
             } else if let Some(id) = cmd["revoke"].as_str() {
                 match revoke(&self.dir, &mut self.access.lock().unwrap().devices, id) {
-                    Ok(()) => "Device revoked".into(),
+                    Ok(true) => "Device revoked".into(),
+                    Ok(false) => "error unknown device".into(),
                     Err(e) => format!("error {e}"),
                 }
             } else if cmd["pair"] == true {
@@ -479,5 +648,125 @@ impl Host {
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    fn register(state: &Path, site: &str) -> PathBuf {
+        let dir = site_dir(state, site);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), "{}").unwrap();
+        dir
+    }
+
+    #[test]
+    fn managed_connectors_select_distinct_registrations() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let state = tempfile::tempdir().unwrap();
+        let default = register(state.path(), "default");
+        let work = register(state.path(), "work");
+        assert_eq!(default, state.path().join("relay"));
+        let mut daemon = Daemon::default();
+        let configs = configure(state.path(), &mut daemon).unwrap();
+        assert_eq!(daemon.bridge.len(), 2);
+        for bridge in &daemon.bridge {
+            let cli = Cli::try_parse_from(&bridge.args[2..]).unwrap();
+            assert!(matches!(cli.args.action, Action::Connect));
+            assert_eq!(
+                configs[&bridge.name],
+                site_dir(state.path(), &cli.args.site).join("config.json")
+            );
+        }
+        assert!(Cli::try_parse_from(["relay", "pair", "--site", "../work"]).is_err());
+        remove_config(&work).unwrap();
+        assert!(!configs["praxis-relay-work"].exists());
+        assert!(configs["praxis-relay"].exists());
+        assert_eq!(registrations(state.path()).sites.len(), 1);
+    }
+
+    #[test]
+    fn connector_unlocks_even_if_a_duplicate_descriptor_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = lock(dir.path()).unwrap();
+        let _duplicate = guard.0.try_clone().unwrap();
+        assert!(lock(dir.path()).is_err());
+        drop(guard);
+        let _next = lock(dir.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn broken_registration_does_not_block_startup_or_revocation() {
+        let state = tempfile::tempdir().unwrap();
+        let default = register(state.path(), "default");
+        let devices = serde_json::from_str(r#"{"a":{"key":"a"}}"#).unwrap();
+        store_devices(&default, &devices).unwrap();
+        let work = site_dir(state.path(), "work");
+        fs::create_dir_all(&work).unwrap();
+        // A symlink loop makes the metadata lookup fail even when running as root.
+        std::os::unix::fs::symlink("config.json", work.join("config.json")).unwrap();
+        let mut daemon = Daemon::default();
+        configure(state.path(), &mut daemon).unwrap();
+        assert_eq!(daemon.bridge.len(), 1);
+        assert_eq!(daemon.bridge[0].name, "praxis-relay");
+        let error = revoke_all(state.path(), "a").await.unwrap_err();
+        assert!(error.to_string().contains("work:"));
+        assert!(load_devices(&default).unwrap().is_empty());
+    }
+
+    #[test]
+    fn long_site_can_exceed_socket_limit_while_default_fits() {
+        let state = PathBuf::from(format!("/{}", "x".repeat(59)));
+        check_socket(&control_socket(&site_dir(&state, "default"))).unwrap();
+        let site = site_name(&"w".repeat(32)).unwrap();
+        let socket = control_socket(&site_dir(&state, &site));
+        assert_eq!(socket.as_os_str().len(), 109);
+        assert!(check_socket(&socket).is_err());
+    }
+
+    #[tokio::test]
+    async fn revoke_visits_other_sites_even_when_one_is_unavailable() {
+        let state = tempfile::tempdir().unwrap();
+        let default = register(state.path(), "default");
+        let work = register(state.path(), "work");
+        let devices: Devices =
+            serde_json::from_str(r#"{"a":{"key":"a"},"b":{"key":"b"}}"#).unwrap();
+        store_devices(&default, &devices).unwrap();
+        store_devices(&work, &devices).unwrap();
+        let busy = lock(&default).unwrap();
+        let error = revoke_all(state.path(), "a").await.unwrap_err();
+        assert!(error.to_string().contains("default"));
+        assert!(load_devices(&default).unwrap().contains_key("a"));
+        assert!(!load_devices(&work).unwrap().contains_key("a"));
+        drop(busy);
+        revoke_all(state.path(), "a").await.unwrap();
+        for dir in [default, work] {
+            let remaining = load_devices(&dir).unwrap();
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining["b"].key, "b");
+        }
+    }
+
+    #[test]
+    fn revoke_cancels_only_that_device_and_persists_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut devices: Devices =
+            serde_json::from_str(r#"{"a":{"key":"a"},"b":{"key":"b"}}"#).unwrap();
+        let a = devices["a"].clone();
+        let b = devices["b"].clone();
+        revoke(dir.path(), &mut devices, "a").unwrap();
+        assert!(a.revoked.is_cancelled());
+        assert!(!b.revoked.is_cancelled());
+        let stored = load_devices(dir.path()).unwrap();
+        assert!(!stored.contains_key("a"));
+        assert_eq!(stored["b"].key, "b");
+        assert!(serde_json::from_str::<Device>(r#"{"key":"old","allow":["read"]}"#).is_err());
     }
 }

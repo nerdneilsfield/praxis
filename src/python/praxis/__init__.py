@@ -2353,6 +2353,16 @@ async def sessions():
     ]
 
 
+async def bot_delivery(action="list", *, grant_id=None, delivery_id=None, text=None):
+    """全局 Bot 用 list 查看委派目标和回执，用 send 派发，用 get 按 delivery_id 查询。
+
+    send 需要 grant_id、delivery_id 和 text。重试时沿用同一个 delivery_id。
+    """
+    return await _call(
+        "bot.delivery", action=action, grant_id=grant_id, delivery_id=delivery_id, text=text,
+    )
+
+
 async def workspaces():
     """Bot 可用于创建会话的已登记工作区路径。"""
     return await _call("bot.workspaces")

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { X } from "lucide-react";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import type { SessionSummary } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 

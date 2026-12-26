@@ -26,7 +26,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { chatMarkdown, downloadMarkdown, readChatMessages } from "../chat/chatMarkdown";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import type { SessionSummary } from "../../rpc/types.generated";
 import {
   selectVisibleChatId,

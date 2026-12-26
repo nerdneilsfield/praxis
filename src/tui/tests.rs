@@ -11987,6 +11987,96 @@ fn reask_reopens_pending_decision_after_answer_failure() {
 }
 
 #[test]
+fn late_decision_reconciles_without_resending_and_blocks_duplicate_submit() {
+    let mut app = app();
+    app.apply(event(
+        1,
+        "t1",
+        "decision_opened",
+        json!({"decision_id": "d-late", "paths": ["a.rs"], "diff": "+x"}),
+    ));
+    let effects = app.key(key(KeyCode::Char('y')));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::Answer { decision, .. })] if decision == "d-late"
+    ));
+
+    // A second popup for the same decision cannot submit again while awaiting the host.
+    app.ask(popup::Question::opened(&json!({
+        "decision_id": "d-late", "paths": ["a.rs"], "diff": "+x",
+    })));
+    assert!(app.key(key(KeyCode::Char('y'))).is_empty());
+    assert!(app.popups.is_empty());
+    assert_eq!(app.hint.as_deref(), Some("已提交，等待主机确认"));
+
+    app.reconciled("s1", &json!({"decision_id": "d-late", "accepted": true}));
+    assert!(app.questions.is_empty());
+    assert!(app.popups.is_empty());
+    assert_eq!(app.hint.as_deref(), Some("主机记录为已接受"));
+}
+
+#[test]
+fn failed_answer_can_be_retried_after_reask() {
+    let mut app = app();
+    app.apply(event(
+        1,
+        "t1",
+        "decision_opened",
+        json!({"decision_id": "d-retry", "paths": ["b.rs"], "diff": "+y"}),
+    ));
+    let effects = app.key(key(KeyCode::Char('y')));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::Answer { decision, .. })] if decision == "d-retry"
+    ));
+    assert!(app.key(key(KeyCode::Char('y'))).is_empty());
+
+    app.reask("d-retry", "network down");
+    let effects = app.key(key(KeyCode::Char('y')));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::Answer { decision, .. })] if decision == "d-retry"
+    ));
+}
+
+#[test]
+fn review_command_targets_the_latest_committed_turn() {
+    let mut app = app();
+    app.apply(event(1, "t-1", "turn_started", json!({"kind": "message"})));
+    app.apply(event(2, "t-1", "turn_finished", json!({"text": "done"})));
+    app.apply(event(3, "t-2", "turn_started", json!({"kind": "message"})));
+    let tab_id = app.tabs()[app.active()].id;
+    {
+        let tab = app.find(tab_id).unwrap();
+        assert_eq!(tab.latest_turn_id().as_deref(), Some("t-1"));
+        tab.busy = true;
+        tab.turn_id = Some("t-2".into());
+        tab.editor.set("/turn-review 核对边界");
+        assert!(tab.key(key(KeyCode::Enter), &mut Link::Ready).is_empty());
+        assert_eq!(tab.hint.as_deref(), Some("等待当前回合结束"));
+    }
+    let tab = app.find(tab_id).unwrap();
+    tab.busy = false;
+    tab.turn_id = None;
+    tab.editor.set("/turn-review 核对边界");
+    let effects = tab.key(key(KeyCode::Enter), &mut Link::Ready);
+    let [
+        Effect::Review {
+            session,
+            turn,
+            note,
+        },
+    ] = effects.as_slice()
+    else {
+        panic!("expected Effect::Review, got {} effects", effects.len());
+    };
+    assert_eq!(session, "s1");
+    assert_eq!(turn, "t-1");
+    assert_eq!(note, "核对边界");
+    assert_eq!(tab.hint.as_deref(), Some("正在提交回合审阅…"));
+}
+
+#[test]
 fn picker_paste_supports_filterable_pickers_and_skips_schedules() {
     let mut app = app();
     app.show_picker(PickerKind::Models, "模型", Vec::new(), 0);
@@ -13585,4 +13675,93 @@ fn star_collects_streamed_assistant_chunks_without_extra_newlines() {
     };
     assert_eq!(question.as_deref(), Some("解释一下"));
     assert_eq!(answer, "# 标题\n正文第一句");
+}
+
+#[test]
+fn quota_park_schedule_picker_action_cancels_wait() {
+    let mut app = app();
+    let mut row = popup::schedule_row("sched-park", "at", "1s", "2026-12-15 17:30:00", "resume");
+    row.group = Some("限流恢复".into());
+    app.show_picker(PickerKind::Schedules, "定时任务", vec![row], 0);
+    let effects = app.key(key(KeyCode::Char('d')));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::ScheduleCancelWait { session, id })] if session == "s1" && id == "sched-park"
+    ));
+    let tab_id = app.tabs()[app.active()].id;
+    {
+        let tab = app.find(tab_id).unwrap();
+        tab.parked_until = Some(crate::schedule::now_millis() + 60_000);
+        tab.park_schedule_id = Some("sched-park".into());
+        let refresh = tab.schedule_wait_cancelled(
+            "sched-park",
+            Ok(crate::rpc::types::ScheduleCancelWaitResult {
+                cancelled: true,
+                schedule_id: Some("sched-park".into()),
+            }),
+        );
+        assert!(refresh.is_none());
+        assert!(
+            tab.hint
+                .as_deref()
+                .is_some_and(|h| h.contains("已取消限流恢复等待"))
+        );
+    }
+    assert!(app.popups.is_empty());
+    let tab = app.find(tab_id).unwrap();
+    assert!(tab.parked_until.is_none());
+    assert!(tab.park_schedule_id.is_none());
+}
+
+#[test]
+fn schedule_cancel_wait_only_clears_when_daemon_cancelled() {
+    let mut app = app();
+    let mut row = popup::schedule_row("sched-park", "at", "1s", "2026-12-15 17:30:00", "resume");
+    row.group = Some("限流恢复".into());
+    let mut other = popup::schedule_row("sched-other", "at", "2s", "2026-12-15 17:31:00", "resume");
+    other.group = Some("限流恢复".into());
+    app.show_picker(PickerKind::Schedules, "定时任务", vec![row, other], 0);
+    let tab_id = app.tabs()[app.active()].id;
+    let resume_at = crate::schedule::now_millis() + 60_000;
+    {
+        let tab = app.find(tab_id).unwrap();
+        tab.parked_until = Some(resume_at);
+        tab.park_schedule_id = Some("sched-park".into());
+
+        // cancelled=false: keep the row and countdown, ask the driver to refresh.
+        let refresh = tab.schedule_wait_cancelled(
+            "sched-park",
+            Ok(crate::rpc::types::ScheduleCancelWaitResult {
+                cancelled: false,
+                schedule_id: None,
+            }),
+        );
+        assert_eq!(refresh.as_deref(), Some("s1"));
+        assert_eq!(tab.parked_until, Some(resume_at));
+        assert_eq!(tab.park_schedule_id.as_deref(), Some("sched-park"));
+        assert_eq!(tab.hint.as_deref(), Some("当前没有可取消的限流恢复等待"));
+        let Some(super::popup::Popup::Picker(picker)) = tab.popups.last() else {
+            panic!("schedule picker closed");
+        };
+        assert_eq!(picker.rows.len(), 2);
+    }
+
+    // cancelled=true uses the returned schedule id and clears the countdown.
+    let tab = app.find(tab_id).unwrap();
+    let refresh = tab.schedule_wait_cancelled(
+        "sched-park",
+        Ok(crate::rpc::types::ScheduleCancelWaitResult {
+            cancelled: true,
+            schedule_id: Some("sched-other".into()),
+        }),
+    );
+    assert!(refresh.is_none());
+    assert!(tab.parked_until.is_none());
+    assert!(tab.park_schedule_id.is_none());
+    assert_eq!(tab.hint.as_deref(), Some("已取消限流恢复等待"));
+    let Some(super::popup::Popup::Picker(picker)) = tab.popups.last() else {
+        panic!("schedule picker closed");
+    };
+    assert_eq!(picker.rows.len(), 1);
+    assert_eq!(picker.rows[0].id, "sched-park");
 }

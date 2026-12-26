@@ -13,7 +13,7 @@ import {
   UserCheck,
   X,
 } from "lucide-react";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import { useAppStore } from "../../stores/app";
 
 export interface SavedAgentProfile {

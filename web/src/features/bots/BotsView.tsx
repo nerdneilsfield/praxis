@@ -1,9 +1,11 @@
+import { BotDelivery } from "./BotDelivery";
 import { BotTasks } from "./BotTasks";
 import { BotHistory } from "./BotHistory";
 import { BotSchedules } from "./BotSchedules";
 import { botName, needsAttention, roles, status } from "./botModel";
 import { useAppStore } from "../../stores/app";
 import {
+  ArrowLeftRight,
   CalendarClock,
   Copy,
   History,
@@ -19,7 +21,7 @@ import {
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive, ArchiveRestore, ArrowLeft, Bot, ChevronLeft, Pencil, Plus, Shield, X } from "lucide-react";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import { PermissionControls, WorkspaceTrust } from "../overview/Permissions";
 import type { BotScope, ControlOp, SessionSummary } from "../../rpc/types.generated";
 
@@ -45,7 +47,7 @@ function botHref(sessionId: string) {
 
 export function BotsView({ bots, chats, onJump, active, workspace, children }: BotsViewProps) {
   const queryClient = useQueryClient();
-  const [panel, setPanel] = useState<"permissions" | "history" | "tasks" | "schedules" | null>(null);
+  const [panel, setPanel] = useState<"permissions" | "history" | "tasks" | "schedules" | "receive" | "deliver" | null>(null);
   const [query, setQuery] = useState("");
   const [attentionOnly, setAttentionOnly] = useState(false);
   const remoteHost = useAppStore((s) => s.remoteHost);
@@ -270,6 +272,13 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
             </button>
           </div>
 
+          <button
+            type="button"
+            onClick={() => setPanel("receive")}
+            className="mt-1 flex min-h-9 items-center gap-1.5 px-1 text-xs text-[var(--text-secondary)] hover:text-[var(--signal)]"
+          >
+            <ArrowLeftRight size={14} /> 跨机接收
+          </button>
           {remoteHost && (
             <p className="mt-1 truncate px-1 text-xs text-[var(--text-muted)]" title={remoteHost}>
               {remoteHost}
@@ -460,6 +469,11 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
                 协调 Chat
               </button>
             )}
+            {!active.archived_at && active.bot_scope === "global" && (
+              <button onClick={() => setPanel("deliver")}>
+                <ArrowLeftRight size={14} /> 跨机投递
+              </button>
+            )}
             <button onClick={() => setPanel("history")}>
               <History size={14} />
               历史
@@ -558,6 +572,10 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
         </main>
       )}
 
+      {panel === "receive" && <BotDelivery chats={chats} onClose={() => setPanel(null)} />}
+      {panel === "deliver" && active?.bot_scope === "global" && !active.archived_at && (
+        <BotDelivery bot={active} chats={chats} onClose={() => setPanel(null)} />
+      )}
       {editor && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/40 p-4"

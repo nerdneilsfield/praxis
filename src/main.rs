@@ -550,8 +550,7 @@ enum Action {
     Acp,
     /// Pair a remote browser through an encrypted relay
     #[cfg(feature = "local")]
-    #[command(subcommand)]
-    Relay(praxis::relay::Action),
+    Relay(praxis::relay::Args),
     /// Serve the embedded Web UI over HTTP and WebSocket
     #[cfg(feature = "web")]
     Web(praxis::web_ui::WebArgs),
@@ -1978,6 +1977,9 @@ fn cli() -> Result<ExitCode> {
                 )
                 .await
                 .map_err(rpc_error)?;
+            if let Some(error) = show_cfg["error"].as_str().filter(|error| !error.is_empty()) {
+                return Err(error.to_owned().into());
+            }
             let resolved_ws = rpc_format::config_field(&show_cfg, "workspace");
             if global.workspace.is_some()
                 && let Some(id) = &session
@@ -2358,6 +2360,9 @@ fn cli() -> Result<ExitCode> {
                     .await
                     .map_err(rpc_error)
             })?;
+            if let Some(error) = res["error"].as_str().filter(|error| !error.is_empty()) {
+                return Err(error.to_owned().into());
+            }
             if json {
                 out_json(&res["fields"])?;
             } else {
@@ -5788,6 +5793,7 @@ fn schedule_command(global: &Global, target: &RpcTarget, op: ScheduleAction) -> 
                             spec,
                             caller: None,
                             origin: None,
+                            client_msg_id: None,
                         },
                     )
                     .await
@@ -5805,6 +5811,7 @@ fn schedule_command(global: &Global, target: &RpcTarget, op: ScheduleAction) -> 
                             session_id: session,
                             caller: None,
                             origin: None,
+                            include_system: Some(true),
                         },
                     )
                     .await
@@ -5853,22 +5860,58 @@ fn schedule_command(global: &Global, target: &RpcTarget, op: ScheduleAction) -> 
             }
         }
         ScheduleAction::Rm { id } => {
-            runtime()?.block_on(async {
+            let cancelled = runtime()?.block_on(async {
                 let client = connect_required_rpc(target, true).await?;
-                let _: EmptyResult = client
+                let listed: ScheduleListResult = client
                     .request(
-                        "schedule/remove",
-                        ScheduleRemoveParams {
-                            id: id.clone(),
+                        "schedule/list",
+                        ScheduleListParams {
+                            session_id: None,
                             caller: None,
                             origin: None,
+                            include_system: Some(true),
                         },
                     )
                     .await
                     .map_err(rpc_error)?;
-                Ok::<_, Box<dyn std::error::Error>>(())
+                let row = listed.schedules.into_iter().find(|row| row.id == id);
+                if row.as_ref().is_some_and(|row| {
+                    row.purpose == praxis::rpc::types::SchedulePurpose::QuotaPark
+                }) {
+                    let session_id = row.map(|row| row.session_id).unwrap_or_default();
+                    let _: praxis::rpc::types::ScheduleCancelWaitResult = client
+                        .request(
+                            "schedule/cancelWait",
+                            praxis::rpc::types::ScheduleCancelWaitParams {
+                                session_id,
+                                caller: None,
+                                origin: None,
+                            },
+                        )
+                        .await
+                        .map_err(rpc_error)?;
+                    Ok::<bool, Box<dyn std::error::Error>>(true)
+                } else {
+                    let _: EmptyResult = client
+                        .request(
+                            "schedule/remove",
+                            ScheduleRemoveParams {
+                                id: id.clone(),
+                                version: None,
+                                caller: None,
+                                origin: None,
+                            },
+                        )
+                        .await
+                        .map_err(rpc_error)?;
+                    Ok(false)
+                }
             })?;
-            out(format!("removed schedule {id}"))?;
+            if cancelled {
+                out(format!("cancelled schedule wait {id}"))?;
+            } else {
+                out(format!("removed schedule {id}"))?;
+            }
         }
     }
     Ok(())

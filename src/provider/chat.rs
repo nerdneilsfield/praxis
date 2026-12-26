@@ -3,7 +3,11 @@ use crate::{
     auth::{AuthMethod, AuthStore},
     cancel::Cancellation,
     config::{ModelApi, ModelPrices, RuntimeModel},
-    provider::{Delta, DeltaSink, RetrySink, Usage, cooldown, quota, runtime_model_url},
+    provider::{
+        Delta, DeltaSink, RetrySink, Usage, cooldown,
+        projection::{self, Target},
+        quota, runtime_model_url,
+    },
 };
 use backon::{BackoffBuilder, ExponentialBuilder};
 use futures_util::StreamExt;
@@ -11,8 +15,7 @@ use genai::{
     Client, ModelIden, ServiceTarget,
     adapter::AdapterKind,
     chat::{
-        Binary, ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart,
-        MessageContent, ReasoningEffort, StreamEnd, Tool, ToolCall, ToolChoice, ToolResponse,
+        Binary, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, ReasoningEffort, StreamEnd,
         Usage as GenaiUsage,
     },
     resolver::{AuthData, Endpoint},
@@ -20,7 +23,7 @@ use genai::{
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fmt,
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -187,6 +190,8 @@ pub struct Chat {
     cancellation: Cancellation,
     delta: Option<DeltaSink>,
     retry: Option<RetrySink>,
+    /// Routes whose model rejected image input at runtime.
+    unsupported_images: HashSet<String>,
 }
 
 impl Chat {
@@ -200,6 +205,7 @@ impl Chat {
             cancellation: Cancellation::new(),
             delta: None,
             retry: None,
+            unsupported_images: HashSet::new(),
         })
     }
 
@@ -219,6 +225,7 @@ impl Chat {
         self.primary = Route::from_runtime(config)?;
         self.effort = effort;
         self.force_http1 = false;
+        self.unsupported_images.clear();
         Ok(())
     }
 }
@@ -549,7 +556,7 @@ impl Provider for Chat {
             .get("tool_name")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let (request, tool_choice) = request_from(request)?;
+        let tool_choice = projection::parse_tool_choice(&request)?;
         let Self {
             primary,
             fallbacks,
@@ -558,6 +565,7 @@ impl Provider for Chat {
             cancellation,
             delta,
             retry,
+            unsupported_images,
         } = self;
         let mut routes = Vec::with_capacity(1 + fallbacks.len());
         routes.push(primary.clone());
@@ -765,16 +773,26 @@ impl Provider for Chat {
                     };
                     let active_client = retry_client.as_ref().unwrap_or(pooled_client);
                     let refresh_now = std::mem::take(&mut force_refresh);
+                    let image_key = route.cooldown_key();
+                    let target = Target {
+                        provider: route.provider.as_deref(),
+                        api: route.api,
+                        model: &route.model_id,
+                        images_supported: !unsupported_images.contains(&image_key),
+                    };
+                    let projected = projection::project(&request, &target)?;
+                    let projected_images = projected.media.images;
                     tracing::debug!(
                         model = %route.key,
                         api = route.api.as_str(),
                         attempt = attempt_num,
+                        images_projected = projected_images,
                         "sending model request"
                     );
                     let result = exchange(
                         active_client,
                         route.target.clone(),
-                        request.clone(),
+                        projected.request,
                         options.clone(),
                         headers.clone(),
                         route.provider.as_deref(),
@@ -813,6 +831,12 @@ impl Provider for Chat {
                                 response.model = Some(route.key.clone());
                                 response.pricing = route.pricing;
                             }
+                            projection::annotate_provenance(
+                                &mut response.output,
+                                route.provider.as_deref(),
+                                route.api,
+                                &route.model_id,
+                            );
                             let input_tokens = response.usage.map(|u| u.input_tokens);
                             let output_tokens = response.usage.map(|u| u.output_tokens);
                             tracing::debug!(
@@ -871,6 +895,17 @@ impl Provider for Chat {
                                 as Box<dyn std::error::Error>);
                         }
                         Failure::Permanent(msg) => {
+                            if projected_images && projection::looks_like_unsupported_image(msg) {
+                                let key = route.cooldown_key();
+                                if unsupported_images.insert(key) {
+                                    tracing::warn!(
+                                        provider = route.provider.as_deref().unwrap_or(""),
+                                        model = %route.key,
+                                        "model rejected image input; retrying with images omitted"
+                                    );
+                                    continue;
+                                }
+                            }
                             if hosted_tool.is_some()
                                 && !matches!(
                                     crate::web_search::global_cache().get(&search_key),
@@ -1670,220 +1705,6 @@ fn codex_headers(headers: &mut BTreeMap<String, String>, account_id: String) {
     );
 }
 
-fn request_from(request: Value) -> Result<(ChatRequest, Option<ToolChoice>)> {
-    let instructions = request["instructions"]
-        .as_str()
-        .ok_or("model request has no instructions")?;
-    let input = request["input"]
-        .as_array()
-        .ok_or("model request has no input array")?;
-    let status_line = request
-        .get("context_status")
-        .and_then(crate::context_budget::format_status_line);
-    let with_meter = |index: usize, mut text: String| {
-        if index + 1 == input.len() {
-            let has_meter = if let Some(meter) = request["meter"].as_str() {
-                text.push_str("\n\n");
-                text.push_str(meter);
-                true
-            } else {
-                false
-            };
-            if let Some(status) = status_line.as_deref() {
-                text.push_str(if has_meter { "\n" } else { "\n\n" });
-                text.push_str(status);
-            }
-        }
-        text
-    };
-    let mut messages = Vec::new();
-    let mut index = 0;
-    while index < input.len() {
-        let item = &input[index];
-        if item["role"] == "user" {
-            messages.push(user_message(with_meter(index, content_text(item)), item));
-            index += 1;
-            continue;
-        }
-        if item["type"] == "function_call_output" {
-            let mut responses = Vec::new();
-            while index < input.len() && input[index]["type"] == "function_call_output" {
-                let output = &input[index];
-                responses.push(ToolResponse::new(
-                    output["call_id"]
-                        .as_str()
-                        .ok_or("function_call_output has no call_id")?,
-                    with_meter(
-                        index,
-                        output["output"].as_str().unwrap_or_default().to_owned(),
-                    ),
-                ));
-                index += 1;
-            }
-            messages.push(ChatMessage::tool(MessageContent::from_tool_responses(
-                responses,
-            )));
-            continue;
-        }
-        if item["type"] == "message" || item["type"] == "function_call" {
-            let mut parts = Vec::new();
-            let mut reasoning = Vec::new();
-            let mut signatures = Vec::new();
-            let mut custom = Vec::new();
-            while index < input.len()
-                && input[index]["role"] != "user"
-                && input[index]["type"] != "function_call_output"
-            {
-                let item = &input[index];
-                if item["type"] == "message" {
-                    for part in item["content"].as_array().into_iter().flatten() {
-                        if part["type"]
-                            .as_str()
-                            .is_some_and(|kind| matches!(kind, "output_text" | "text"))
-                            && let Some(text) = part["text"].as_str()
-                        {
-                            parts.push(ContentPart::Text(text.to_owned()));
-                        }
-                    }
-                } else if item["type"] == "function_call" {
-                    let arguments = item["arguments"]
-                        .as_str()
-                        .ok_or("function_call has no arguments")?;
-                    let arguments = serde_json::from_str(arguments)
-                        .map_err(|_| "function_call arguments are not valid JSON")?;
-                    custom.extend(
-                        item["custom_content"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|part| ContentPart::from_custom(part.clone(), None)),
-                    );
-                    parts.push(ContentPart::ToolCall(ToolCall {
-                        call_id: item["call_id"]
-                            .as_str()
-                            .ok_or("function_call has no call_id")?
-                            .to_owned(),
-                        fn_name: item["name"]
-                            .as_str()
-                            .ok_or("function_call has no name")?
-                            .to_owned(),
-                        fn_arguments: arguments,
-                        thought_signatures: item["thought_signatures"].as_array().map(|values| {
-                            values
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        }),
-                    }));
-                    reasoning.extend(
-                        item["reasoning_content"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .map(|text| ContentPart::ReasoningContent(text.to_owned())),
-                    );
-                    signatures.extend(
-                        item["thought_signatures"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .map(|signature| ContentPart::ThoughtSignature(signature.to_owned())),
-                    );
-                }
-                index += 1;
-            }
-            parts.extend(custom);
-            parts.extend(reasoning);
-            parts.extend(signatures);
-            if !parts.is_empty() {
-                messages.push(ChatMessage::assistant(MessageContent::from_parts(parts)));
-            }
-            continue;
-        }
-        index += 1;
-    }
-    let mut chat = ChatRequest::new(messages).with_system(instructions);
-    if let Some(tools) = request["tools"].as_array() {
-        chat = chat.with_tools(tools.iter().filter_map(tool_from));
-    }
-    let tool_choice = match request["tool_choice"].as_str() {
-        Some(choice) => Some(match choice {
-            "none" => ToolChoice::None,
-            "auto" => ToolChoice::Auto,
-            "required" => ToolChoice::Required,
-            _ => return Err(format!("unsupported tool_choice {choice:?}").into()),
-        }),
-        None => None,
-    };
-    Ok((chat, tool_choice))
-}
-
-/// A user message; its images follow the text as image parts.
-fn user_message(text: String, item: &Value) -> ChatMessage {
-    let images = item["images"]
-        .as_array()
-        .filter(|images| !images.is_empty());
-    let Some(images) = images else {
-        return ChatMessage::user(text);
-    };
-    let mut parts = vec![ContentPart::Text(text)];
-    parts.extend(images.iter().filter_map(|image| {
-        Some(ContentPart::from_binary_base64(
-            image["mime"].as_str()?,
-            image["data"].as_str()?,
-            None,
-        ))
-    }));
-    ChatMessage::user(MessageContent::from_parts(parts))
-}
-
-fn content_text(item: &Value) -> String {
-    let text = if let Some(text) = item["content"].as_str() {
-        text.to_owned()
-    } else {
-        item["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|part| part["text"].as_str())
-            .collect()
-    };
-    let Some(id) = item["from"].as_str() else {
-        return text;
-    };
-    let name = item["from_name"].as_str().unwrap_or("");
-    let depth = item["depth"].as_u64().unwrap_or(0);
-    let from = if name.is_empty() {
-        escape_attr(id)
-    } else {
-        format!("{} {}", escape_attr(id), escape_attr(name))
-    };
-    let mut tag = format!("from=\"{from}\" depth=\"{depth}\"");
-    if let Some(kind) = item["kind"].as_str() {
-        tag.push_str(&format!(" kind=\"{}\"", escape_attr(kind)));
-    }
-    if let Some(question) = item["question_id"].as_str() {
-        tag.push_str(&format!(" question_id=\"{}\"", escape_attr(question)));
-    }
-    format!(
-        "<praxis-message {tag}>{}</praxis-message>",
-        escape_body(&text)
-    )
-}
-
-fn escape_attr(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('"', "&quot;")
-}
-
-fn escape_body(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;")
-}
-
 fn take_auth_headers(headers: &mut BTreeMap<String, String>) -> Option<String> {
     let authorization = headers.iter().find_map(|(name, value)| {
         name.eq_ignore_ascii_case("authorization")
@@ -1907,18 +1728,6 @@ fn bearer_token(value: &str) -> Option<String> {
     scheme
         .eq_ignore_ascii_case("bearer")
         .then(|| token.trim().to_owned())
-}
-
-fn tool_from(tool: &Value) -> Option<Tool> {
-    let name = tool["name"].as_str()?;
-    let mut mapped = Tool::new(name);
-    if let Some(description) = tool["description"].as_str() {
-        mapped = mapped.with_description(description);
-    }
-    if let Some(parameters) = tool.get("parameters") {
-        mapped = mapped.with_schema(parameters.clone());
-    }
-    Some(mapped)
 }
 
 fn reasoning_effort(effort: &str) -> Result<ReasoningEffort> {
@@ -2989,6 +2798,7 @@ fn server_delay_info_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::projection::content_text;
 
     #[test]
     fn filtered_and_failed_stops_are_terminal() {
@@ -3943,6 +3753,137 @@ mod tests {
             crate::web_search::global_cache().get(&key),
             crate::web_search::SearchCapability::Hosted { .. }
         ));
+    }
+
+    #[test]
+    fn a_model_without_image_input_gets_a_projected_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = httpmock::MockServer::start();
+        let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let calls_srv = Arc::clone(&calls);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        server.mock(|when, then| {
+            when.method("POST");
+            then.respond_with(move |req| {
+                let body: Value = serde_json::from_slice(&req.body_vec()).unwrap();
+                calls_srv.lock().unwrap().push(body);
+                if attempts_srv.fetch_add(1, Ordering::Relaxed) == 0 {
+                    httpmock::HttpMockResponse::builder()
+                        .status(400)
+                        .header("content-type", "application/json")
+                        .body(r#"{"error":{"message":"model does not support image input"}}"#)
+                        .build()
+                } else {
+                    let event = r#"{"type":"response.completed","response":{"id":"r1","model":"m","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1}}}"#;
+                    httpmock::HttpMockResponse::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(format!("event: response.completed\r\ndata: {event}\r\n\r\n"))
+                        .build()
+                }
+            });
+        });
+        let mut chat = Chat::new(
+            RuntimeModel {
+                key: "no-vision/m".into(),
+                id: "m".into(),
+                api: ModelApi::OpenaiResponses,
+                base_url: Some(server.url("/v1")),
+                api_key: Some("test".into()),
+                max_tokens: 1024,
+                headers: BTreeMap::new(),
+                auth: None,
+                pricing: None,
+            },
+            None,
+        )
+        .unwrap();
+        let req = json!({
+            "instructions": "be brief",
+            "input": [{
+                "role": "user",
+                "content": "look [image #1]",
+                "images": [{"mime": "image/png", "data": "iVBORw0KGgo=", "name": "a.png"}],
+            }],
+            "tools": [],
+        });
+        let snapshot = req.clone();
+        let res = chat.respond(req).unwrap();
+        assert_eq!(res.output[0]["content"][0]["text"], "ok");
+        assert_eq!(res.output[0]["provenance"]["api"], "openai-responses");
+        let bodies = calls.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].to_string().contains("input_image"));
+        let second = bodies[1].to_string();
+        assert!(!second.contains("input_image"), "{second}");
+        assert!(second.contains("image omitted"), "{second}");
+        assert_eq!(snapshot["input"][0]["images"][0]["mime"], "image/png");
+    }
+
+    #[test]
+    fn an_image_format_error_does_not_mark_the_route_without_vision() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = httpmock::MockServer::start();
+        let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let calls_srv = Arc::clone(&calls);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        server.mock(|when, then| {
+            when.method("POST");
+            then.respond_with(move |req| {
+                let body: Value = serde_json::from_slice(&req.body_vec()).unwrap();
+                calls_srv.lock().unwrap().push(body);
+                if attempts_srv.fetch_add(1, Ordering::Relaxed) == 0 {
+                    httpmock::HttpMockResponse::builder()
+                        .status(400)
+                        .header("content-type", "application/json")
+                        .body(r#"{"error":{"message":"unsupported image format: image/webp"}}"#)
+                        .build()
+                } else {
+                    let event = r#"{"type":"response.completed","response":{"id":"r1","model":"m","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":1}}}"#;
+                    httpmock::HttpMockResponse::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(format!("event: response.completed\r\ndata: {event}\r\n\r\n"))
+                        .build()
+                }
+            });
+        });
+        let mut chat = Chat::new(
+            RuntimeModel {
+                key: "vision/m".into(),
+                id: "m".into(),
+                api: ModelApi::OpenaiResponses,
+                base_url: Some(server.url("/v1")),
+                api_key: Some("test".into()),
+                max_tokens: 1024,
+                headers: BTreeMap::new(),
+                auth: None,
+                pricing: None,
+            },
+            None,
+        )
+        .unwrap();
+        let req = json!({
+            "instructions": "be brief",
+            "input": [{
+                "role": "user",
+                "content": "look [image #1]",
+                "images": [{"mime": "image/png", "data": "iVBORw0KGgo=", "name": "a.png"}],
+            }],
+            "tools": [],
+        });
+        assert!(chat.respond(req.clone()).is_err());
+        let res = chat.respond(req).unwrap();
+        assert_eq!(res.output[0]["content"][0]["text"], "ok");
+        let bodies = calls.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].to_string().contains("input_image"));
+        assert!(bodies[1].to_string().contains("input_image"));
+        assert!(!bodies[1].to_string().contains("image omitted"));
     }
 
     #[test]

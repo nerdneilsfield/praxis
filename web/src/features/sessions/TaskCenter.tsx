@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ListChecks } from "lucide-react";
-import { newClientMsgId, rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
+import { newClientMsgId } from "../../rpc/client";
 import type { SessionSummary } from "../../rpc/types.generated";
 import { useAppStore, useSuspendNativeBrowser } from "../../stores/app";
 

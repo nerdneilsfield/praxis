@@ -220,7 +220,61 @@ pub struct DownloadEntry {
     pub expires_at: Instant,
 }
 
+pub(super) struct BrowserSession {
+    pub device: String,
+    expires: u64,
+    revoked: tokio::sync::watch::Receiver<bool>,
+}
+
+impl BrowserSession {
+    pub async fn ended(session: Option<Self>) {
+        let Some(mut session) = session else {
+            return std::future::pending::<()>().await;
+        };
+        let ttl = Duration::from_secs(session.expires.saturating_sub(unix_now_secs()));
+        tokio::select! {
+            _ = session.revoked.wait_for(|v| *v) => {}
+            _ = tokio::time::sleep(ttl) => {}
+        }
+    }
+}
+
+type BrowserSessions = HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>;
+
+// One marker per revoked signed payload. Concurrent logouts never overwrite
+// another session's revocation, and expiry needs no separate database.
+fn load_revocations(dir: &Path) -> std::io::Result<BrowserSessions> {
+    let mut sessions = BrowserSessions::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(sessions),
+        Err(e) => return Err(e),
+    };
+    let now = unix_now_secs();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some((expires, nonce)) = name.to_str().and_then(|s| s.split_once('.')) else {
+            continue;
+        };
+        let Ok(expires) = expires.parse::<u64>() else {
+            continue;
+        };
+        if expires <= now {
+            let _ = std::fs::remove_file(entry.path());
+        } else {
+            sessions.insert(
+                nonce.to_owned(),
+                (expires, tokio::sync::watch::channel(true).0),
+            );
+        }
+    }
+    Ok(sessions)
+}
+
 pub struct AuthManager {
+    revocations: Option<std::path::PathBuf>,
+    sessions: Mutex<BrowserSessions>,
     no_auth: bool,
     trusted_proxies: Vec<IpRule>,
     trusted_clients: Vec<IpRule>,
@@ -260,7 +314,7 @@ impl AuthManager {
         };
 
         let token_hash = effective_token.as_deref().map(sha256_bytes);
-        let signing_key = if effective_no_auth {
+        let mut signing_key = if effective_no_auth {
             random_bytes_32()
         } else if let Some(tok) = configured_token.as_deref() {
             let mut h = Sha256::new();
@@ -273,6 +327,17 @@ impl AuthManager {
                 .unwrap_or_else(random_bytes_32)
         };
 
+        let revocations = state_dir
+            .filter(|_| !effective_no_auth)
+            .map(|path| path.join("web-revoked"));
+        let sessions = match revocations.as_deref().map(load_revocations).transpose() {
+            Ok(sessions) => sessions.unwrap_or_default(),
+            Err(error) => {
+                tracing::error!(%error, "cannot read revoked sessions, rejecting persisted cookies");
+                signing_key = random_bytes_32();
+                BrowserSessions::new()
+            }
+        };
         let mut pairing_codes = HashMap::new();
         let pair_code = if effective_no_auth {
             None
@@ -290,6 +355,8 @@ impl AuthManager {
             .collect();
 
         let manager = Self {
+            revocations,
+            sessions: Mutex::new(sessions),
             no_auth: effective_no_auth,
             trusted_proxies: cfg.trusted_proxies,
             trusted_clients: cfg.trusted_clients,
@@ -614,21 +681,68 @@ impl AuthManager {
     }
 
     fn verify_session_cookie(&self, raw: &str) -> bool {
+        self.cookie_identity(raw).is_some_and(|(_, nonce)| {
+            !self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(nonce)
+                .is_some_and(|(_, tx)| *tx.borrow())
+        })
+    }
+
+    pub(super) fn browser_session(&self, headers: &HeaderMap) -> Option<BrowserSession> {
+        let raw = self.extract_session_cookie(headers)?;
+        let (expires, nonce) = self.cookie_identity(&raw)?;
+        let mut sessions = self.sessions.lock().unwrap();
+        let now = unix_now_secs();
+        sessions.retain(|_, (exp, _)| *exp > now);
+        let (_, tx) = sessions
+            .entry(nonce.to_owned())
+            .or_insert_with(|| (expires, tokio::sync::watch::channel(false).0));
+        Some(BrowserSession {
+            device: format!("web:{nonce}"),
+            expires,
+            revoked: tx.subscribe(),
+        })
+    }
+
+    fn revoke_cookie(&self, headers: &HeaderMap) -> std::io::Result<()> {
+        let Some(raw) = self.extract_session_cookie(headers) else {
+            return Ok(());
+        };
+        let Some((expires, nonce)) = self.cookie_identity(&raw) else {
+            return Ok(());
+        };
+        let mut sessions = self.sessions.lock().unwrap();
+        let (_, tx) = sessions
+            .entry(nonce.to_owned())
+            .or_insert_with(|| (expires, tokio::sync::watch::channel(false).0));
+        tx.send_replace(true);
+        drop(sessions);
+        if let Some(dir) = &self.revocations {
+            std::fs::create_dir_all(dir)?;
+            std::fs::File::create(dir.join(format!("{expires}.{nonce}")))?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn cookie_identity<'a>(&self, raw: &'a str) -> Option<(u64, &'a str)> {
         let mut parts = raw.split('.');
         let (Some(exp_s), Some(nonce), Some(sig), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
-            return false;
+            return None;
         };
         let Ok(exp) = exp_s.parse::<u64>() else {
-            return false;
+            return None;
         };
         if exp <= unix_now_secs() {
-            return false;
+            return None;
         }
         let payload = format!("{exp_s}.{nonce}");
         let expected = hmac_sha256_b64(&self.signing_key, payload.as_bytes());
-        constant_time_eq(sig.as_bytes(), expected.as_bytes())
+        constant_time_eq(sig.as_bytes(), expected.as_bytes()).then_some((exp, nonce))
     }
 
     fn extract_session_cookie(&self, headers: &HeaderMap) -> Option<String> {
@@ -804,6 +918,14 @@ pub async fn logout_handler(
 ) -> Response {
     if let Err(msg) = state.auth.verify_origin(&headers, peer.ip()) {
         return (StatusCode::FORBIDDEN, msg).into_response();
+    }
+    if let Err(error) = state.auth.revoke_cookie(&headers) {
+        tracing::error!(%error, "cannot persist browser logout");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not persist logout",
+        )
+            .into_response();
     }
     let mut resp = Json(serde_json::json!({ "authenticated": false })).into_response();
     resp.headers_mut().insert(
@@ -1192,6 +1314,15 @@ mod tests {
         let (auth2, tok2, _) = AuthManager::new_with_state_dir(cfg(), Some(state.path()));
         assert_ne!(tok1, tok2);
         assert!(auth2.is_authenticated(&req_headers, peer));
+        let session = auth2.browser_session(&req_headers).unwrap();
+        auth2.revoke_cookie(&req_headers).unwrap();
+        assert!(*session.revoked.borrow());
+        assert!(!auth2.is_authenticated(&req_headers, peer));
+        let old = state.path().join("web-revoked/1.expired");
+        std::fs::write(&old, b"").unwrap();
+        let (auth3, _, _) = AuthManager::new_with_state_dir(cfg(), Some(state.path()));
+        assert!(!auth3.is_authenticated(&req_headers, peer));
+        assert!(!old.exists());
     }
 
     #[test]

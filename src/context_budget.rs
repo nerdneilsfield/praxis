@@ -1,68 +1,9 @@
 use crate::{
+    agent::budget::{estimate_tokens, estimate_value_tokens, remaining_before_compact},
     checkpoint::{self, PromptItem},
-    context,
     images::{self, IMAGE_TOKENS},
 };
 use serde_json::{Value, json};
-
-pub const OUTPUT_MIN: usize = 4_096;
-pub const SUMMARY_MAX_OUTPUT_TOKENS: usize = 32_768;
-pub const DEFAULT_MIN_HEADROOM: usize = 16_384;
-const ESTIMATION_HEADROOM_DIVISOR: usize = 20;
-
-/// Automatic compaction threshold computed from the total context window.
-/// Returns `None` when `auto_compact <= 0.0`.
-pub fn auto_compact_threshold(context_window: usize, auto_compact: f64) -> Option<usize> {
-    if !auto_compact.is_finite() || auto_compact <= 0.0 {
-        return None;
-    }
-    let ratio = auto_compact.clamp(0.0, 1.0);
-    let proportional = (context_window as f64 * ratio).round() as usize;
-    let min_headroom = DEFAULT_MIN_HEADROOM.min(context_window / 4);
-    let headroom = proportional.max(min_headroom);
-    Some(context_window.saturating_sub(headroom))
-}
-
-/// Dynamic max-output budget for one request.
-/// Uses a safety margin when `input_tokens` is estimated rather than measured.
-pub fn dynamic_output_budget(
-    context_window: usize,
-    configured_max_output: usize,
-    input_tokens: usize,
-    estimated: bool,
-) -> usize {
-    if configured_max_output == 0 {
-        return 0;
-    }
-    let provider_headroom = if estimated {
-        input_tokens / ESTIMATION_HEADROOM_DIVISOR
-    } else {
-        0
-    };
-    let available = context_window
-        .saturating_sub(input_tokens)
-        .saturating_sub(provider_headroom);
-    configured_max_output.min(OUTPUT_MIN.max(available))
-}
-
-/// Independent output cap for compaction summary requests (<= 32K or configured max).
-pub fn summary_output_budget(
-    context_window: usize,
-    configured_max_output: usize,
-    input_tokens: usize,
-    estimated: bool,
-) -> usize {
-    let cap = if configured_max_output == 0 {
-        SUMMARY_MAX_OUTPUT_TOKENS
-    } else {
-        configured_max_output.min(SUMMARY_MAX_OUTPUT_TOKENS)
-    };
-    dynamic_output_budget(context_window, cap, input_tokens, estimated)
-}
-
-pub fn remaining_before_compact(threshold: Option<usize>, input_tokens: usize) -> Option<usize> {
-    threshold.map(|at| at.saturating_sub(input_tokens))
-}
 
 /// Build the short-lived, structured context status object sent with one model request.
 /// Unavailable optional values are omitted rather than fabricated.
@@ -189,37 +130,15 @@ pub(crate) struct CompactedSummary {
 
 pub(crate) fn item_tokens(item: &PromptItem) -> usize {
     let images = item.value["images"].as_array().map_or(0, Vec::len);
-    context::estimate_value_tokens(&item.value).max(8) + images * IMAGE_TOKENS
+    estimate_value_tokens(&item.value).max(8) + images * IMAGE_TOKENS
 }
 
 fn fixed_tokens(instructions: &str, tools: &Value) -> usize {
-    context::estimate_tokens(instructions) + context::estimate_value_tokens(tools) + 16
+    estimate_tokens(instructions) + estimate_value_tokens(tools) + 16
 }
 
 pub(crate) fn estimate(instructions: &str, tools: &Value, items: &[PromptItem]) -> usize {
     fixed_tokens(instructions, tools) + items.iter().map(item_tokens).sum::<usize>()
-}
-
-pub(crate) fn project(items: &[PromptItem], through: i64) -> std::borrow::Cow<'_, [PromptItem]> {
-    if through == 0 {
-        return std::borrow::Cow::Borrowed(items);
-    }
-    let mut view = items.to_vec();
-    for item in &mut view {
-        if item.seq <= through && item.value["type"] == "function_call_output" {
-            let id = item.value["output"]
-                .as_str()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .as_ref()
-                .and_then(find_output_id);
-            let mut reference = json!({"folded":true,"seq":item.seq});
-            if let Some(id) = id {
-                reference["outputId"] = id.into();
-            }
-            item.value["output"] = reference.to_string().into();
-        }
-    }
-    std::borrow::Cow::Owned(view)
 }
 
 /// The conversation followed by the handoff request, with what the model
@@ -278,18 +197,6 @@ pub(crate) fn compacted_summary(
     }
 }
 
-fn find_output_id(value: &Value) -> Option<String> {
-    match value {
-        Value::Object(map) => map
-            .get("outputId")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| map.values().find_map(find_output_id)),
-        Value::Array(values) => values.iter().find_map(find_output_id),
-        _ => None,
-    }
-}
-
 pub(crate) fn values(items: &[PromptItem]) -> Vec<Value> {
     items.iter().map(|item| item.value.clone()).collect()
 }
@@ -297,47 +204,6 @@ pub(crate) fn values(items: &[PromptItem]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn threshold_uses_total_window_and_respects_zero_and_small_windows() {
-        assert_eq!(auto_compact_threshold(400_000, 0.10), Some(360_000));
-        assert_eq!(auto_compact_threshold(100_000, 0.10), Some(83_616));
-        assert_eq!(auto_compact_threshold(2_500, 0.10), Some(1_875));
-        assert_eq!(auto_compact_threshold(400_000, 0.0), None);
-        assert_eq!(auto_compact_threshold(0, 0.10), Some(0));
-    }
-
-    #[test]
-    fn dynamic_and_summary_output_budgets_shrink_near_window() {
-        assert_eq!(
-            dynamic_output_budget(400_000, 128_000, 100_000, false),
-            128_000
-        );
-        assert_eq!(
-            dynamic_output_budget(400_000, 128_000, 100_000, true),
-            128_000
-        );
-        assert_eq!(
-            dynamic_output_budget(400_000, 128_000, 300_000, false),
-            100_000
-        );
-        assert_eq!(
-            dynamic_output_budget(400_000, 128_000, 300_000, true),
-            85_000
-        );
-        assert_eq!(
-            dynamic_output_budget(400_000, 128_000, 399_000, false),
-            OUTPUT_MIN
-        );
-        assert_eq!(
-            summary_output_budget(400_000, 128_000, 100_000, false),
-            SUMMARY_MAX_OUTPUT_TOKENS
-        );
-        assert_eq!(
-            summary_output_budget(400_000, 16_000, 100_000, false),
-            16_000
-        );
-    }
 
     #[test]
     fn status_json_omits_missing_measured_and_formats_compactly() {

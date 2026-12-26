@@ -2,6 +2,11 @@ use super::{History, Result, insert_event_db, new_id, params};
 use crate::rpc::types::{ForkBoundary, SessionForkResult};
 use serde_json::json;
 
+/// Runs inside the fork's transaction: restores the files and drops the
+/// journal of that restore, so a commit that never happens leaves it to be
+/// rolled back.
+type Restore<'a> = &'a dyn Fn(&rusqlite::Transaction<'_>) -> Result<()>;
+
 impl History {
     pub(crate) fn fork_at(
         &self,
@@ -14,6 +19,9 @@ impl History {
         self.fork_with_files(parent, btw_turns, turn, requested, name, None)
     }
 
+    /// `restore` runs inside the transaction, after the branch is written: it
+    /// restores the files and drops its journal, so a commit that never
+    /// happens leaves the restore to be rolled back.
     pub(crate) fn fork_with_files(
         &self,
         parent: Option<&str>,
@@ -21,12 +29,14 @@ impl History {
         turn: Option<String>,
         requested: Option<ForkBoundary>,
         name: Option<&str>,
-        restore: Option<&dyn Fn() -> Result<()>>,
+        restore: Option<Restore<'_>>,
     ) -> Result<SessionForkResult> {
         let tx = self.db.unchecked_transaction()?;
         let result = self.prepare_fork(turn, requested, restore.is_some())?;
         self.insert_fork(&tx, &result, parent, btw_turns, name, restore)?;
-        tx.commit()?;
+        #[cfg(test)]
+        crate::undo::crash_point("fork-commit");
+        crate::undo::commit(tx)?;
         Ok(result)
     }
 
@@ -95,7 +105,7 @@ impl History {
         parent: Option<&str>,
         btw_turns: &[crate::rpc::types::BtwTurn],
         name: Option<&str>,
-        restore: Option<&dyn Fn() -> Result<()>>,
+        restore: Option<Restore<'_>>,
     ) -> Result<()> {
         let target_workspace = &result.workspace;
         let project = &result.project;
@@ -205,7 +215,7 @@ impl History {
                     (SELECT coalesce(max(seq),0) FROM events WHERE session_id=?3 AND kind NOT IN ('decision_opened','decision_resolved'))",
                 params![target_workspace, self.session, session, result.turn_id],
             )?;
-            restore()?;
+            restore(tx)?;
         }
         Ok(())
     }

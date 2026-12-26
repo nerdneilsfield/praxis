@@ -3,15 +3,16 @@
 use super::{
     PROTOCOL_VERSION, build_id, handlers, rpc_error,
     types::{
-        AgentWaitNotification, AgentWaitParams, ClientInfo, ClientSurfaceInfo, DaemonStatusParams,
-        EventsWatchParams, GroupWaitNotification, GroupWaitParams, InitializeParams,
-        InitializeResult, NotifySendParams, Origin, PeerEventsParams, PortsTunnelNotification,
-        PortsTunnelParams, PortsTunnelWriteParams, RpcErrorCode, SessionAskNotification,
-        SessionAskParams, SessionAskUserParams, SessionBtwNotification, SessionBtwParams,
-        SessionNotification, SessionSubscribeParams, TerminalOutputNotification,
+        AgentWaitNotification, AgentWaitParams, ClientInfo, ClientSurfaceInfo, ControlApplyParams,
+        DaemonStatusParams, EventsWatchParams, GroupWaitNotification, GroupWaitParams,
+        InitializeParams, InitializeResult, NotifySendParams, Origin, PeerEventsParams,
+        PortsTunnelNotification, PortsTunnelParams, PortsTunnelWriteParams, RpcErrorCode,
+        SessionAskNotification, SessionAskParams, SessionAskUserParams, SessionBtwNotification,
+        SessionBtwParams, SessionNotification, SessionSubscribeParams, TerminalOutputNotification,
         TerminalSubscribeParams, WatchNotification,
     },
 };
+use crate::platform::identity::Principal;
 use crate::{Result, config::Permission, daemon, history};
 use jsonrpsee::{
     RpcModule,
@@ -60,8 +61,178 @@ impl RpcContext {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ConnectionMetadata {
+    agent_session: Option<String>,
+    owner_device: Option<String>,
+    bridge_channel: Option<String>,
+}
+
+#[derive(Debug)]
+enum ConnectionIdentity {
+    Local,
+    Browser(Option<String>),
+    Bridge(String),
+    Host { session: Option<String>, mcp: bool },
+}
+
+impl ConnectionIdentity {
+    // The same-user daemon socket is the trust boundary. Client declarations
+    // can narrow its authority. Browser gateways overwrite them before handoff.
+    fn new(name: &str, init: ConnectionMetadata, settings: &crate::config::Daemon) -> Self {
+        match name {
+            "praxis-web" => Self::Browser(init.owner_device),
+            "praxis-host" | "praxis-mcp" => Self::Host {
+                session: init.agent_session,
+                mcp: name == "praxis-mcp",
+            },
+            "praxis-bridge" | "bridge" => Self::Bridge(init.bridge_channel.unwrap_or_default()),
+            "praxis-feishu" => Self::Bridge("feishu".into()),
+            "praxis-telegram" => Self::Bridge("telegram".into()),
+            _ => {
+                let channel = name.strip_prefix("praxis-").unwrap_or(name);
+                if settings.bridge.iter().any(|b| b.name == channel)
+                    || settings.remote.iter().any(|r| r.channel == channel)
+                {
+                    Self::Bridge(channel.into())
+                } else if let Some(channel) = init.bridge_channel {
+                    Self::Bridge(channel)
+                } else {
+                    Self::Local
+                }
+            }
+        }
+    }
+
+    fn resolve(
+        &self,
+        method: &str,
+        params: Params<'_>,
+        settings: &crate::config::Daemon,
+    ) -> std::result::Result<(Principal, Option<String>), &'static str> {
+        #[derive(Default, serde::Deserialize)]
+        struct Source {
+            origin: Option<Origin>,
+            caller: Option<String>,
+            author_session_id: Option<String>,
+            session_id: Option<String>,
+        }
+        if params
+            .as_str()
+            .is_some_and(|raw| raw.trim_start().starts_with('['))
+        {
+            return Err("named request parameters required");
+        }
+        let source = params
+            .parse::<Option<Source>>()
+            .map_err(|_| "invalid request identity")?
+            .unwrap_or_default();
+        let actor = match self {
+            Self::Browser(device) if source.origin.is_none() => Principal::Owner {
+                device: device.clone(),
+            },
+            Self::Browser(_) => return Err("browser cannot assert a bridge identity"),
+            Self::Host { session, mcp } if source.origin.is_none() => {
+                let bound = session
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or("missing delegated session")?;
+                if source.caller.as_deref().is_some_and(|id| id != bound)
+                    || source
+                        .author_session_id
+                        .as_deref()
+                        .is_some_and(|id| id != bound)
+                {
+                    return Err("delegated caller mismatch");
+                }
+                if (method.starts_with("agent/")
+                    || method.starts_with("group/")
+                    || matches!(
+                        method,
+                        "session/arm_auto"
+                            | "session/ask"
+                            | "session/askUser"
+                            | "session/send"
+                            | "session/enqueue"
+                            | "session/peers"
+                            | "session/handoff"
+                            | "control/apply"
+                            | "session/peerHistory"
+                            | "session/peerStatus"
+                            | "session/inbox"
+                            | "session/cancelDelivery"
+                            | "session/peerCancel"
+                            | "session/peerControl"
+                            | "session/watch"
+                            | "session/unwatch"
+                            | "session/watches"
+                            | "session/events"
+                            | "session/questionReply"
+                            | "session/fork"
+                    ))
+                    && source.session_id.as_deref() != Some(bound)
+                {
+                    return Err("delegated session mismatch");
+                }
+                if *mcp
+                    && method == "control/apply"
+                    && !matches!(
+                        params.parse::<ControlApplyParams>().map(|p| p.control),
+                        Ok(crate::ControlOp::SetTodo(_))
+                    )
+                {
+                    return Err("MCP may only update todos");
+                }
+                if matches!(
+                    method.split_once('/').map(|p| p.0),
+                    Some("schedule" | "jobs" | "artifacts")
+                ) && source
+                    .caller
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty())
+                {
+                    return Err("missing delegated caller");
+                }
+                Principal::Agent {
+                    session: bound.to_owned(),
+                    mcp: *mcp,
+                }
+            }
+            Self::Host { .. } => return Err("agent cannot assert a bridge identity"),
+            Self::Local if source.origin.is_none() => Principal::Owner { device: None },
+            Self::Bridge(_) | Self::Local => {
+                let origin = source.origin.ok_or("missing bridge user")?;
+                if matches!(self, Self::Bridge(channel) if channel != &origin.channel) {
+                    return Err("origin does not match bound bridge channel");
+                }
+                Principal::Bridge(origin)
+            }
+        };
+        if let Principal::Bridge(origin) = &actor {
+            // A caller-only method rejects the field before inspecting the
+            // remote roster. Never reveal whether that user is configured.
+            if !actor.permits_rpc(method) {
+                return Err("unknown field `origin` on local-only method");
+            }
+            if origin.channel.trim().is_empty()
+                || origin.user.trim().is_empty()
+                || !settings
+                    .remote
+                    .iter()
+                    .any(|r| r.channel == origin.channel && r.user == origin.user)
+            {
+                return Err("origin is not a configured remote");
+            }
+        } else if !actor.permits_rpc(method) {
+            return Err("operation unavailable to principal");
+        }
+        Ok((actor, source.session_id))
+    }
+}
+
 #[derive(Default)]
 struct ConnectionState {
+    identity: std::sync::OnceLock<ConnectionIdentity>,
     initialized: AtomicBool,
     build_match: AtomicBool,
     disconnected: Arc<AtomicBool>,
@@ -75,7 +246,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     let mut module = RpcModule::new(svc);
 
     module
-        .register_method("initialize", |params, _, ext| {
+        .register_method("initialize", |params, svc, ext| {
             let conn = ext.get::<Arc<ConnectionState>>().ok_or_else(|| {
                 let err = rpc_error(RpcErrorCode::Failed, "missing connection state");
                 log_rpc_error("initialize", "local", &err);
@@ -88,7 +259,12 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                     None::<()>,
                 ));
             }
+            let init: ConnectionMetadata = params.parse()?;
             let params: InitializeParams = params.parse()?;
+            let identity = ConnectionIdentity::new(&params.client.name, init, &svc.settings);
+            conn.identity
+                .set(identity)
+                .map_err(|_| rpc_error(RpcErrorCode::Denied, "connection already bound"))?;
             let local_build = build_id();
             let build_match = params
                 .build
@@ -145,16 +321,16 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
         handlers::daemon_stop(svc)
     });
 
-    register_blocking_with_surface(&mut module, "turn/start", handlers::turn_start);
+    register_message(&mut module, "turn/start", handlers::turn_start);
     register_blocking(&mut module, "turn/cancel", handlers::turn_cancel);
     register_blocking(&mut module, "inbox/pause", handlers::inbox_pause);
     register_blocking(&mut module, "inbox/resume", handlers::inbox_resume);
     register_blocking(&mut module, "inbox/move", handlers::inbox_move);
     register_blocking(&mut module, "session/inbox", handlers::sender_inbox);
-    register_blocking_with_surface(&mut module, "inbox/queue", handlers::inbox_queue);
-    register_blocking(&mut module, "inbox/inject", handlers::inbox_inject);
-    register_blocking(&mut module, "inbox/steer", handlers::inbox_steer);
-    register_blocking_with_surface(&mut module, "inbox/redirect", handlers::inbox_redirect);
+    register_message(&mut module, "inbox/queue", handlers::inbox_queue);
+    register_message(&mut module, "inbox/inject", handlers::inbox_inject);
+    register_message(&mut module, "inbox/steer", handlers::inbox_steer);
+    register_message(&mut module, "inbox/redirect", handlers::inbox_redirect);
     register_blocking(&mut module, "inbox/dismiss", handlers::inbox_dismiss);
     register_blocking(&mut module, "inbox/delivery", handlers::inbox_delivery);
     register_blocking(
@@ -163,9 +339,11 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
         handlers::cancel_delivery,
     );
     register_blocking(&mut module, "control/apply", handlers::control_apply);
+    register_blocking(&mut module, "decision/get", handlers::decision_get);
     register_blocking(&mut module, "decision/answer", handlers::decision_answer);
     register_blocking(&mut module, "bot/create", handlers::bot_create);
     register_blocking(&mut module, "bot/update", handlers::bot_update);
+    register_message(&mut module, "bot/delivery", handlers::bot_delivery);
     register_blocking(&mut module, "session/create", handlers::session_create);
     register_blocking(&mut module, "session/revert", handlers::session_revert);
     register_blocking(
@@ -205,6 +383,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     );
     register_blocking(&mut module, "session/worktree", handlers::session_worktree);
     register_blocking(&mut module, "session/diff", handlers::session_diff);
+    register_message(&mut module, "session/review", handlers::session_review);
     register_blocking(&mut module, "session/recap", handlers::session_recap);
     register_blocking(&mut module, "session/reply", handlers::session_reply);
     register_blocking(&mut module, "session/pending", handlers::session_pending);
@@ -376,10 +555,16 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
         handlers::session_peer_control,
     );
     register_blocking(&mut module, "session/watch", handlers::session_watch);
-    register_blocking(&mut module, "schedule/add", handlers::schedule_add);
+    register_message(&mut module, "schedule/add", handlers::schedule_add);
+    register_message(&mut module, "schedule/update", handlers::schedule_update);
     register_blocking_default(&mut module, "schedule/list", handlers::schedule_list);
     register_blocking_default(&mut module, "schedule/runs", handlers::schedule_runs);
     register_blocking(&mut module, "schedule/remove", handlers::schedule_remove);
+    register_blocking(
+        &mut module,
+        "schedule/cancelWait",
+        handlers::schedule_cancel_wait,
+    );
     register_blocking(&mut module, "jobs/start", handlers::jobs_start);
     register_blocking_default(&mut module, "jobs/list", handlers::jobs_list);
     register_blocking(&mut module, "jobs/get", handlers::jobs_get);
@@ -1224,7 +1409,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                 })
                 .await;
 
-                let (watching, mut rx, events, drained) = match setup {
+                let (grant, watching, mut rx, events, drained) = match setup {
                     Ok(Ok(data)) => data,
                     Ok(Err(err)) => {
                         log_rpc_error("events/watch", &origin_kind, &err);
@@ -1255,7 +1440,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                         kind: watched.event.kind,
                         payload: watched.event.payload,
                     };
-                    if send_notif(&sink, &notif).await.is_err() {
+                    if ReadGrant::send(grant.as_ref(), &sink, &notif).await.is_err() {
                         return;
                     }
                 }
@@ -1266,12 +1451,12 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                         {
                             continue;
                         }
-                        if send_notif(&sink, notif.as_ref()).await.is_err() {
+                        if ReadGrant::send(grant.as_ref(), &sink, notif.as_ref()).await.is_err() {
                             return;
                         }
                     }
                 }
-                if send_notif(&sink, &WatchNotification::State { caught_up: true })
+                if ReadGrant::send(grant.as_ref(), &sink, &WatchNotification::State { caught_up: true })
                     .await
                     .is_err()
                 {
@@ -1284,7 +1469,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                         maybe = rx.recv() => match maybe {
                             Some(frame) => {
                                 if let daemon::Frame::Watch(notif) = frame
-                                    && send_notif(&sink, notif.as_ref()).await.is_err()
+                                    && ReadGrant::send(grant.as_ref(), &sink, notif.as_ref()).await.is_err()
                                 {
                                     break;
                                 }
@@ -1457,8 +1642,14 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                         return;
                     }
                 };
+                struct Tunnel<'a>(&'a crate::ports::PortManager, &'a str);
+                impl Drop for Tunnel<'_> {
+                    fn drop(&mut self) {
+                        let _ = self.0.close_tunnel(self.1);
+                    }
+                }
+                let _tunnel = Tunnel(&svc.ports, &conn_id);
                 let Ok(sink) = pending.accept().await else {
-                    let _ = svc.ports.close_tunnel(&conn_id);
                     return;
                 };
                 let initial = PortsTunnelNotification {
@@ -1468,7 +1659,6 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                     error: None,
                 };
                 if send_notif(&sink, &initial).await.is_err() {
-                    let _ = svc.ports.close_tunnel(&conn_id);
                     return;
                 }
                 loop {
@@ -1500,7 +1690,6 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                         }
                     }
                 }
-                let _ = svc.ports.close_tunnel(&conn_id);
             },
         )
         .expect("register ports/tunnel");
@@ -1621,13 +1810,14 @@ fn conn_surface(ext: &Extensions) -> Option<ClientSurfaceInfo> {
         .and_then(|conn| conn.surface.lock().unwrap().clone())
 }
 
-fn register_blocking_with_surface<P, R>(
+fn register_message<P, R>(
     module: &mut RpcModule<daemon::Service>,
     name: &'static str,
     handler: fn(
         &daemon::Service,
         P,
         Option<ClientSurfaceInfo>,
+        &Principal,
     ) -> std::result::Result<R, ErrorObjectOwned>,
 ) where
     P: serde::de::DeserializeOwned + Send + 'static,
@@ -1638,9 +1828,13 @@ fn register_blocking_with_surface<P, R>(
             let origin_kind = extract_origin_kind(&params);
             let parsed: P = params.parse()?;
             let surface = conn_surface(&ext);
+            let principal = ext
+                .get::<Principal>()
+                .ok_or_else(|| rpc_error(RpcErrorCode::Denied, "missing request identity"))?
+                .clone();
             let span = tracing::Span::current();
             let res = tokio::task::spawn_blocking(move || {
-                span.in_scope(|| handler(&svc, parsed, surface))
+                span.in_scope(|| handler(&svc, parsed, surface, &principal))
             })
             .await
             .map_err(|err| join_task_error(name, err))?;
@@ -1676,7 +1870,42 @@ fn register_blocking_default<P, R>(
         .unwrap_or_else(|err| panic!("register {name}: {err}"));
 }
 
+/// Keep the original project set as an upper bound. A trust revocation ends
+/// replay and live delivery before the next notification leaves the server.
+struct ReadGrant {
+    state: std::path::PathBuf,
+    projects: Vec<String>,
+}
+
+impl ReadGrant {
+    async fn send<T: serde::Serialize>(
+        grant: Option<&Self>,
+        sink: &SubscriptionSink,
+        notification: &T,
+    ) -> std::result::Result<(), ()> {
+        if let Some(grant) = grant {
+            let state = grant.state.clone();
+            let allowed = tokio::task::spawn_blocking(move || {
+                crate::config::ProjectTrust::trusted(&state).ok()
+            })
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?;
+            if !grant
+                .projects
+                .iter()
+                .all(|p| allowed.iter().any(|root| root == Path::new(p)))
+            {
+                tracing::warn!(target: "praxis::audit", "subscription project access revoked");
+                return Err(());
+            }
+        }
+        send_notif(sink, notification).await
+    }
+}
+
 type SubscribeSetup = (
+    Option<ReadGrant>,
     daemon::Subscription,
     mpsc::Receiver<daemon::Frame>,
     Vec<history::Event>,
@@ -1700,6 +1929,7 @@ async fn accept_session_subscription(
     conn: Option<Arc<ConnectionState>>,
 ) {
     let (
+        grant,
         subscription,
         mut rx,
         events,
@@ -1736,11 +1966,15 @@ async fn accept_session_subscription(
             kind: event.kind,
             payload: event.payload,
         };
-        if send_notif(&sink, &notif).await.is_err() {
+        if ReadGrant::send(grant.as_ref(), &sink, &notif)
+            .await
+            .is_err()
+        {
             return;
         }
     }
-    if send_notif(
+    if ReadGrant::send(
+        grant.as_ref(),
         &sink,
         &SessionNotification::State {
             progress,
@@ -1765,7 +1999,7 @@ async fn accept_session_subscription(
             maybe = rx.recv() => match maybe {
                 Some(frame) => {
                     if let daemon::Frame::Session(notif) = frame
-                        && send_notif(&sink, notif.as_ref()).await.is_err()
+                        && ReadGrant::send(grant.as_ref(), &sink, notif.as_ref()).await.is_err()
                     {
                         break;
                     }
@@ -1796,6 +2030,7 @@ fn prepare_watch(
     after: i64,
 ) -> std::result::Result<
     (
+        Option<ReadGrant>,
         daemon::Watching,
         mpsc::Receiver<daemon::Frame>,
         Vec<history::Watched>,
@@ -1864,7 +2099,15 @@ fn prepare_watch(
         drained
     };
 
-    Ok((watching, rx, events, drained))
+    let grant = params
+        .origin
+        .as_ref()
+        .and(projects)
+        .map(|projects| ReadGrant {
+            state: svc.state.clone(),
+            projects,
+        });
+    Ok((grant, watching, rx, events, drained))
 }
 
 fn prepare_subscribe(
@@ -1874,7 +2117,7 @@ fn prepare_subscribe(
     snapshot_only: bool,
     origin: Option<&Origin>,
 ) -> std::result::Result<SubscribeSetup, ErrorObjectOwned> {
-    if let Some(origin) = origin {
+    let grant = if let Some(origin) = origin {
         let origin_val = serde_json::json!({"channel": origin.channel, "user": origin.user});
         let remote = daemon::remote(&svc.settings, &origin_val)
             .map_err(|e| rpc_error(RpcErrorCode::Denied, e.to_string()))?;
@@ -1902,7 +2145,13 @@ fn prepare_subscribe(
                 ),
             ));
         }
-    }
+        Some(ReadGrant {
+            state: svc.state.clone(),
+            projects: vec![project],
+        })
+    } else {
+        None
+    };
 
     let slot = daemon::slot(&svc.registry, &svc.state, session_id).map_err(|e| {
         let msg = e.to_string();
@@ -1955,6 +2204,7 @@ fn prepare_subscribe(
     events.extend(tail);
 
     Ok((
+        grant,
         subscription,
         rx,
         events,
@@ -1992,6 +2242,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let conn_id = ConnectionId(NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed));
+    let settings = ctx.svc.settings.clone();
     let svc_stop = ctx.svc;
     let methods = ctx.methods;
     let conn_state = Arc::new(ConnectionState::default());
@@ -2035,6 +2286,7 @@ where
         }
     });
 
+    let mut subscribed = false;
     let mut in_flight: JoinSet<()> = JoinSet::new();
     let mut sub_tasks: JoinSet<()> = JoinSet::new();
     let mut lines = BufReader::new(reader);
@@ -2122,7 +2374,29 @@ where
             continue;
         };
 
-        let rpc_span = tracing::debug_span!("rpc", method = %method_name, conn_id = conn_id.0);
+        let mut ext = ext.clone();
+        let mut principal = None;
+        let mut session = None;
+        if method_name != "initialize" && !matches!(callback, MethodCallback::Unsubscription(_)) {
+            let identity = conn_state.identity.get().expect("initialized connection");
+            match identity.resolve(method_name, req.params(), &settings) {
+                Ok((actor, target)) => {
+                    session = target;
+                    ext.insert(actor.clone());
+                    principal = Some(actor);
+                }
+                Err(reason) => {
+                    tracing::warn!(target: "praxis::audit", method = method_name, conn_id = conn_id.0, request = ?req.id(), ?identity, reason, "denied");
+                    let err =
+                        MethodResponse::error(req.id(), rpc_error(RpcErrorCode::Denied, reason));
+                    if sink_tx.send(err.into_json()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+        let rpc_span = tracing::info_span!(target: "praxis::audit", "rpc", method = %method_name, conn_id = conn_id.0, request = ?req.id(), ?principal, ?session);
         match callback {
             MethodCallback::Sync(cb) => {
                 let resp =
@@ -2150,6 +2424,7 @@ where
                 in_flight.spawn(
                     async move {
                         let resp = fut.await;
+                        tracing::info!(target: "praxis::audit", success = resp.is_success(), error = ?resp.as_error_code(), "rpc completed");
                         if !resp.is_notification() {
                             let _ = tx.send(resp.into_json()).await;
                         }
@@ -2158,6 +2433,7 @@ where
                 );
             }
             MethodCallback::Subscription(cb) => {
+                subscribed = true;
                 let Some(permit) = bounded_subs.acquire() else {
                     tracing::warn!(
                         method = %method_name,
@@ -2188,7 +2464,8 @@ where
                 );
                 sub_tasks.spawn(
                     async move {
-                        let _ = fut.await;
+                        let response = fut.await;
+                        tracing::info!(target: "praxis::audit", success = response.is_success(), "subscription setup");
                     }
                     .instrument(rpc_span),
                 );
@@ -2200,9 +2477,177 @@ where
 
     conn_state.disconnected.store(true, Ordering::Release);
     sub_tasks.abort_all();
+    // jsonrpsee runs subscription bodies in detached tasks. Closing their
+    // sink wakes idle subscribers even when there is no further output.
+    if subscribed {
+        writer_task.abort();
+    }
     while in_flight.join_next().await.is_some() {}
     drop(method_sink);
     drop(sink_tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use crate::config::{Daemon, Remote};
+
+    #[test]
+    fn bridge_binds_channel_but_resolves_each_user() {
+        let mut settings = Daemon::default();
+        for (channel, user) in [("feishu", "a"), ("feishu", "b"), ("other", "a")] {
+            settings.remote.push(Remote {
+                channel: channel.into(),
+                user: user.into(),
+                allow: vec![Permission::Read],
+            });
+        }
+        let bridge = ConnectionIdentity::new(
+            "praxis-feishu",
+            ConnectionMetadata {
+                agent_session: None,
+                owner_device: None,
+                bridge_channel: None,
+            },
+            &settings,
+        );
+        let resolve =
+            |raw: &str| bridge.resolve("daemon/status", Params::new(Some(raw)), &settings);
+        let a = r#"{"origin":{"channel":"feishu","user":"a"}}"#;
+        let b = r#"{"origin":{"channel":"feishu","user":"b"}}"#;
+        assert_ne!(
+            resolve(a).unwrap().0.message_scope(),
+            resolve(b).unwrap().0.message_scope()
+        );
+        assert!(resolve("{}").is_err());
+        assert_eq!(
+            resolve(r#"{"origin":{"channel":"feishu","user":"unknown"}}"#).unwrap_err(),
+            "origin is not a configured remote"
+        );
+        assert!(resolve(r#"{"origin":{"channel":"other","user":"a"}}"#).is_err());
+        assert!(
+            bridge
+                .resolve("bot/create", Params::new(Some(a)), &settings)
+                .is_err()
+        );
+        assert!(
+            ConnectionIdentity::Host {
+                session: Some("bot".into()),
+                mcp: false
+            }
+            .resolve(
+                "decision/answer",
+                Params::new(Some(r#"{"remember":true}"#)),
+                &settings
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn delegated_session_is_bound_before_selecting_a_target() {
+        let settings = Daemon::default();
+        let init = |name: &str, session: Option<&str>| {
+            ConnectionIdentity::new(
+                name,
+                ConnectionMetadata {
+                    owner_device: None,
+                    bridge_channel: None,
+                    agent_session: session.map(str::to_owned),
+                },
+                &settings,
+            )
+        };
+        let host = init("praxis-host", Some("a"));
+        let mcp = init("praxis-mcp", Some("a"));
+        let mine = Params::new(Some(r#"{"session_id":"a"}"#));
+        let other = Params::new(Some(r#"{"session_id":"b"}"#));
+        assert!(
+            host.resolve("session/arm_auto", mine.clone(), &settings)
+                .is_ok()
+        );
+        assert!(
+            host.resolve("session/arm_auto", other.clone(), &settings)
+                .is_err()
+        );
+        assert!(
+            mcp.resolve("session/arm_auto", mine.clone(), &settings)
+                .is_err()
+        );
+        assert!(
+            init("praxis-mcp", None)
+                .resolve("sessions/list", Params::new(None), &settings)
+                .is_err()
+        );
+        let expected = Principal::Agent {
+            session: "a".into(),
+            mcp: true,
+        };
+        for method in [
+            "sessions/list",
+            "session/show",
+            "skills/read",
+            "agents/profiles",
+        ] {
+            assert_eq!(
+                mcp.resolve(method, other.clone(), &settings).unwrap().0,
+                expected
+            );
+        }
+        assert!(mcp.resolve("session/send", mine, &settings).is_ok());
+        assert!(mcp.resolve("session/send", other, &settings).is_err());
+        assert!(
+            mcp.resolve("daemon/stop", Params::new(None), &settings)
+                .is_err()
+        );
+        let todo = Params::new(Some(r#"{"session_id":"a","control":{"set_todo":[]}}"#));
+        assert!(mcp.resolve("control/apply", todo, &settings).is_ok());
+        let change = Params::new(Some(r#"{"session_id":"a","control":{"set_model":"x"}}"#));
+        assert!(mcp.resolve("control/apply", change, &settings).is_err());
+    }
+
+    #[test]
+    fn bot_delivery_management_requires_owner() {
+        let settings = Daemon::default();
+        let spoof = r#"{"op":"grant","caller":"bot","bot_id":"bot","session_id":"chat"}"#;
+        assert!(
+            ConnectionIdentity::Host {
+                session: Some("bot".into()),
+                mcp: false
+            }
+            .resolve("bot/delivery", Params::new(Some(spoof)), &settings)
+            .is_err()
+        );
+        assert!(matches!(
+            ConnectionIdentity::Browser(Some("device".into())).resolve(
+                "bot/delivery",
+                Params::new(Some(spoof)),
+                &settings
+            ),
+            Ok((Principal::Owner { .. }, _))
+        ));
+    }
+
+    #[test]
+    fn browser_cannot_choose_device_or_delegate() {
+        let settings = Daemon::default();
+        let owner = |device: &str| {
+            let mut frame = serde_json::json!({"method":"initialize","params":{"client":["praxis-host","1"],"owner_device":"spoof","bridge_channel":"spoof"}});
+            super::super::owner::browser_frame(&mut frame, None, Some(device));
+            let init = serde_json::from_value(frame["params"].clone()).unwrap();
+            ConnectionIdentity::new(
+                frame["params"]["client"]["name"].as_str().unwrap(),
+                init,
+                &settings,
+            )
+            .resolve("turn/start", Params::new(None), &settings)
+            .unwrap()
+            .0
+        };
+        assert_eq!(owner("a").message_scope(), "owner:a");
+        assert_ne!(owner("a").message_scope(), owner("b").message_scope());
+        assert!(owner("b").permits_rpc("daemon/stop"));
+    }
 }

@@ -50,28 +50,100 @@ impl Gateway {
             _shutdown: shutdown_tx,
         }
     }
+}
 
-    pub fn request(
-        &self,
+// State is owned by one authenticated bridge. Dropping it aborts all HTTP work.
+#[derive(Default)]
+pub(super) struct Requests {
+    tasks: tokio::task::JoinSet<()>,
+    bodies: std::collections::HashMap<String, mpsc::Sender<Value>>,
+}
+
+impl Requests {
+    pub async fn handle(
+        &mut self,
+        web: &Gateway,
         http: Value,
-        replies: mpsc::Sender<String>,
-    ) -> impl Future<Output = ()> + use<> {
-        let router = self.router.clone();
-        async move {
+        replies: &mpsc::Sender<String>,
+        device: &str,
+    ) -> crate::Result<()> {
+        let id = http["id"].as_str().ok_or("missing HTTP request id")?;
+        if http["cancel"] == true {
+            self.bodies.remove(id);
+            return Ok(());
+        }
+        if http.get("method").is_none() {
+            if let Some(sender) = self.bodies.get(id) {
+                let _ = sender.send(http).await;
+            }
+            return Ok(());
+        }
+        while self.tasks.try_join_next().is_some() {}
+        self.bodies.retain(|_, sender| !sender.is_closed());
+        let (sender, mut chunks) = mpsc::channel(1);
+        self.bodies.insert(id.to_owned(), sender);
+        let router = web.router.clone();
+        let device = device.to_owned();
+        let replies = replies.clone();
+        self.tasks.spawn(async move {
             let id = &http["id"];
-            if let Err(error) = forward(router, &http, &replies).await {
+            let result = async {
+                let Some(body) = read_body(&http, &mut chunks, &replies).await? else {
+                    return Ok(());
+                };
+                tokio::select! {
+                    biased;
+                    _ = chunks.recv() => Ok(()),
+                    result = forward(router, &http, body, &replies, &device) => result,
+                }
+            }
+            .await;
+            if let Err(error) = result {
                 let _ = replies
                     .send(json!({"http":id, "error":error.to_string()}).to_string())
                     .await;
             }
+        });
+        Ok(())
+    }
+}
+
+const MAX_BODY: usize = 16 * 1024 * 1024;
+
+// Only dispatch a complete request. A cancelled upload must never become a short write.
+async fn read_body(
+    http: &Value,
+    chunks: &mut mpsc::Receiver<Value>,
+    replies: &mpsc::Sender<String>,
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut body = Vec::new();
+    let mut frame = http;
+    let mut next;
+    loop {
+        STANDARD.decode_vec(frame["body"].as_str().unwrap_or_default(), &mut body)?;
+        if body.len() > MAX_BODY {
+            return Err("HTTP request exceeds 16 MiB".into());
         }
+        if frame["more"] != true {
+            return Ok(Some(body));
+        }
+        replies
+            .send(json!({"http":http["id"],"ack":body.len()}).to_string())
+            .await?;
+        let Some(chunk) = chunks.recv().await else {
+            return Ok(None);
+        };
+        next = chunk;
+        frame = &next;
     }
 }
 
 async fn forward(
     router: Router,
     http: &Value,
+    body: Vec<u8>,
     replies: &mpsc::Sender<String>,
+    device: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let id = &http["id"];
     let mut request = Request::builder()
@@ -81,10 +153,10 @@ async fn forward(
     for (name, value) in http["headers"].as_object().into_iter().flatten() {
         request = request.header(name, value.as_str().unwrap_or_default());
     }
-    let request = request.body(Body::from(
-        STANDARD.decode(http["body"].as_str().unwrap_or_default())?,
-    ))?;
+    let request = request.body(Body::from(body))?;
+    let method = request.method().clone();
     let (parts, body) = router.oneshot(request).await?.into_parts();
+    tracing::info!(target: "praxis::audit", device, %method, status = parts.status.as_u16(), "owner HTTP response");
     let headers: serde_json::Map<_, _> = parts
         .headers
         .iter()
@@ -105,4 +177,41 @@ async fn forward(
         .send(json!({"http":id,"done":true}).to_string())
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn quota_counts_decoded_bytes_and_interrupted_bodies_are_discarded() {
+        let part = STANDARD.encode(vec![42; 1024 * 1024]);
+        let head = json!({"id":"a", "body":part, "more":true});
+        for tail in [Some(""), Some("Kg=="), None] {
+            let (tx, mut chunks) = mpsc::channel(1);
+            let (replies, mut rx) = mpsc::channel::<String>(1);
+            let upload = async {
+                for n in 1..=16 {
+                    let ack: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+                    assert_eq!(ack["ack"], n * 1024 * 1024);
+                    if n < 16 {
+                        tx.send(head.clone()).await.unwrap();
+                    }
+                }
+                if let Some(body) = tail {
+                    tx.send(json!({"body":body})).await.unwrap();
+                }
+                drop(tx);
+            };
+            let (_, result) = tokio::join!(upload, read_body(&head, &mut chunks, &replies));
+            match tail {
+                Some("") => assert_eq!(result.unwrap().unwrap().len(), MAX_BODY),
+                Some(_) => assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "HTTP request exceeds 16 MiB"
+                ),
+                None => assert!(result.unwrap().is_none()),
+            }
+        }
+    }
 }

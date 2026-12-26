@@ -2,6 +2,7 @@
 //! one more daemon client next to the TUI and the CLI. The daemon owns the
 //! session, so the work goes on after the editor closes.
 
+use crate::exec::{Outcome, turn::ToolResult};
 use crate::{
     ControlOp, Result, TurnOp,
     config::{Options, Permissions, REASONING_EFFORTS},
@@ -652,9 +653,13 @@ async fn prompt_turn(
             break;
         }
     }
-    if !caught_up {
-        tracing::warn!(session_id = %id.0, "ACP subscription stream dropped before caught_up");
+    if live.turn.lock().unwrap().cancel {
+        return Ok(StopReason::Cancelled);
     }
+    if !caught_up {
+        return Err(internal("ACP subscription dropped before turn/start"));
+    }
+
     let started: TurnStartResult = client
         .request(
             "turn/start",
@@ -740,14 +745,15 @@ async fn handle_turn_notification(
             if kind == "decision_opened" {
                 return Ok(TurnStep::DecisionOpened(payload));
             }
-            let reason = payload["reason"].as_str().unwrap_or("turn failed");
+            if let Some(outcome) = Outcome::from_event(&kind, &payload) {
+                return Ok(TurnStep::Stop(match outcome {
+                    Outcome::Completed => StopReason::EndTurn,
+                    Outcome::Cancelled(_) => StopReason::Cancelled,
+                    Outcome::Failed(reason) if reason == "output_limit" => StopReason::MaxTokens,
+                    Outcome::Failed(reason) => return Err(internal(reason)),
+                }));
+            }
             match kind.as_str() {
-                "turn_finished" => return Ok(TurnStep::Stop(StopReason::EndTurn)),
-                "turn_cancelled" => return Ok(TurnStep::Stop(StopReason::Cancelled)),
-                "turn_failed" if reason == "output_limit" => {
-                    return Ok(TurnStep::Stop(StopReason::MaxTokens));
-                }
-                "turn_failed" => return Err(internal(reason)),
                 // A plan approved by the user switches the session to build; permission edits
                 // update the permissions picker.
                 "mode_changed" | "sandbox_changed" => {
@@ -1250,18 +1256,21 @@ fn updates(
             )]
         }
         "execution_finished" => {
-            // A finished execution carries the host's JSON result as a string.
-            let result: Value = payload["output"]
-                .as_str()
-                .and_then(|text| serde_json::from_str(text).ok())
-                .unwrap_or_default();
-            let failed = payload.get("error").is_some()
-                || payload.get("unknown").is_some()
-                || result["exitCode"].as_i64().is_some_and(|code| code != 0);
-            let output = result["output"]
+            let tool = ToolResult::read(payload);
+            let failed = tool.failed();
+            let output = tool.native["output"]
                 .as_str()
                 .map_or_else(|| crate::history::output_text(payload), str::to_owned);
-            let preview: String = output.chars().take(PREVIEW_CHARS).collect();
+            let warning = if tool.unknown == Some(true) {
+                "Tool outcome unknown. Verify effects before retrying.\n"
+            } else {
+                ""
+            };
+            let preview: String = warning
+                .chars()
+                .chain(output.chars())
+                .take(PREVIEW_CHARS)
+                .collect();
             vec![SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                 payload["call_id"].as_str().unwrap_or_default().to_owned(),
                 ToolCallUpdateFields::new()
@@ -1294,4 +1303,47 @@ fn first_line(code: &str) -> Option<String> {
     code.lines()
         .find(|line| !line.trim().is_empty())
         .map(|line| line.trim().chars().take(120).collect())
+}
+
+#[test]
+fn replay_diagnostics_do_not_complete_tool_calls() {
+    for (output, expected) in [
+        (
+            "result unknown: execution started but no result was recorded.",
+            ToolCallStatus::Failed,
+        ),
+        (
+            "Conflicting arguments for an existing call_id. Tool was not executed.",
+            ToolCallStatus::Failed,
+        ),
+        (
+            r#"{"exitCode":0,"output":"result unknown"}"#,
+            ToolCallStatus::Completed,
+        ),
+    ] {
+        let event = serde_json::json!({"call_id":"c", "replayed_from":"e1", "output":output});
+        let updates = updates("execution_finished", &event, &mut HashMap::new(), true);
+        let [SessionUpdate::ToolCallUpdate(update)] = updates.as_slice() else {
+            panic!("missing tool update");
+        };
+        assert_eq!(update.fields.status, Some(expected));
+    }
+}
+
+#[test]
+fn orphaned_acp_tool_preserves_partial_output_and_warns_on_replay() {
+    let event = serde_json::json!({
+        "call_id":"unfinished", "acp":true, "unknown":true,
+        "error":"cancelled", "output":"last output"
+    });
+    for replay in [false, true] {
+        let items = updates("execution_finished", &event, &mut HashMap::new(), replay);
+        let [SessionUpdate::ToolCallUpdate(update)] = items.as_slice() else {
+            panic!("missing tool update");
+        };
+        assert_eq!(update.fields.status, Some(ToolCallStatus::Failed));
+        let content = serde_json::to_string(&update.fields.content).unwrap();
+        assert!(content.contains("outcome unknown"));
+        assert!(content.contains("last output"));
+    }
 }

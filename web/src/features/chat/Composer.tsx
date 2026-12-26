@@ -31,15 +31,13 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { rpc, newClientMsgId, RpcError } from "../../rpc/client";
+import { getActiveConnection } from "../../rpc/active";
+import { rpc, useConnection } from "../../rpc/connection";
+import { newClientMsgId, RpcError } from "../../rpc/client";
 import {
-  abortUploadController,
-  clearUploadController,
   generateUploadId,
-  isCurrentUploadController,
   isSupportedVisionImage,
   prepareImageAttachment,
-  registerUploadController,
   uploadSessionFileResumable,
 } from "../../rpc/auth";
 import type { InboxEntry, RpcMethodMap } from "../../rpc/types.generated";
@@ -105,14 +103,20 @@ export function sessionModelSettings(
 
 type ComposerMethod = "turn/start" | "inbox/queue" | "inbox/steer" | "inbox/redirect";
 
-// Keep uncertain sends across reconnects and Composer remounts.
+// Keep uncertain sends across reconnects and Composer remounts. The same session id on
+// another host is another queue: its acknowledgement says nothing about this one.
 const pendingSends = new Map<string, { payload: string; id: string }>();
 
 export async function sendComposerMessage<M extends ComposerMethod>(
   method: M,
   params: RpcMethodMap[M]["params"] & { session_id: string },
 ) {
-  const key = JSON.stringify([params.session_id, method, "replaces" in params && params.replaces]);
+  const key = JSON.stringify([
+    getActiveConnection()?.key,
+    params.session_id,
+    method,
+    "replaces" in params && params.replaces,
+  ]);
   const payload = JSON.stringify(params);
   const previous = pendingSends.get(key);
   const send = previous?.payload === payload ? previous : { payload, id: newClientMsgId() };
@@ -230,6 +234,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const addDraftImage = useAppStore((s) => s.addDraftImage);
   const removeDraftImage = useAppStore((s) => s.removeDraftImage);
   const addDraftFile = useAppStore((s) => s.addDraftFile);
+  // Uploads and attaches that start here keep writing to this host if the user switches.
+  const conn = useConnection();
   const updateDraftFile = useAppStore((s) => s.updateDraftFile);
   const removeDraftFile = useAppStore((s) => s.removeDraftFile);
   const removeDraftComment = useAppStore((s) => s.removeDraftComment);
@@ -632,11 +638,10 @@ export const Composer: React.FC<ComposerProps> = ({
   const startFileUpload = useCallback(
     (targetSessionId: string, fileId: string, file: File, resumeUploadId?: string) => {
       const ctrl = new AbortController();
-      registerUploadController(targetSessionId, fileId, ctrl);
+      const { store, uploads } = conn;
+      uploads.register(targetSessionId, fileId, ctrl);
       const getLiveFile = () =>
-        useAppStore
-          .getState()
-          .drafts[targetSessionId]?.files?.find((f) => f.id === fileId);
+        store.getState().drafts[targetSessionId]?.files?.find((f) => f.id === fileId);
       const prevFile = getLiveFile();
       const modifiedChanged =
         prevFile?.lastModified !== undefined && file.lastModified !== prevFile.lastModified;
@@ -659,14 +664,14 @@ export const Composer: React.FC<ComposerProps> = ({
             expectedLastModified: prevFile?.lastModified,
             signal: ctrl.signal,
             onProgress: ({ pct, uploadId }) => {
-              if (ctrl.signal.aborted || !isCurrentUploadController(fileId, ctrl)) return;
+              if (ctrl.signal.aborted || !uploads.isCurrent(fileId, ctrl)) return;
               const current = getLiveFile();
               if (!current || current.paused) return;
               updateDraftFile(targetSessionId, fileId, { progress: pct, uploadId });
             },
           });
-          if (!isCurrentUploadController(fileId, ctrl)) return;
-          clearUploadController(fileId, ctrl);
+          if (!uploads.isCurrent(fileId, ctrl)) return;
+          uploads.clear(fileId, ctrl);
           if (ctrl.signal.aborted) return;
           const current = getLiveFile();
           if (!current || current.paused) return;
@@ -682,8 +687,8 @@ export const Composer: React.FC<ComposerProps> = ({
             error: undefined,
           });
         } catch (err) {
-          if (!isCurrentUploadController(fileId, ctrl)) return;
-          clearUploadController(fileId, ctrl);
+          if (!uploads.isCurrent(fileId, ctrl)) return;
+          uploads.clear(fileId, ctrl);
           const current = getLiveFile();
           if (!current) return;
           if (ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
@@ -700,23 +705,23 @@ export const Composer: React.FC<ComposerProps> = ({
         }
       })();
     },
-    [pushToast, updateDraftFile],
+    [conn, pushToast, updateDraftFile],
   );
 
   const pauseFileUpload = useCallback(
     (fileId: string) => {
-      abortUploadController(fileId);
+      conn.uploads.abort(fileId);
       updateDraftFile(sessionId, fileId, { uploading: false, paused: true });
     },
-    [sessionId, updateDraftFile],
+    [conn, sessionId, updateDraftFile],
   );
 
   const cancelAndRemoveFile = useCallback(
     (fileId: string) => {
-      abortUploadController(fileId);
+      conn.uploads.abort(fileId);
       removeDraftFile(sessionId, fileId);
     },
-    [removeDraftFile, sessionId],
+    [conn, removeDraftFile, sessionId],
   );
 
   const handleFiles = async (files: FileList | File[]) => {
@@ -973,7 +978,7 @@ export const Composer: React.FC<ComposerProps> = ({
       }
 
       if (typeof detail.text === "string" && detail.text.length > 0) {
-        const curText = useAppStore.getState().drafts[capturedSessionId]?.text ?? "";
+        const curText = conn.store.getState().drafts[capturedSessionId]?.text ?? "";
         const nextText = curText.trim()
           ? `${curText.replace(/\n+$/, "")}\n\n${detail.text}`
           : detail.text;
@@ -991,11 +996,11 @@ export const Composer: React.FC<ComposerProps> = ({
       });
 
       if (detail.autoSend) {
-        const latestDraft = useAppStore.getState().drafts[capturedSessionId] ?? EMPTY_DRAFT;
+        const latestDraft = conn.store.getState().drafts[capturedSessionId] ?? EMPTY_DRAFT;
         const hasPendingUploads = (latestDraft.files ?? EMPTY_FILES).some((f) => f.uploading);
         if (
           !hasPendingUploads &&
-          (useAppStore.getState().pendingImageAddsBySession[capturedSessionId] ?? 0) === 0 &&
+          (conn.store.getState().pendingImageAddsBySession[capturedSessionId] ?? 0) === 0 &&
           sessionIdRef.current === capturedSessionId
         ) {
           void sendActionRef.current("auto");

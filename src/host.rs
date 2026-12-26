@@ -469,6 +469,13 @@ pub(crate) enum Request {
         session_id: String,
         turn_id: Option<String>,
     },
+    #[serde(rename = "bot.delivery")]
+    BotDelivery {
+        action: String,
+        grant_id: Option<String>,
+        delivery_id: Option<String>,
+        text: Option<String>,
+    },
     #[serde(rename = "bot.workspaces")]
     BotWorkspaces,
     #[serde(rename = "bot.createChat")]

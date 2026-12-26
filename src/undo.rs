@@ -76,6 +76,8 @@ impl Workspace {
         if self.baseline.is_some() || self.disabled {
             return Ok(());
         }
+        // The turn must not build on files an interrupted restore left half written.
+        drop(recover(history)?);
         match scan(&history.workspace, &history.state) {
             Ok(baseline) => {
                 self.baseline = Some(baseline);
@@ -278,6 +280,7 @@ fn changed_payload(turn: &str, changes: &[Change]) -> serde_json::Value {
 /// Show and, after approval and a fresh conflict check, apply the newest
 /// turn that recorded workspace changes.
 pub(crate) fn undo(history: &mut History, approver: &mut impl Approver) -> Result<String> {
+    let recovered = recover(history)?;
     let prepared = prepare(history)?;
     let blocked = conflicts(history, &prepared.changes)?;
     if !blocked.is_empty() {
@@ -299,8 +302,17 @@ pub(crate) fn undo(history: &mut History, approver: &mut impl Approver) -> Resul
         )
         .into());
     }
-    apply(&history.workspace, &prepared.changes)?;
-    forget(history, &prepared.turn)?;
+    let op = begin(history, "undo", &prepared.changes)?;
+    let committed = (|| {
+        apply_files(&history.workspace, &prepared.changes)?;
+        let tx = history.db.transaction()?;
+        forget(&tx, &history.session, &prepared.turn)?;
+        finish(&tx, &op.id)?;
+        commit(tx)
+    })();
+    if let Err(error) = committed {
+        return Err(failed(history, &op, error));
+    }
     history.note_reverted(
         prepared
             .changes
@@ -309,7 +321,10 @@ pub(crate) fn undo(history: &mut History, approver: &mut impl Approver) -> Resul
             .collect(),
     );
     Ok(format!(
-        "undid {} ({} file{})",
+        "{}undid {} ({} file{})",
+        recovered
+            .map(|note| format!("{note}\n"))
+            .unwrap_or_default(),
         prepared.turn,
         prepared.changes.len(),
         if prepared.changes.len() == 1 { "" } else { "s" }
@@ -323,16 +338,23 @@ pub(crate) fn revert_fork(
     turn: &str,
     approver: &mut dyn Approver,
 ) -> Result<crate::rpc::types::SessionForkResult> {
+    drop(recover(history)?);
     let changes = range_changes(history, turn)?;
     confirm(history, turn, &changes, approver, false)?;
-    history.fork_with_files(
-        None,
-        &[],
-        Some(turn.to_owned()),
-        Some(crate::rpc::types::ForkBoundary::Before),
-        None,
-        Some(&|| restore(history, &changes)),
-    )
+    let op = begin(history, "revert", &changes)?;
+    history
+        .fork_with_files(
+            None,
+            &[],
+            Some(turn.to_owned()),
+            Some(crate::rpc::types::ForkBoundary::Before),
+            None,
+            Some(&|tx| {
+                restore(history, &changes)?;
+                finish(tx, &op.id)
+            }),
+        )
+        .map_err(|error| failed(history, &op, error))
 }
 
 fn range_changes(history: &History, turn: &str) -> Result<Vec<Change>> {
@@ -400,7 +422,7 @@ fn restore(history: &History, changes: &[Change]) -> Result<()> {
     if !blocked.is_empty() {
         return Err(blocked.join("\n").into());
     }
-    apply(&history.workspace, changes)
+    apply_files(&history.workspace, changes)
 }
 
 fn preview_files(
@@ -425,13 +447,19 @@ fn preview_files(
 }
 
 pub(crate) fn revert_preview(history: &History, turn: &str) -> Result<serde_json::Value> {
-    preview_files(history, turn, &mut range_changes(history, turn)?)
+    let recovered = recover(history)?;
+    let mut preview = preview_files(history, turn, &mut range_changes(history, turn)?)?;
+    if let Some(note) = recovered {
+        preview["recovered"] = json!(note);
+    }
+    Ok(preview)
 }
 
 pub(crate) fn redo(
     branch: &History,
     approver: Option<&mut dyn Approver>,
 ) -> Result<serde_json::Value> {
+    let recovered = recover(branch)?;
     let workspace = branch.workspace.to_string_lossy();
     let (id, turn): (String, String) = branch
         .db
@@ -449,22 +477,32 @@ pub(crate) fn redo(
     }
     if let Some(approver) = approver {
         confirm(&source, &turn, &changes, approver, true)?;
-        let tx = branch.db.unchecked_transaction()?;
-        if tx.execute(
-            "DELETE FROM workspace_redo WHERE workspace=?1 AND branch=?2
-             AND EXISTS (SELECT 1 FROM workspace_redo_ready WHERE workspace=?1 AND branch=?2)",
-            params![workspace, branch.session],
-        )? != 1
-        {
-            return Err("回退记录已变更".into());
-        }
-        restore(&source, &changes)?;
-        tx.commit()?;
-        return Ok(json!({"session_id": id}));
+        let op = begin(branch, "redo", &changes)?;
+        let committed = (|| {
+            let tx = branch.db.unchecked_transaction()?;
+            if tx.execute(
+                "DELETE FROM workspace_redo WHERE workspace=?1 AND branch=?2
+                 AND EXISTS (SELECT 1 FROM workspace_redo_ready WHERE workspace=?1 AND branch=?2)",
+                params![workspace, branch.session],
+            )? != 1
+            {
+                return Err("回退记录已变更".into());
+            }
+            restore(&source, &changes)?;
+            finish(&tx, &op.id)?;
+            commit(tx)
+        })();
+        return match committed {
+            Ok(()) => Ok(json!({"session_id": id})),
+            Err(error) => Err(failed(branch, &op, error)),
+        };
     }
     let mut preview = preview_files(&source, &turn, &mut changes)?;
     preview["source_session_id"] = json!(branch.session);
     preview["target_session_id"] = json!(id);
+    if let Some(note) = recovered {
+        preview["recovered"] = json!(note);
+    }
     Ok(preview)
 }
 
@@ -651,32 +689,10 @@ fn conflicts(history: &History, changes: &[Change]) -> Result<Vec<String>> {
     Ok(conflicts)
 }
 
-fn apply(root: &Path, changes: &[Change]) -> Result<()> {
-    let mut written = Vec::new();
-    if let Err(error) = apply_files(root, changes, &mut written) {
-        if !written.is_empty() {
-            let restore: Vec<_> = written
-                .into_iter()
-                .map(|change| Change {
-                    path: change.path.clone(),
-                    before: change.after.clone(),
-                    after: change.before.clone(),
-                })
-                .collect();
-            if let Err(rollback) = apply_files(root, &restore, &mut Vec::new()) {
-                return Err(format!("{error}；部分文件未能恢复：{rollback}").into());
-            }
-        }
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn apply_files<'a>(
-    root: &Path,
-    changes: &'a [Change],
-    written: &mut Vec<&'a Change>,
-) -> Result<()> {
+/// Stage every file first, check the versions once more, then replace them.
+/// An error leaves the written files as they are: the journal of the restore
+/// puts them back.
+fn apply_files(root: &Path, changes: &[Change]) -> Result<()> {
     let mut staged = Vec::new();
     let mut stage = || -> Result<()> {
         let mut counter = 0u64;
@@ -726,8 +742,10 @@ fn apply_files<'a>(
         }
         return Err(error);
     }
+    #[cfg(test)]
+    let mut renamed = 0;
     let mut staged = staged.into_iter();
-    while let Some((temporary, target, change)) = staged.next() {
+    while let Some((temporary, target, _)) = staged.next() {
         if let Err(error) = fs::rename(&temporary, target) {
             let _ = fs::remove_file(temporary);
             for (temporary, _, _) in staged {
@@ -735,12 +753,16 @@ fn apply_files<'a>(
             }
             return Err(error.into());
         }
-        written.push(change);
+        #[cfg(test)]
+        {
+            renamed += 1;
+            crash_point(&format!("renamed-{renamed}"));
+        }
     }
     for change in changes.iter().filter(|change| change.before.is_none()) {
         let target = root.join(&change.path);
         match fs::remove_file(target) {
-            Ok(()) => written.push(change),
+            Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -788,18 +810,333 @@ fn ensure_parents(root: &Path, parent: &Path) -> Result<()> {
     Ok(())
 }
 
-fn forget(history: &mut History, turn: &str) -> Result<()> {
-    let tx = history.db.transaction()?;
+fn forget(tx: &rusqlite::Transaction<'_>, session: &str, turn: &str) -> Result<()> {
     tx.execute(
         "DELETE FROM workspace_files WHERE session_id=?1 AND turn_id=?2",
-        params![history.session, turn],
+        params![session, turn],
     )?;
     tx.execute(
         "DELETE FROM workspace_turns WHERE session_id=?1 AND turn_id=?2",
-        params![history.session, turn],
+        params![session, turn],
     )?;
-    tx.commit()?;
     Ok(())
+}
+
+/// What one file looked like: enough to tell the versions of a restore apart.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Mark {
+    mode: u32,
+    size: usize,
+    sha256: String,
+}
+
+fn mark(version: Option<&Version>) -> Option<Mark> {
+    version.map(|version| Mark {
+        mode: version.mode,
+        size: version.data.len(),
+        sha256: crate::sha256_hex(&version.data),
+    })
+}
+
+/// One restore in flight. Its journal rows are committed before the first
+/// file changes and deleted by the transaction that records the outcome, so
+/// rows that outlive the lock belong to a restore that was interrupted.
+struct Op {
+    id: String,
+    _lock: OpLock,
+}
+
+/// Held for the whole restore. The kernel drops it when the process dies,
+/// which is what tells an interrupted restore from one that is still running.
+struct OpLock(fs::File);
+
+impl Drop for OpLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// `None` while another session is restoring files of this workspace.
+fn lock(history: &History) -> Result<Option<OpLock>> {
+    let dir = history.state.join("locks");
+    fs::create_dir_all(&dir)?;
+    let key = crate::sha256_hex(workspace_key(history).as_bytes());
+    let file = fs::File::create(dir.join(format!("undo-{key}.lock")))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(OpLock(file))),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+fn workspace_key(history: &History) -> String {
+    history.workspace.to_string_lossy().into_owned()
+}
+
+/// Commit what the restore is about to write, before the first file changes.
+fn begin(history: &History, kind: &str, changes: &[Change]) -> Result<Op> {
+    let lock = lock(history)?.ok_or("该工作区已有一次文件恢复在进行，未修改文件")?;
+    // A restore of another session that could not be put back left its journal.
+    if let Some((id, _)) = pending(history)? {
+        settle(history, &id)?;
+    }
+    let id = crate::history::new_id();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let tx = history.db.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO workspace_ops(id,workspace,kind,created_at) VALUES (?1,?2,?3,?4)",
+        params![id, workspace_key(history), kind, now],
+    )?;
+    for change in changes {
+        let pre = mark(change.after.as_ref());
+        let post = mark(change.before.as_ref());
+        tx.execute(
+            "INSERT INTO workspace_op_files(op_id,path,pre_mode,pre_size,pre_sha256,post_mode,post_size,post_sha256) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                id,
+                change.path,
+                pre.as_ref().map(|mark| mark.mode as i64),
+                pre.as_ref().map(|mark| mark.size as i64),
+                pre.as_ref().map(|mark| mark.sha256.clone()),
+                post.as_ref().map(|mark| mark.mode as i64),
+                post.as_ref().map(|mark| mark.size as i64),
+                post.as_ref().map(|mark| mark.sha256.clone()),
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(Op { id, _lock: lock })
+}
+
+/// Drop the journal in the transaction that records the outcome.
+fn finish(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute("DELETE FROM workspace_op_files WHERE op_id=?1", [id])?;
+    tx.execute("DELETE FROM workspace_ops WHERE id=?1", [id])?;
+    Ok(())
+}
+
+/// Record the outcome. A commit that fails leaves the transaction to roll back.
+pub(crate) fn commit(tx: rusqlite::Transaction<'_>) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_COMMIT.replace(false) {
+        return Err("injected commit failure".into());
+    }
+    Ok(tx.commit()?)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: fail the next outcome commit, as a busy or full database
+    /// would, after the files were already written.
+    static FAIL_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only: die at a named point of a restore, the way a killed process does.
+#[cfg(test)]
+pub(crate) fn crash_point(point: &str) {
+    if env::var("PRAXIS_UNDO_CRASH").is_ok_and(|want| want == point) {
+        std::process::abort();
+    }
+}
+
+/// What an interrupted restore left behind.
+#[derive(Default)]
+struct Report {
+    restored: Vec<String>,
+    /// Changed after the restore was interrupted: left as the user left it.
+    kept: Vec<String>,
+    /// Still holds what the restore wrote, but its earlier version is gone.
+    unrestorable: Vec<String>,
+    /// Cannot be read now, so neither version can be confirmed.
+    unknown: Vec<String>,
+}
+
+impl std::fmt::Display for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |paths: &[String]| {
+            paths
+                .iter()
+                .map(|path| crate::refine::visible(path))
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        let parts: Vec<_> = [
+            (!self.restored.is_empty()).then(|| format!("已恢复 {} 个文件", self.restored.len())),
+            (!self.kept.is_empty()).then(|| {
+                format!(
+                    "保留之后被修改的 {} 个文件：{}",
+                    self.kept.len(),
+                    list(&self.kept)
+                )
+            }),
+            (!self.unrestorable.is_empty()).then(|| {
+                format!(
+                    "{} 个文件停在回退后的内容，原版本快照已淘汰，未能恢复：{}",
+                    self.unrestorable.len(),
+                    list(&self.unrestorable)
+                )
+            }),
+            (!self.unknown.is_empty()).then(|| {
+                format!(
+                    "{} 个文件无法核对，保持现状：{}",
+                    self.unknown.len(),
+                    list(&self.unknown)
+                )
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if parts.is_empty() {
+            return f.write_str("没有文件被改动");
+        }
+        f.write_str(&parts.join("，"))
+    }
+}
+
+fn read_mark(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<Mark>> {
+    let (Some(mode), Some(size), Some(sha256)) = (
+        row.get::<_, Option<i64>>(at)?,
+        row.get::<_, Option<i64>>(at + 1)?,
+        row.get::<_, Option<String>>(at + 2)?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(Mark {
+        mode: mode as u32,
+        size: size as usize,
+        sha256,
+    }))
+}
+
+/// The recorded version with this mark, whichever turn kept it.
+fn snapshot(history: &History, path: &str, mark: &Mark) -> Result<Option<Version>> {
+    let mut stmt = history.db.prepare_cached(
+        "SELECT mode,data FROM workspace_files WHERE path=?1 AND size=?2 AND mode=?3",
+    )?;
+    let rows = stmt.query_map(params![path, mark.size as i64, mark.mode as i64], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })?;
+    for row in rows {
+        let (mode, data) = row?;
+        if crate::sha256_hex(&data) == mark.sha256 {
+            return Ok(Some(Version {
+                mode: mode as u32,
+                data,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Put back what an interrupted restore wrote. A file that holds neither the
+/// version the restore found nor the one it wrote was changed afterwards and
+/// stays as it is. The journal goes once nothing is left to put back.
+fn settle(history: &History, id: &str) -> Result<Report> {
+    let rows = {
+        let mut stmt = history.db.prepare_cached(
+            "SELECT path,pre_mode,pre_size,pre_sha256,post_mode,post_size,post_sha256 \
+             FROM workspace_op_files WHERE op_id=?1 ORDER BY path",
+        )?;
+        let rows = stmt.query_map([id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                read_mark(row, 1)?,
+                read_mark(row, 4)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut report = Report::default();
+    for (path, pre, post) in rows {
+        let Ok(current) = inspect(&history.workspace, Path::new(&path)) else {
+            report.unknown.push(path);
+            continue;
+        };
+        let found = mark(current.as_ref());
+        if found == pre {
+            continue;
+        }
+        if found != post {
+            report.kept.push(path);
+            continue;
+        }
+        let before = match &pre {
+            Some(pre) => match snapshot(history, &path, pre)? {
+                Some(version) => Some(version),
+                None => {
+                    report.unrestorable.push(path);
+                    continue;
+                }
+            },
+            None => None,
+        };
+        apply_files(
+            &history.workspace,
+            &[Change {
+                path: path.clone(),
+                before,
+                after: current,
+            }],
+        )?;
+        report.restored.push(path);
+    }
+    let tx = history.db.unchecked_transaction()?;
+    finish(&tx, id)?;
+    tx.commit()?;
+    Ok(report)
+}
+
+fn pending(history: &History) -> Result<Option<(String, String)>> {
+    Ok(history
+        .db
+        .query_row(
+            "SELECT id,kind FROM workspace_ops WHERE workspace=?1",
+            [workspace_key(history)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Settle an interrupted restore of this workspace before the files are read.
+/// A restore that is still running in another session is left alone.
+pub(crate) fn recover(history: &History) -> Result<Option<String>> {
+    let Some(_lock) = lock(history)? else {
+        return Ok(None);
+    };
+    let Some((id, kind)) = pending(history)? else {
+        return Ok(None);
+    };
+    let kind = match kind.as_str() {
+        "undo" => "撤销",
+        "revert" => "回退",
+        "redo" => "重做",
+        _ => "文件恢复",
+    };
+    let note = format!("上次{kind}中断：{}", settle(history, &id)?);
+    tracing::warn!(
+        session = %history.session,
+        workspace = %history.workspace.display(),
+        "{note}"
+    );
+    Ok(Some(note))
+}
+
+/// The outcome did not commit: put back what the restore wrote, then report
+/// both in one message.
+fn failed(
+    history: &History,
+    op: &Op,
+    error: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    match settle(history, &op.id) {
+        Ok(report) => format!("{error}；{report}").into(),
+        Err(rollback) => format!("{error}；部分文件未能恢复，下次撤销时继续：{rollback}").into(),
+    }
 }
 
 fn validate_relative(path: &str) -> Result<()> {
@@ -1357,7 +1694,11 @@ pub(crate) fn diff(history: &History, range: &TurnRange) -> Result<serde_json::V
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path, process::Command};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+    };
 
     #[test]
     fn revert_fork_restores_range_and_keeps_source() -> crate::Result<()> {
@@ -1506,5 +1847,314 @@ mod tests {
         assert!(scan.excluded.contains(Path::new("sym.txt")));
         assert!(super::read_version(&hard).unwrap().is_some());
         assert!(super::read_version(&link).is_err());
+    }
+
+    struct Approve;
+    impl super::Approver for Approve {
+        fn confirm(&mut self, _: &[String], _: &str) -> crate::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    const NAMES: [&str; 3] = ["a.txt", "b.txt", "c.txt"];
+
+    /// A workspace of three files, all changed from "v0" to "v1" by turn t1.
+    fn three_files(dir: &Path) -> crate::Result<(PathBuf, PathBuf, super::History)> {
+        let ws = dir.join("ws");
+        fs::create_dir(&ws)?;
+        let state = dir.join("state");
+        let mut h = super::History::create(
+            &ws,
+            &state,
+            &crate::config::SessionConfig::default(),
+            &serde_json::json!({}),
+            None,
+        )?;
+        for name in NAMES {
+            fs::write(ws.join(name), "v0")?;
+        }
+        h.begin_turn()?;
+        h.event("turn_started", &serde_json::json!({"kind":"message"}))?;
+        h.event(
+            "user_message",
+            &serde_json::json!({"role":"user","content":"go"}),
+        )?;
+        let mut snapshot = super::Workspace::default();
+        snapshot.begin(&mut h)?;
+        for name in NAMES {
+            fs::write(ws.join(name), "v1")?;
+        }
+        snapshot.finish(&mut h)?;
+        h.event("turn_finished", &serde_json::json!({"text":"ok"}))?;
+        Ok((ws, state, h))
+    }
+
+    #[test]
+    fn review_is_bound_to_snapshot_and_authenticated_device() -> crate::Result<()> {
+        use crate::history::review;
+        use crate::platform::identity::Principal;
+        use crate::rpc::types::SessionReviewParams;
+        let root = tempfile::tempdir()?;
+        let (_, _, mut h) = three_files(root.path())?;
+        let mut value = serde_json::json!({"complete":true});
+        review::attach(&h, h.turn_id(), &mut value)?;
+        let mut request = SessionReviewParams {
+            session_id: h.session.clone(),
+            turn_id: h.turn_id().into(),
+            version: value["review_version"].as_i64().unwrap(),
+            note: "looks good".into(),
+            origin: None,
+        };
+        let actor = Principal::Owner {
+            device: Some("device-a".into()),
+        };
+        assert!(review::add(&mut h.db, &request, &actor)?.is_some());
+        request.version += 1;
+        assert!(review::add(&mut h.db, &request, &actor)?.is_none());
+        review::attach(&h, h.turn_id(), &mut value)?;
+        let reviews = value["reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0]["actor"]["device"], "device-a");
+        Ok(())
+    }
+
+    fn bodies(ws: &Path) -> crate::Result<Vec<String>> {
+        NAMES
+            .iter()
+            .map(|name| Ok(fs::read_to_string(ws.join(name))?))
+            .collect()
+    }
+
+    fn count(state: &Path, sql: &str) -> crate::Result<i64> {
+        let db = rusqlite::Connection::open(state.join("history.db"))?;
+        Ok(db.query_row(sql, [], |row| row.get(0))?)
+    }
+
+    /// The journal rows an interrupted restore left: how many, and how many
+    /// bytes of path and digest text they hold.
+    fn journal(state: &Path) -> crate::Result<(i64, i64)> {
+        let db = rusqlite::Connection::open(state.join("history.db"))?;
+        Ok(db.query_row(
+            "SELECT count(*), coalesce(sum(length(path) + coalesce(length(pre_sha256), 0) \
+             + coalesce(length(post_sha256), 0)), 0) FROM workspace_op_files",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    fn session_id(state: &Path) -> crate::Result<String> {
+        let db = rusqlite::Connection::open(state.join("history.db"))?;
+        Ok(db.query_row("SELECT id FROM sessions", [], |row| row.get(0))?)
+    }
+
+    /// Kill a restore in a child process at `point`.
+    fn crash(dir: &Path, point: &str, op: &str) -> crate::Result<()> {
+        let output = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "undo::tests::crash_child",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("PRAXIS_UNDO_CRASH", point)
+            .env("PRAXIS_UNDO_CRASH_OP", op)
+            .env("PRAXIS_UNDO_CRASH_DIR", dir)
+            .output()?;
+        let survived = fs::read_to_string(dir.join("survived")).ok();
+        assert!(
+            !output.status.success() && survived.is_none(),
+            "the restore was supposed to die at {point}: {:?}, returned {:?}, stderr {}",
+            output.status,
+            survived,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    /// Runs one restore in its own process, which dies at `PRAXIS_UNDO_CRASH`.
+    #[test]
+    #[ignore = "child process of the interrupted restore tests"]
+    fn crash_child() -> crate::Result<()> {
+        let Some(dir) = std::env::var_os("PRAXIS_UNDO_CRASH_DIR") else {
+            return Ok(());
+        };
+        let dir = PathBuf::from(dir);
+        let (_, _, mut h) = three_files(&dir)?;
+        let outcome = match std::env::var("PRAXIS_UNDO_CRASH_OP").as_deref() {
+            Ok("undo") => super::undo(&mut h, &mut Approve),
+            _ => super::revert_fork(&h, "t1", &mut Approve).map(|fork| fork.session_id),
+        };
+        fs::write(dir.join("survived"), format!("{outcome:?}"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_interrupted_revert_is_rolled_back_without_losing_later_edits() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (ws, state) = (dir.path().join("ws"), dir.path().join("state"));
+        crash(dir.path(), "renamed-2", "revert")?;
+        assert_eq!(bodies(&ws)?, ["v0", "v0", "v1"]);
+        assert_eq!(count(&state, "SELECT count(*) FROM sessions")?, 1);
+        assert_eq!(count(&state, "SELECT count(*) FROM workspace_ops")?, 1);
+        let rows = journal(&state)?;
+        assert_eq!(rows.0, 3);
+        eprintln!(
+            "journal of the interrupted revert: {rows:?} (rows, bytes of path and digest text)"
+        );
+
+        // The user edits a file the interrupted restore had already written.
+        fs::write(ws.join("a.txt"), "manual")?;
+        let h = super::History::open(&ws, &state, &session_id(&state)?, true)?;
+        super::revert_preview(&h, "t1")?;
+        assert_eq!(bodies(&ws)?, ["manual", "v1", "v1"]);
+        assert_eq!(count(&state, "SELECT count(*) FROM workspace_ops")?, 0);
+
+        // The later edit is a conflict now, and a retry does not overwrite it.
+        assert!(super::revert_fork(&h, "t1", &mut Approve).is_err());
+        assert_eq!(bodies(&ws)?, ["manual", "v1", "v1"]);
+        fs::write(ws.join("a.txt"), "v1")?;
+        super::revert_fork(&h, "t1", &mut Approve)?;
+        assert_eq!(bodies(&ws)?, ["v0", "v0", "v0"]);
+        assert_eq!(count(&state, "SELECT count(*) FROM sessions")?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_crash_before_the_commit_rolls_every_file_back() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (ws, state) = (dir.path().join("ws"), dir.path().join("state"));
+        crash(dir.path(), "fork-commit", "revert")?;
+        assert_eq!(bodies(&ws)?, ["v0", "v0", "v0"]);
+        assert_eq!(count(&state, "SELECT count(*) FROM sessions")?, 1);
+        assert_eq!(count(&state, "SELECT count(*) FROM workspace_ops")?, 1);
+
+        let h = super::History::open(&ws, &state, &session_id(&state)?, true)?;
+        super::revert_preview(&h, "t1")?;
+        assert_eq!(bodies(&ws)?, ["v1", "v1", "v1"]);
+        assert_eq!(count(&state, "SELECT count(*) FROM workspace_ops")?, 0);
+        super::revert_fork(&h, "t1", &mut Approve)?;
+        assert_eq!(bodies(&ws)?, ["v0", "v0", "v0"]);
+        assert_eq!(count(&state, "SELECT count(*) FROM sessions")?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_without_its_earlier_version_is_reported_not_blamed_on_the_user() -> crate::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let (ws, state) = (dir.path().join("ws"), dir.path().join("state"));
+        crash(dir.path(), "renamed-2", "revert")?;
+        // b.txt loses the snapshot of the version the restore found; a.txt is
+        // replaced by something the restore refuses to read.
+        rusqlite::Connection::open(state.join("history.db"))?.execute(
+            "DELETE FROM workspace_files WHERE side='after' AND path='b.txt'",
+            [],
+        )?;
+        fs::remove_file(ws.join("a.txt"))?;
+        std::os::unix::fs::symlink("c.txt", ws.join("a.txt"))?;
+
+        let h = super::History::open(&ws, &state, &session_id(&state)?, false)?;
+        let note = super::recover(&h)?.unwrap();
+        assert!(
+            note.contains("1 个文件停在回退后的内容，原版本快照已淘汰，未能恢复：b.txt"),
+            "{note}"
+        );
+        assert!(note.contains("1 个文件无法核对，保持现状：a.txt"), "{note}");
+        assert!(!note.contains("之后被修改"), "{note}");
+        assert!(
+            ws.join("a.txt")
+                .symlink_metadata()?
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(ws.join("b.txt"))?, "v0");
+        assert_eq!(fs::read_to_string(ws.join("c.txt"))?, "v1");
+        assert_eq!(count(&state, "SELECT count(*) FROM workspace_ops")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn begin_settles_the_journal_it_finds_under_the_lock() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (ws, state) = (dir.path().join("ws"), dir.path().join("state"));
+        crash(dir.path(), "renamed-2", "revert")?;
+        let h = super::History::open(&ws, &state, &session_id(&state)?, true)?;
+        let changes = super::range_changes(&h, "t1")?;
+        let op = super::begin(&h, "revert", &changes)?;
+        assert_eq!(bodies(&ws)?, ["v1", "v1", "v1"]);
+        assert_eq!(count(&state, "SELECT count(*) FROM workspace_ops")?, 1);
+        drop(op);
+        // Nothing was written under the new journal, so it closes empty.
+        assert!(
+            super::revert_preview(&h, "t1")?["recovered"]
+                .as_str()
+                .is_some_and(|note| note.ends_with("没有文件被改动"))
+        );
+        assert_eq!(count(&state, "SELECT count(*) FROM workspace_ops")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_turn_does_not_build_on_an_interrupted_restore() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (ws, state) = (dir.path().join("ws"), dir.path().join("state"));
+        crash(dir.path(), "renamed-2", "revert")?;
+        let mut h = super::History::open(&ws, &state, &session_id(&state)?, true)?;
+        super::Workspace::default().begin(&mut h)?;
+        assert_eq!(bodies(&ws)?, ["v1", "v1", "v1"]);
+        assert_eq!(count(&state, "SELECT count(*) FROM workspace_ops")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_commit_puts_the_files_back() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (ws, state, h) = three_files(dir.path())?;
+        super::FAIL_COMMIT.set(true);
+        let started = std::time::Instant::now();
+        let error = super::revert_fork(&h, "t1", &mut Approve)
+            .unwrap_err()
+            .to_string();
+        eprintln!(
+            "a failed revert and its rollback took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.contains("injected commit failure") && error.contains("已恢复 3 个文件"),
+            "{error}"
+        );
+        assert_eq!(bodies(&ws)?, ["v1", "v1", "v1"]);
+        assert_eq!(count(&state, "SELECT count(*) FROM sessions")?, 1);
+        assert_eq!(count(&state, "SELECT count(*) FROM workspace_ops")?, 0);
+
+        let fork = super::revert_fork(&h, "t1", &mut Approve)?;
+        assert_eq!(bodies(&ws)?, ["v0", "v0", "v0"]);
+        drop(h);
+        let branch = super::History::open(&ws, &state, &fork.session_id, true)?;
+        super::FAIL_COMMIT.set(true);
+        let error = super::redo(&branch, Some(&mut Approve))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("已恢复 3 个文件"), "{error}");
+        assert_eq!(bodies(&ws)?, ["v0", "v0", "v0"]);
+        assert_eq!(count(&state, "SELECT count(*) FROM workspace_redo")?, 1);
+        super::redo(&branch, Some(&mut Approve))?;
+        assert_eq!(bodies(&ws)?, ["v1", "v1", "v1"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_undo_commit_keeps_the_snapshot_and_the_files() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (ws, state, mut h) = three_files(dir.path())?;
+        super::FAIL_COMMIT.set(true);
+        let error = super::undo(&mut h, &mut Approve).unwrap_err().to_string();
+        assert!(error.contains("已恢复 3 个文件"), "{error}");
+        assert_eq!(bodies(&ws)?, ["v1", "v1", "v1"]);
+        assert_eq!(count(&state, "SELECT count(*) FROM workspace_turns")?, 1);
+        assert_eq!(count(&state, "SELECT count(*) FROM workspace_ops")?, 0);
+        assert!(super::undo(&mut h, &mut Approve)?.starts_with("undid t1"));
+        assert_eq!(bodies(&ws)?, ["v0", "v0", "v0"]);
+        Ok(())
     }
 }

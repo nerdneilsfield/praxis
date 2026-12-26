@@ -49,6 +49,31 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  desktop:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/cache@v5
+        with:
+          path: ~/.bun/install/cache
+          key: bun-desktop-${{ runner.os }}-${{ hashFiles('desktop/bun.lock') }}
+          restore-keys: |
+            bun-desktop-${{ runner.os }}-
+      - name: Install Desktop dependencies
+        run: bun install --frozen-lockfile
+      - name: Typecheck Desktop
+        run: bun run typecheck
+      - name: Desktop tests
+        run: bun test
+      - name: Check Desktop bridge types
+        run: bun run check:bridge
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -66,7 +91,7 @@ jobs:
       - name: Python SDK tests
         run: python3 -m unittest discover -s tests/python
       - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked -p praxis -p praxis-client -p praxis-relay --all-targets -- -D warnings
 
   ubuntu:
     needs: web
@@ -88,8 +113,15 @@ jobs:
           name: web-dist
           path: web/dist
 
+      - name: Check feature combinations
+        run: |
+          cargo check --locked -p praxis --no-default-features
+          cargo check --locked -p praxis --no-default-features --features local
+          cargo test --locked -p praxis-client
       - name: Test
-        run: cargo test --locked
+        run: |
+          cargo test --locked -p praxis -p praxis-client
+          cargo test --locked -p praxis-relay
 
   release-build:
     needs: web

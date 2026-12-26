@@ -44,7 +44,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { rpc, RpcError, newClientMsgId } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
+import { RpcError, newClientMsgId } from "../../rpc/client";
 import { rawWorkspaceFileUrl } from "../../rpc/auth";
 import { useAppStore } from "../../stores/app";
 import { RichMarkdown } from "../../components/RichMarkdown";

@@ -1,0 +1,257 @@
+import { useSyncExternalStore } from "react";
+import { QueryClient } from "@tanstack/react-query";
+import type { StoreApi } from "zustand";
+import {
+  createAppStore,
+  memoryStorage,
+  type AppStore,
+  type KeyValueStorage,
+} from "../stores/app";
+import {
+  getActiveConnection,
+  setActiveConnection,
+  subscribeActiveConnection,
+  type ActiveConnection,
+} from "./active";
+import { UploadTable } from "./auth";
+import { WsRpcClient, type ActiveSubscription, type RpcSocket } from "./client";
+import { SessionSyncManager, type SyncPlatform } from "./sync";
+import type {
+  RpcMethodMap,
+  RpcMethodName,
+  RpcSubscriptionMap,
+  RpcSubscriptionName,
+} from "./types.generated";
+
+export interface ConnectionOptions {
+  /** Locator of the host instance: relay alias, desktop profile id or "local". */
+  key: string;
+  socketFactory?: () => RpcSocket;
+  /** Namespaced storage for this instance's tabs, pins, tags, history and pinned apps. */
+  storage?: KeyValueStorage;
+  platform?: SyncPlatform;
+}
+
+/** One host the browser talks to. Everything it learns or owns lives on this object. */
+export class Connection implements ActiveConnection {
+  readonly key: string;
+  readonly client = new WsRpcClient();
+  readonly uploads = new UploadTable();
+  readonly storage: KeyValueStorage;
+  readonly store: StoreApi<AppStore>;
+  readonly queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { staleTime: 10_000, retry: 1, refetchOnWindowFocus: false },
+    },
+  });
+  readonly sync: SessionSyncManager;
+  /** Set on every activation; the workbench remounts when it changes. */
+  generation = 0;
+  private running = false;
+  /** Results that arrived while another instance was in front, delivered on return. */
+  parked: Array<(switched: boolean) => void> = [];
+
+  constructor(options: ConnectionOptions) {
+    this.key = options.key;
+    this.storage = options.storage ?? memoryStorage();
+    if (options.socketFactory) this.client.socketFactory = options.socketFactory;
+    this.store = createAppStore({ storage: this.storage, uploads: this.uploads });
+    this.sync = new SessionSyncManager({
+      client: this.client,
+      store: this.store,
+      queryClient: this.queryClient,
+      platform: options.platform,
+      activate: () => activateConnection(this.key),
+    });
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    this.sync.start();
+    this.client.start();
+  }
+
+  stop(): void {
+    if (!this.running) return;
+    this.running = false;
+    this.sync.stop();
+    this.client.stop();
+  }
+
+  ackForumPost(postId: string, replyCount: number, createdAt?: number): void {
+    this.sync.ackForumPost(postId, replyCount, createdAt);
+  }
+
+  /** Close for good: stop, abort pending work and drop the private state of this instance. */
+  dispose(): void {
+    flushParked(this, true);
+    this.stop();
+    this.client.dispose();
+    this.uploads.abortAll();
+    this.queryClient.clear();
+    const { drafts } = this.store.getState();
+    for (const draft of Object.values(drafts)) {
+      for (const image of draft.images) {
+        try {
+          URL.revokeObjectURL(image.previewUrl);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.store.setState({
+      sessions: {},
+      drafts: {},
+      decisions: {},
+      pendingComposerAttaches: [],
+      lastGlobalCursor: 0,
+    });
+  }
+}
+
+const connections = new Map<string, Connection>();
+const recent: Connection[] = [];
+let generation = 0;
+
+function activate(conn: Connection): void {
+  if (getActiveConnection() === conn) return;
+  generation += 1;
+  conn.generation = generation;
+  const index = recent.indexOf(conn);
+  if (index >= 0) recent.splice(index, 1);
+  recent.push(conn);
+  setActiveConnection(conn);
+  flushParked(conn, false);
+}
+
+function flushParked(conn: Connection, switched: boolean): void {
+  for (const deliver of conn.parked.splice(0)) deliver(switched);
+}
+
+/** Opens the instance for `key`, or brings the already open one to the front. */
+export function openConnection(options: ConnectionOptions): Connection {
+  const existing = connections.get(options.key);
+  if (existing) {
+    activate(existing);
+    return existing;
+  }
+  const conn = new Connection(options);
+  connections.set(conn.key, conn);
+  activate(conn);
+  return conn;
+}
+
+export function activateConnection(key: string): Connection {
+  const conn = connections.get(key);
+  if (!conn) throw new Error(`Unknown connection: ${key}`);
+  activate(conn);
+  return conn;
+}
+
+/** Closes one instance; the other open instances keep their sockets, timers and state. */
+export function closeConnection(key: string): void {
+  const conn = connections.get(key);
+  if (!conn) return;
+  connections.delete(key);
+  const index = recent.indexOf(conn);
+  if (index >= 0) recent.splice(index, 1);
+  conn.dispose();
+  if (getActiveConnection() !== conn) return;
+  const next = recent[recent.length - 1];
+  if (next) activate(next);
+  else setActiveConnection(null);
+}
+
+export function useActiveConnection(): Connection | null {
+  return useSyncExternalStore(subscribeActiveConnection, getActiveConnection) as Connection | null;
+}
+
+export function useConnection(): Connection {
+  const conn = useActiveConnection();
+  if (!conn) throw new Error("No connection is open for this workbench");
+  return conn;
+}
+
+export function browserStorage(): KeyValueStorage {
+  try {
+    return window.localStorage;
+  } catch {
+    return memoryStorage();
+  }
+}
+
+export function prefixedStorage(base: KeyValueStorage, prefix: string): KeyValueStorage {
+  return {
+    getItem: (key) => base.getItem(prefix + key),
+    setItem: (key, value) => base.setItem(prefix + key, value),
+    removeItem: (key) => base.removeItem(prefix + key),
+  };
+}
+
+export class ConnectionSwitchedError extends Error {
+  constructor(readonly key: string) {
+    super(`Connection ${key} was closed before its result arrived`);
+    this.name = "ConnectionSwitchedError";
+  }
+}
+
+/**
+ * A result belongs to the instance that took the request. It is delivered at once while
+ * that instance is in front, held until the user returns to it, and rejected only when the
+ * instance is closed first. Nothing is ever applied to the host in front.
+ */
+function deliver<T>(
+  conn: Connection,
+  outcome: { ok: true; value: T } | { ok: false; error: unknown },
+): Promise<T> {
+  if (getActiveConnection() === conn) {
+    return outcome.ok ? Promise.resolve(outcome.value) : Promise.reject(outcome.error);
+  }
+  if (!connections.has(conn.key)) return Promise.reject(new ConnectionSwitchedError(conn.key));
+  return new Promise<T>((resolve, reject) => {
+    conn.parked.push((switched) => {
+      if (switched) reject(new ConnectionSwitchedError(conn.key));
+      else if (outcome.ok) resolve(outcome.value);
+      else reject(outcome.error);
+    });
+  });
+}
+
+function active(): Connection {
+  const conn = getActiveConnection() as Connection | null;
+  if (!conn) throw new Error("No connection is open for this workbench");
+  return conn;
+}
+
+/**
+ * RPC of the instance in front of the user. A call is sent on the instance that is active
+ * when it starts; its result is delivered to that instance (see `deliver`).
+ */
+export const rpc = {
+  async call<M extends RpcMethodName>(
+    method: M,
+    params?: RpcMethodMap[M]["params"],
+    options?: { timeoutMs?: number },
+  ): Promise<RpcMethodMap[M]["result"]> {
+    const conn = active();
+    return deliver(
+      conn,
+      await conn.client.call(method, params, options).then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
+    );
+  },
+  async subscribe<S extends RpcSubscriptionName>(
+    method: S,
+    params: RpcSubscriptionMap[S]["params"],
+    onNotification: (payload: RpcSubscriptionMap[S]["notification"]) => void,
+  ): Promise<ActiveSubscription> {
+    const conn = active();
+    const sub = await conn.client.subscribe(method, params, (payload) => {
+      if (getActiveConnection() === conn) onNotification(payload);
+    });
+    return { id: sub.id, unsubscribe: () => sub.unsubscribe() };
+  },
+};

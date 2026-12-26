@@ -1,4 +1,3 @@
-use crate::images::ImageRef;
 use serde_json::Value;
 
 #[derive(Clone, serde::Deserialize)]
@@ -17,21 +16,8 @@ pub(crate) struct Event {
     pub payload: Value,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
-pub struct InboxEntry {
-    pub seq: i64,
-    #[serde(default)]
-    pub order_seq: i64,
-    #[serde(default)]
-    pub sender_managed: bool,
-    pub kind: String,
-    pub text: String,
-    pub target_turn: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<ImageRef>,
-}
+#[cfg(feature = "local")]
+pub use praxis_client::values::InboxEntry;
 
 /// A session as the TUI board lists it.
 #[derive(Clone, Default)]

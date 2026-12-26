@@ -14,7 +14,7 @@ import {
   RefreshCw,
   Wrench,
 } from "lucide-react";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import type { PrCheckInfo, PrReviewComment } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { hasUnsavedFileEditsForWorkspace } from "../files/fileWorkbenchCache";

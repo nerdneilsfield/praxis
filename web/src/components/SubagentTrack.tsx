@@ -11,7 +11,8 @@ import {
   ShieldAlert,
   Square,
 } from "lucide-react";
-import { newClientMsgId, rpc } from "../rpc/client";
+import { rpc } from "../rpc/connection";
+import { newClientMsgId } from "../rpc/client";
 import type { SessionSummary } from "../rpc/types.generated";
 import { useAppStore, type PendingDecisionItem } from "../stores/app";
 

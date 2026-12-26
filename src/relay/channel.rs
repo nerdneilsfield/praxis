@@ -331,6 +331,7 @@ async fn authorize(
         changed.insert(id.to_owned(), device.clone());
         store_devices(&host.dir, &changed)?;
         access.devices = changed;
+        tracing::info!(target: "praxis::audit", device = id, "owner paired");
     }
     invitation
         .cli
@@ -360,14 +361,18 @@ async fn session(host: &Host, offer: Notice) -> Result<()> {
             return Err(err);
         }
     };
+    tracing::info!(target: "praxis::audit", device = %id, "owner authenticated");
     let bridge = async {
+        // Bind the HTTP pool, download tokens and forwarded sockets to this channel.
+        #[cfg(feature = "web")]
+        let web = super::web::Gateway::new(&host.state, host.web_config.as_deref());
         let socket = UnixStream::connect(crate::daemon::socket_path(&host.state)).await?;
         let (rx, mut tx) = socket.into_split();
         up.send(&keys, br#"{"owner":true}"#).await?;
         let (_responses, mut replies) = tokio::sync::mpsc::channel::<String>(8);
         let input = async {
             #[cfg(feature = "web")]
-            let mut requests = tokio::task::JoinSet::new();
+            let mut requests = super::web::Requests::default();
             loop {
                 let message = receive(&mut reader, &keys, MAX_MESSAGE).await?;
                 if message.is_empty() {
@@ -376,11 +381,10 @@ async fn session(host: &Host, offer: Notice) -> Result<()> {
                 let mut frame: serde_json::Value = serde_json::from_slice(&message)?;
                 #[cfg(feature = "web")]
                 if let Some(http) = frame.get_mut("http") {
-                    while requests.try_join_next().is_some() {}
-                    requests.spawn(host.web.request(http.take(), _responses.clone()));
+                    requests.handle(&web, http.take(), &_responses, &id).await?;
                     continue;
                 }
-                crate::rpc::owner::browser_frame(&mut frame, None);
+                crate::rpc::owner::browser_frame(&mut frame, None, Some(&id));
                 tx.write_all(format!("{frame}\n").as_bytes()).await?;
             }
         };

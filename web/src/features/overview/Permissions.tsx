@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Shield } from "lucide-react";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import type { Approval, BotScope, ControlOp, SandboxMode } from "../../rpc/types.generated";
 import { permissionsPresetControl } from "../chat/slashCommands";
 

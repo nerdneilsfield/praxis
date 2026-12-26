@@ -10,7 +10,7 @@ import {
   Send,
   X,
 } from "lucide-react";
-import { rpc } from "../rpc/client";
+import { rpc } from "../rpc/connection";
 import type { ScheduleInfo, ScheduleKind } from "../rpc/types.generated";
 import { useSuspendNativeBrowser } from "../stores/app";
 

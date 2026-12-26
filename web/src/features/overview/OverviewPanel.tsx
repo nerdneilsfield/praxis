@@ -19,7 +19,8 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
-import { rpc, newClientMsgId } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
+import { newClientMsgId } from "../../rpc/client";
 import type {
   ControlOp,
   GoalBlockInfo as GoalBlock,

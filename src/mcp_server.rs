@@ -237,11 +237,12 @@ impl McpServer {
             return Ok(Arc::clone(client));
         }
         let sock = daemon::socket_path(&self.state_dir);
-        let client = RpcClient::connect_unix(
+        let client = RpcClient::connect_agent(
             &sock,
             "praxis-mcp",
             env!("CARGO_PKG_VERSION"),
             Some(build_id().to_owned()),
+            &self.session_id,
         )
         .await
         .map_err(|e| {

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { rpc, RpcError } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
+import { RpcError } from "../../rpc/client";
 import type { ExternalSession } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 

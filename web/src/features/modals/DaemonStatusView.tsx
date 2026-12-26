@@ -693,6 +693,135 @@ const timeoutLabels = {
   goal_check_ms: "目标检查",
 };
 
+type ConfigFieldEntry = {
+  value?: unknown;
+  source?: string;
+  file?: string | null;
+  scope?: string;
+  apply?: string;
+};
+
+const applyLabels: Record<string, string> = {
+  hot: "热更新",
+  next_turn: "下一回合",
+  next_model_request: "下次模型请求",
+  restart: "需重启",
+};
+
+const scopeLabels: Record<string, string> = {
+  cli: "命令行",
+  env: "环境变量",
+  global: "全局配置",
+  project: "项目配置",
+  config: "配置文件",
+  models: "模型目录",
+  catalog: "内置目录",
+  trust: "信任状态",
+  default: "默认值",
+  published: "已发布快照",
+};
+
+export function ConfigSettings({ config }: { config: unknown }) {
+  const data = config as
+    | {
+        fields?: Record<string, ConfigFieldEntry>;
+        version?: string;
+        error?: string | null;
+        stale?: boolean;
+      }
+    | undefined;
+  const fields = data?.fields ?? {};
+  const keys = Object.keys(fields).filter((key) => !key.startsWith("models."));
+  return (
+    <section className="mb-3 text-xs">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <h3 className="text-sm font-semibold">生效配置</h3>
+        {data?.version ? (
+          <span
+            className="mono rounded px-1.5 py-0.5 text-[10px]"
+            style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
+          >
+            版本 {data.version}
+          </span>
+        ) : null}
+        {data?.stale ? (
+          <span
+            className="rounded px-1.5 py-0.5 text-[10px]"
+            style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
+          >
+            上次有效快照
+          </span>
+        ) : null}
+      </div>
+      {data?.error ? (
+        <div
+          className="mb-2 rounded border px-2.5 py-1.5 break-all"
+          style={{
+            borderColor: "var(--border-subtle)",
+            background: "var(--signal-soft)",
+            color: "var(--signal)",
+          }}
+        >
+          配置读取失败：{data.error}
+        </div>
+      ) : null}
+      <dl className="grid grid-cols-1 gap-x-6 sm:grid-cols-2">
+        {keys.map((key) => {
+          const entry = fields[key] ?? {};
+          const value = String(entry.value ?? "");
+          const file = entry.file == null ? null : String(entry.file);
+          const pending = file !== null && file !== value;
+          return (
+            <div
+              key={key}
+              className="flex flex-col gap-0.5 border-b py-1"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <dt
+                className="flex flex-wrap items-center gap-1.5"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                <span className="mono truncate">{key}</span>
+                {entry.apply ? (
+                  <span
+                    className="rounded px-1 text-[10px]"
+                    title="生效时机"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      color: entry.apply === "restart" ? "var(--signal)" : "var(--text-muted)",
+                    }}
+                  >
+                    {applyLabels[entry.apply] ?? entry.apply}
+                  </span>
+                ) : null}
+                {entry.scope ? (
+                  <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    {scopeLabels[entry.scope] ?? entry.scope}
+                  </span>
+                ) : null}
+              </dt>
+              <dd className="mono m-0 break-all" style={{ color: "var(--text-primary)" }}>
+                运行值：{value}
+                {entry.source ? (
+                  <span style={{ color: "var(--text-muted)" }}>（{entry.source}）</span>
+                ) : null}
+              </dd>
+              {file !== null ? (
+                <div
+                  className="mono break-all text-[10px]"
+                  style={{ color: pending ? "var(--signal)" : "var(--text-muted)" }}
+                >
+                  文件值：{file}
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </dl>
+    </section>
+  );
+}
+
 export function TimeoutSettings({ config }: { config: unknown }) {
   const fields = (config as { fields?: Record<string, { value: string }> })?.fields;
   const entries = Object.entries(timeoutLabels).flatMap(([key, label]) => {

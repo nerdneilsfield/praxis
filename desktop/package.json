@@ -13,6 +13,8 @@
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "build": "bun run scripts/build.mjs",
+    "gen:bridge": "bun run scripts/gen-bridge-types.mjs",
+    "check:bridge": "bun run scripts/gen-bridge-types.mjs --check",
     "dev": "bun run build && electron .",
     "stage:bin": "node scripts/stage-bin.mjs",
     "pack": "bun run build && electron-builder --dir",

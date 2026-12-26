@@ -189,7 +189,7 @@ pub(crate) struct History {
 /// Serializes SQLite schema creation/migration inside this process.
 static MIGRATE: Mutex<()> = Mutex::new(());
 
-const SCHEMA_VERSION: i64 = 29;
+const SCHEMA_VERSION: i64 = 34;
 const MAX_POOLED_DBS: usize = 16;
 const MAX_IDLE_PER_DB: usize = 8;
 const MAX_MIGRATED_KEYS: usize = 128;
@@ -381,7 +381,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 27] = [
+const MIGRATIONS: [&str; 32] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -409,6 +409,11 @@ const MIGRATIONS: [&str; 27] = [
     include_str!("../migrations/025.sql"),
     include_str!("../migrations/026.sql"),
     include_str!("../migrations/027.sql"),
+    include_str!("../migrations/028.sql"),
+    include_str!("../migrations/029.sql"),
+    include_str!("../migrations/030.sql"),
+    include_str!("../migrations/031.sql"),
+    include_str!("../migrations/032.sql"),
 ];
 
 fn open_configured(db_path: &Path) -> Result<Connection> {
@@ -442,6 +447,32 @@ fn open_configured(db_path: &Path) -> Result<Connection> {
         return Err(err.into());
     }
     Ok(db)
+}
+
+fn ensure_notifies_holder_turn_column(db: &Connection) -> Result<()> {
+    let has_column = db
+        .prepare("PRAGMA table_info(notifies)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == "holder_turn");
+    if !has_column {
+        let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
+        let recheck = db
+            .prepare("PRAGMA table_info(notifies)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|name| name == "holder_turn");
+        if !recheck {
+            db.execute_batch(
+                "ALTER TABLE notifies ADD COLUMN holder_turn TEXT;\
+                 CREATE INDEX IF NOT EXISTS notifies_holder_turn ON notifies(holder_turn);",
+            )?;
+            tracing::info!("migrated notifies table: added holder_turn column");
+        }
+    }
+    Ok(())
 }
 
 fn ensure_watches_inject_column(db: &Connection) -> Result<()> {
@@ -505,6 +536,7 @@ fn ensure_migrated(db: &mut Connection) -> Result<()> {
         }
     }
     ensure_watches_inject_column(db)?;
+    ensure_notifies_holder_turn_column(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     crate::memory::ensure_memory_columns(&tx)?;
     tx.commit()?;
@@ -1281,8 +1313,10 @@ pub(crate) fn call_artifact(state: &Path, session: &str, seq: i64) -> Result<Pat
         .ok_or_else(|| preview.into())
 }
 
+pub(crate) mod delivery;
 mod fork;
 pub(crate) mod recap;
+pub(crate) mod review;
 pub(crate) mod search;
 pub(crate) mod search_query;
 pub(crate) use search::search;
@@ -2803,26 +2837,80 @@ pub(crate) fn mark_retained(state: &Path, session: &str, seq: i64) -> Result<()>
 }
 
 /// One automatic callback, bound to the turn that carries a send or a spawn.
+/// `holder_turn` is the holder turn that armed it; cancelling that turn
+/// withdraws the callback even if the target keeps running (a delegated or
+/// detached child, or a message to another session).
 pub(crate) struct Notify {
     pub automatic: bool,
     pub holder: String,
     pub depth: u32,
+    pub holder_turn: Option<String>,
 }
 
-pub(crate) fn insert_notify(
-    automatic: bool,
-    state: &Path,
-    holder: &str,
-    depth: u32,
-    target: &str,
-    source_seq: Option<i64>,
-    turn_id: Option<&str>,
-) -> Result<()> {
+pub(crate) struct NewNotify<'a> {
+    pub automatic: bool,
+    pub holder: &'a str,
+    pub depth: u32,
+    pub target: &'a str,
+    pub source_seq: Option<i64>,
+    pub turn_id: Option<&'a str>,
+    pub holder_turn: Option<&'a str>,
+}
+
+pub(crate) fn insert_notify(state: &Path, notify: NewNotify<'_>) -> Result<()> {
     let db = open_state(state)?;
     let id = new_id();
     db.execute(
-        "INSERT INTO notifies(id, holder, depth, target, source_seq, turn_id, automatic) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![id, holder, depth, target, source_seq, turn_id, automatic],
+        "INSERT INTO notifies(id, holder, depth, target, source_seq, turn_id, automatic, holder_turn) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            id,
+            notify.holder,
+            notify.depth,
+            notify.target,
+            notify.source_seq,
+            notify.turn_id,
+            notify.automatic,
+            notify.holder_turn
+        ],
+    )?;
+    Ok(())
+}
+
+/// Drop every callback armed by one holder turn, e.g. when that turn is cancelled.
+pub(crate) fn clear_notifies_for_turn(state: &Path, holder: &str, holder_turn: &str) -> Result<()> {
+    if !state.join("history.db").exists() {
+        return Ok(());
+    }
+    let db = open_state(state)?;
+    db.execute(
+        "DELETE FROM notifies WHERE holder=?1 AND holder_turn=?2",
+        params![holder, holder_turn],
+    )?;
+    Ok(())
+}
+
+/// Whether a turn already ended as cancelled, including before a callback row
+/// was claimed by a racing target completion.
+pub(crate) fn turn_was_cancelled(state: &Path, session: &str, turn: &str) -> Result<bool> {
+    if !state.join("history.db").exists() {
+        return Ok(false);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND turn_id=?2 AND kind='turn_cancelled')",
+        params![session, turn],
+        |row| row.get(0),
+    )?)
+}
+
+fn drop_cancelled_holder_notifies(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "DELETE FROM notifies WHERE id IN (
+            SELECT n.id FROM notifies n JOIN events e ON e.session_id=n.holder
+            WHERE n.holder_turn IS NOT NULL AND e.turn_id=n.holder_turn
+              AND e.kind='turn_cancelled'
+        )",
+        [],
     )?;
     Ok(())
 }
@@ -2871,6 +2959,7 @@ pub(crate) fn recover_completion_reminders(state: &Path) -> Result<()> {
     }
     let mut db = connect(&state.canonicalize()?)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    drop_cancelled_holder_notifies(&tx)?;
     let rows = {
         let mut stmt=tx.prepare(
             "SELECT n.holder,n.target,n.turn_id,min(n.depth),s.name,s.worktree_branch,s.worktree_base,s.workspace,
@@ -2940,9 +3029,10 @@ pub(crate) fn take_notifies(
     }
     let mut db = connect(&state.canonicalize()?)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    drop_cancelled_holder_notifies(&tx)?;
     let rows = {
         let mut stmt = tx.prepare(
-            "SELECT id, holder, depth, automatic FROM notifies WHERE target=?1 AND turn_id=?2",
+            "SELECT id, holder, depth, automatic, holder_turn FROM notifies WHERE target=?1 AND turn_id=?2",
         )?;
         let rows = stmt.query_map(params![target, turn_id], |row| {
             Ok((
@@ -2950,12 +3040,13 @@ pub(crate) fn take_notifies(
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, bool>(3)?,
+                row.get::<_, Option<String>>(4)?,
             ))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let mut notifies = Vec::new();
-    for (id, holder, depth, automatic) in rows {
+    for (id, holder, depth, automatic, holder_turn) in rows {
         if !automatic || !completed {
             tx.execute("DELETE FROM notifies WHERE id=?1", [&id])?;
         }
@@ -2963,6 +3054,7 @@ pub(crate) fn take_notifies(
             automatic,
             holder,
             depth: depth.max(0) as u32,
+            holder_turn,
         });
     }
     tx.commit()?;
@@ -3048,9 +3140,14 @@ pub(crate) struct ScheduleRow {
     pub kind: crate::schedule::ScheduleKind,
     pub spec: String,
     pub next_at: i64,
+    pub version: u64,
+    pub purpose: crate::schedule::SchedulePurpose,
     pub created_by: Option<String>,
     pub created_at: i64,
+    pub claimed_at: Option<i64>,
 }
+
+const SCHEDULE_COLUMNS: &str = "id, session_id, prompt, kind, spec, next_at, created_by, created_at, purpose, version, claimed_at";
 
 fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRow> {
     let kind_str: String = row.get(3)?;
@@ -3064,6 +3161,18 @@ fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRow> {
             )),
         )
     })?;
+    let purpose_str: String = row.get(8)?;
+    let purpose = purpose_str.parse().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            8,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{e}"),
+            )),
+        )
+    })?;
+    let version: i64 = row.get(9)?;
     Ok(ScheduleRow {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -3071,8 +3180,11 @@ fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRow> {
         kind,
         spec: row.get(4)?,
         next_at: row.get(5)?,
+        version: u64::try_from(version).unwrap_or(0),
+        purpose,
         created_by: row.get(6)?,
         created_at: row.get(7)?,
+        claimed_at: row.get(10)?,
     })
 }
 
@@ -3086,12 +3198,19 @@ pub(crate) fn insert_schedule(
     next_at: i64,
     created_by: Option<&str>,
     created_at: i64,
+    purpose: crate::schedule::SchedulePurpose,
 ) -> Result<ScheduleRow> {
     let db = open_state(state)?;
     let id = new_id();
+    // Only user plans keep an owning session; quota recovery is system-owned.
+    let created_by = if purpose == crate::schedule::SchedulePurpose::User {
+        created_by
+    } else {
+        None
+    };
     db.execute(
-        "INSERT INTO schedules(id, session_id, prompt, kind, spec, next_at, created_by, created_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        "INSERT INTO schedules(id, session_id, prompt, kind, spec, next_at, created_by, created_at, purpose, version)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,1)",
         params![
             id,
             session_id,
@@ -3100,7 +3219,8 @@ pub(crate) fn insert_schedule(
             spec,
             next_at,
             created_by,
-            created_at
+            created_at,
+            purpose.as_str()
         ],
     )?;
     Ok(ScheduleRow {
@@ -3110,8 +3230,11 @@ pub(crate) fn insert_schedule(
         kind,
         spec: spec.to_owned(),
         next_at,
+        version: 1,
+        purpose,
         created_by: created_by.map(str::to_owned),
         created_at,
+        claimed_at: None,
     })
 }
 
@@ -3122,8 +3245,7 @@ pub(crate) fn get_schedule(state: &Path, id: &str) -> Result<Option<ScheduleRow>
     let db = connect(&state.canonicalize()?)?;
     Ok(db
         .query_row(
-            "SELECT id, session_id, prompt, kind, spec, next_at, created_by, created_at
-             FROM schedules WHERE id=?1",
+            &format!("SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id=?1"),
             [id],
             schedule_row,
         )
@@ -3222,7 +3344,7 @@ pub(crate) fn usage_windows(
     })?)
 }
 
-/// Schedules waiting to fire, for every session or the sessions of `projects`.
+/// User plans waiting to fire, for every session or the sessions of `projects`.
 pub(crate) fn schedules_pending(state: &Path, projects: Option<&[String]>) -> Result<usize> {
     if !state.join("history.db").exists() {
         return Ok(0);
@@ -3231,7 +3353,8 @@ pub(crate) fn schedules_pending(state: &Path, projects: Option<&[String]>) -> Re
     let projects = projects.map(serde_json::to_string).transpose()?;
     Ok(db.query_row(
         "SELECT count(*) FROM schedules JOIN sessions ON sessions.id=schedules.session_id
-         WHERE ?1 IS NULL OR sessions.project IN (SELECT value FROM json_each(?1))",
+         WHERE purpose='user' AND claimed_at IS NULL
+           AND (?1 IS NULL OR sessions.project IN (SELECT value FROM json_each(?1)))",
         [projects],
         |row| row.get(0),
     )?)
@@ -3241,37 +3364,43 @@ pub(crate) fn list_schedules(
     state: &Path,
     session_id: Option<&str>,
     caller: Option<&str>,
+    include_system: bool,
 ) -> Result<Vec<ScheduleRow>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
     }
     let db = connect(&state.canonicalize()?)?;
+    let purpose = if include_system {
+        ""
+    } else {
+        " AND purpose='user'"
+    };
     match (session_id, caller) {
         (Some(sid), _) => {
-            let mut stmt = db.prepare(
-                "SELECT id, session_id, prompt, kind, spec, next_at, created_by, created_at
-                 FROM schedules WHERE session_id=?1 ORDER BY next_at, created_at, id",
-            )?;
+            let mut stmt = db.prepare(&format!(
+                "SELECT {SCHEDULE_COLUMNS} FROM schedules
+                 WHERE session_id=?1{purpose} ORDER BY next_at, created_at, id"
+            ))?;
             let rows = stmt
                 .query_map([sid], schedule_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         }
         (None, Some(caller)) => {
-            let mut stmt = db.prepare(
-                "SELECT id, session_id, prompt, kind, spec, next_at, created_by, created_at
-                 FROM schedules WHERE session_id=?1 OR created_by=?1 ORDER BY next_at, created_at, id",
-            )?;
+            let mut stmt = db.prepare(&format!(
+                "SELECT {SCHEDULE_COLUMNS} FROM schedules
+                 WHERE (session_id=?1 OR created_by=?1){purpose} ORDER BY next_at, created_at, id"
+            ))?;
             let rows = stmt
                 .query_map([caller], schedule_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         }
         (None, None) => {
-            let mut stmt = db.prepare(
-                "SELECT id, session_id, prompt, kind, spec, next_at, created_by, created_at
-                 FROM schedules ORDER BY next_at, created_at, id",
-            )?;
+            let mut stmt = db.prepare(&format!(
+                "SELECT {SCHEDULE_COLUMNS} FROM schedules
+                 WHERE 1=1{purpose} ORDER BY next_at, created_at, id"
+            ))?;
             let rows = stmt
                 .query_map([], schedule_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3280,13 +3409,115 @@ pub(crate) fn list_schedules(
     }
 }
 
-pub(crate) fn delete_schedule(state: &Path, id: &str) -> Result<bool> {
+pub(crate) enum ScheduleDelete {
+    Deleted,
+    NotFound,
+    Conflict,
+}
+
+fn cancel_pending_deliveries(
+    tx: &rusqlite::Transaction<'_>,
+    schedule_id: &str,
+    reason: &str,
+    now: i64,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE schedule_deliveries SET state='cancelled', reason=?2
+         WHERE schedule_id=?1 AND state IN ('claimed','queued')",
+        params![schedule_id, reason],
+    )?;
+    let _ = now;
+    Ok(())
+}
+
+/// Delete a user plan atomically, checking its revision and revoking any
+/// delivery that has not started yet.
+pub(crate) fn delete_schedule_checked(
+    state: &Path,
+    id: &str,
+    expected_version: Option<u64>,
+) -> Result<ScheduleDelete> {
     if !state.join("history.db").exists() {
-        return Ok(false);
+        return Ok(ScheduleDelete::NotFound);
     }
-    let db = open_state(state)?;
-    let deleted = db.execute("DELETE FROM schedules WHERE id=?1", [id])?;
-    Ok(deleted > 0)
+    let mut db = open_state(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT version, purpose FROM schedules WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((version, _purpose)) = existing else {
+        return Ok(ScheduleDelete::NotFound);
+    };
+    let version = u64::try_from(version).unwrap_or(0);
+    if expected_version.is_some_and(|expected| expected != version) {
+        return Ok(ScheduleDelete::Conflict);
+    }
+    tx.execute("DELETE FROM schedules WHERE id=?1", [id])?;
+    cancel_pending_deliveries(&tx, id, "schedule removed", 0)?;
+    tx.commit()?;
+    Ok(ScheduleDelete::Deleted)
+}
+
+pub(crate) enum ScheduleUpdate {
+    Updated(ScheduleRow),
+    NotFound,
+    Conflict,
+}
+
+/// Replace a user plan's fields atomically, bump its revision and revoke any
+/// delivery that has not started yet so stale prompt/cadence never runs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_schedule_checked(
+    state: &Path,
+    id: &str,
+    expected_version: u64,
+    prompt: &str,
+    kind: crate::schedule::ScheduleKind,
+    spec: &str,
+    next_at: i64,
+) -> Result<ScheduleUpdate> {
+    let mut db = open_state(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing = tx
+        .query_row(
+            &format!("SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id=?1"),
+            [id],
+            schedule_row,
+        )
+        .optional()?;
+    let Some(mut row) = existing else {
+        return Ok(ScheduleUpdate::NotFound);
+    };
+    if row.version != expected_version {
+        return Ok(ScheduleUpdate::Conflict);
+    }
+    let next_version = row.version.saturating_add(1);
+    tx.execute(
+        "UPDATE schedules SET prompt=?2, kind=?3, spec=?4, next_at=?5, version=?6, claimed_at=NULL
+         WHERE id=?1 AND version=?7",
+        params![
+            id,
+            prompt,
+            kind.as_str(),
+            spec,
+            next_at,
+            next_version as i64,
+            expected_version as i64
+        ],
+    )?;
+    cancel_pending_deliveries(&tx, id, "schedule updated", 0)?;
+    tx.commit()?;
+    row.prompt = prompt.to_owned();
+    row.kind = kind;
+    row.spec = spec.to_owned();
+    row.next_at = next_at;
+    row.version = next_version;
+    row.claimed_at = None;
+    Ok(ScheduleUpdate::Updated(row))
 }
 
 pub(crate) fn next_schedule_due_ms(state: &Path) -> Result<Option<i64>> {
@@ -3294,7 +3525,11 @@ pub(crate) fn next_schedule_due_ms(state: &Path) -> Result<Option<i64>> {
         return Ok(None);
     }
     let db = connect(&state.canonicalize()?)?;
-    Ok(db.query_row("SELECT MIN(next_at) FROM schedules", [], |row| row.get(0))?)
+    Ok(db.query_row(
+        "SELECT MIN(next_at) FROM schedules WHERE claimed_at IS NULL",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn due_schedules(state: &Path, now_ms: i64) -> Result<Vec<ScheduleRow>> {
@@ -3302,27 +3537,44 @@ pub(crate) fn due_schedules(state: &Path, now_ms: i64) -> Result<Vec<ScheduleRow
         return Ok(Vec::new());
     }
     let db = connect(&state.canonicalize()?)?;
-    let mut stmt = db.prepare(
-        "SELECT id, session_id, prompt, kind, spec, next_at, created_by, created_at
-         FROM schedules WHERE next_at <= ?1 ORDER BY next_at, rowid",
-    )?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT {SCHEDULE_COLUMNS} FROM schedules
+         WHERE next_at <= ?1 AND claimed_at IS NULL ORDER BY next_at, rowid"
+    ))?;
     let rows = stmt
         .query_map([now_ms], schedule_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
 
-pub(crate) const QUOTA_PARK_CREATOR: &str = "quota-park";
+/// Explicitly cancel the session's pending quota-recovery wake. Returns the
+/// removed schedule id when one was waiting.
+pub(crate) fn cancel_quota_park_schedules(
+    state: &Path,
+    session_id: &str,
+) -> Result<Option<String>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let mut db = open_state(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let ids: Vec<String> = tx
+        .prepare("SELECT id FROM schedules WHERE session_id=?1 AND purpose='quota_park' ORDER BY next_at")?
+        .query_map([session_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in &ids {
+        cancel_pending_deliveries(&tx, id, "quota wait cancelled", 0)?;
+    }
+    tx.execute(
+        "DELETE FROM schedules WHERE session_id=?1 AND purpose='quota_park'",
+        [session_id],
+    )?;
+    tx.commit()?;
+    Ok(ids.into_iter().next())
+}
 
 pub(crate) fn delete_quota_park_schedules(state: &Path, session_id: &str) -> Result<()> {
-    if !state.join("history.db").exists() {
-        return Ok(());
-    }
-    let db = open_state(state)?;
-    db.execute(
-        "DELETE FROM schedules WHERE session_id=?1 AND created_by=?2",
-        params![session_id, QUOTA_PARK_CREATOR],
-    )?;
+    cancel_quota_park_schedules(state, session_id)?;
     Ok(())
 }
 
@@ -3342,17 +3594,176 @@ pub(crate) fn consecutive_quota_parks(state: &Path, session_id: &str) -> Result<
 }
 
 pub(crate) fn delete_due_schedule(state: &Path, id: &str, expected_next_at: i64) -> Result<bool> {
-    let db = open_state(state)?;
-    let rows = db.execute(
+    let mut db = open_state(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let rows = tx.execute(
         "DELETE FROM schedules WHERE id=?1 AND next_at=?2",
         params![id, expected_next_at],
     )?;
+    if rows > 0 {
+        cancel_pending_deliveries(&tx, id, "schedule dropped", 0)?;
+    }
+    tx.commit()?;
     Ok(rows > 0)
 }
 
+/// Revision/state gate for a scheduled inbox delivery.
+pub(crate) enum DeliveryGate {
+    /// Ordinary message, not tied to a schedule.
+    None,
+    /// The delivery is still valid and may be queued/started.
+    Ready,
+    /// The schedule was removed, updated or explicitly cancelled.
+    Cancelled(String),
+}
+
+/// Check a claimed delivery before enqueueing it (first revocation window).
+pub(crate) fn delivery_gate_for_event(state: &Path, event_seq: i64) -> Result<DeliveryGate> {
+    let db = connect(&state.canonicalize()?)?;
+    let row: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT state, reason FROM schedule_deliveries WHERE event_seq=?1",
+            [event_seq],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        None => DeliveryGate::None,
+        Some((state, _)) if state == "claimed" || state == "started" || state == "queued" => {
+            DeliveryGate::Ready
+        }
+        Some((_, reason)) => {
+            DeliveryGate::Cancelled(reason.unwrap_or_else(|| "schedule delivery revoked".into()))
+        }
+    })
+}
+
+/// Atomically mark a scheduled delivery as started (second revocation window:
+/// revocation between enqueue and turn start wins). Also retires a one-shot
+/// schedule row once its delivery starts.
+pub(crate) fn start_schedule_delivery(state: &Path, event_seq: i64) -> Result<DeliveryGate> {
+    let mut db = open_state(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row: Option<(String, String, i64, Option<String>)> = tx
+        .query_row(
+            "SELECT schedule_id, state, scheduled_at, reason FROM schedule_deliveries
+             WHERE event_seq=?1",
+            [event_seq],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((schedule_id, state, scheduled_at, reason)) = row else {
+        return Ok(DeliveryGate::None);
+    };
+    if state == "started" {
+        return Ok(DeliveryGate::Ready);
+    }
+    if state != "claimed" && state != "queued" {
+        return Ok(DeliveryGate::Cancelled(
+            reason.unwrap_or_else(|| "schedule delivery revoked".into()),
+        ));
+    }
+    let changed = tx.execute(
+        "UPDATE schedule_deliveries SET state='started', started_at=?2
+         WHERE event_seq=?1 AND state IN ('claimed','queued')",
+        params![event_seq, crate::schedule::now_millis()],
+    )?;
+    if changed == 0 {
+        let state: Option<String> = tx
+            .query_row(
+                "SELECT state FROM schedule_deliveries WHERE event_seq=?1",
+                [event_seq],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let reason: Option<String> = tx
+            .query_row(
+                "SELECT reason FROM schedule_deliveries WHERE event_seq=?1",
+                [event_seq],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if state.as_deref() == Some("started") {
+            return Ok(DeliveryGate::Ready);
+        }
+        return Ok(DeliveryGate::Cancelled(
+            reason.unwrap_or_else(|| "schedule delivery revoked".into()),
+        ));
+    }
+    // A one-shot schedule row stays alive while its delivery is in flight so
+    // it can still be revoked; retire it when the turn starts.
+    let kind: Option<String> = tx
+        .query_row(
+            "SELECT kind FROM schedules WHERE id=?1",
+            [&schedule_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if kind.as_deref() == Some("at") {
+        tx.execute(
+            "DELETE FROM schedules WHERE id=?1 AND kind='at' AND claimed_at IS NOT NULL",
+            [&schedule_id],
+        )?;
+    }
+    let _ = scheduled_at;
+    tx.commit()?;
+    Ok(DeliveryGate::Ready)
+}
+
+/// Record a permanent rejection and dismiss the stale inbox event so it is
+/// never started or restored after a restart.
+pub(crate) fn reject_schedule_delivery(
+    state: &Path,
+    session: &str,
+    event_seq: i64,
+    reason: &str,
+) -> Result<Event> {
+    let mut db = open_state(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let schedule_id: Option<String> = tx
+        .query_row(
+            "SELECT schedule_id FROM schedule_deliveries WHERE event_seq=?1",
+            [event_seq],
+            |row| row.get(0),
+        )
+        .optional()?;
+    tx.execute(
+        "UPDATE schedule_deliveries SET state='rejected', reason=?2 WHERE event_seq=?1",
+        params![event_seq, reason],
+    )?;
+    if let Some(schedule_id) = schedule_id {
+        tx.execute(
+            "DELETE FROM schedules WHERE id=?1 AND kind='at' AND claimed_at IS NOT NULL",
+            [&schedule_id],
+        )?;
+    }
+    let seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE session_id=?1",
+        [session],
+        |row| row.get(0),
+    )?;
+    let payload = json!({"source_seq": event_seq, "reason": reason});
+    let at = now();
+    tx.execute(
+        "INSERT INTO events(session_id,seq,turn_id,kind,payload,at)
+         VALUES (?1,?2,'inbox','inbox_dismissed',?3,?4)",
+        params![session, seq, payload.to_string(), at],
+    )?;
+    let cursor = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(Event {
+        cursor,
+        seq,
+        at,
+        turn: "inbox".into(),
+        kind: "inbox_dismissed".into(),
+        payload,
+    })
+}
+
 /// Atomically claim a due schedule and insert its delivery event in one
-/// SQLite transaction. Returns `Ok(None)` when another path already removed
-/// or fired the schedule.
+/// SQLite transaction. Returns `Ok(None)` when another path already removed,
+/// revoked or fired this occurrence.
 pub(crate) fn claim_schedule_and_publish(
     state: &Path,
     job: &ScheduleRow,
@@ -3364,10 +3775,28 @@ pub(crate) fn claim_schedule_and_publish(
     let mut db = open_state(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = crate::schedule::now_millis();
+    // Deduplicate one occurrence: the (schedule_id, scheduled_at) primary key
+    // makes a retried or concurrent claim a no-op.
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO schedule_deliveries
+         (schedule_id, scheduled_at, session_id, purpose, state, created_at)
+         VALUES (?1,?2,?3,?4,'claimed',?5)",
+        params![
+            job.id,
+            job.next_at,
+            job.session_id,
+            job.purpose.as_str(),
+            now
+        ],
+    )?;
+    if inserted == 0 {
+        return Ok(None);
+    }
     let rows = if job.kind == crate::schedule::ScheduleKind::At {
         tx.execute(
-            "DELETE FROM schedules WHERE id=?1 AND next_at=?2",
-            params![job.id, job.next_at],
+            "UPDATE schedules SET claimed_at=?3, version=version+1
+             WHERE id=?1 AND version=?2 AND next_at=?4 AND claimed_at IS NULL",
+            params![job.id, job.version as i64, now, job.next_at],
         )?
     } else {
         let next = match crate::schedule::next_run(job.kind, &job.spec, now.max(job.next_at)) {
@@ -3385,15 +3814,21 @@ pub(crate) fn claim_schedule_and_publish(
             }
         };
         tx.execute(
-            "UPDATE schedules SET next_at=?3 WHERE id=?1 AND next_at=?2",
-            params![job.id, job.next_at, next],
+            "UPDATE schedules SET next_at=?4, version=version+1
+             WHERE id=?1 AND version=?2 AND next_at=?3 AND claimed_at IS NULL",
+            params![job.id, job.version as i64, job.next_at, next],
         )?
     };
     if rows == 0 {
         return Ok(None);
     }
     let event = insert_event_db(&tx, &job.session_id, "inbox", kind, payload)?;
-    if job.created_by.as_deref() != Some(QUOTA_PARK_CREATOR) {
+    tx.execute(
+        "UPDATE schedule_deliveries SET event_seq=?3
+         WHERE schedule_id=?1 AND scheduled_at=?2",
+        params![job.id, job.next_at, event.seq],
+    )?;
+    if job.purpose == crate::schedule::SchedulePurpose::User {
         tx.execute("INSERT INTO schedule_runs(schedule_id,session_id,created_by,prompt,scheduled_at,queued_at,seq)
          VALUES(?1,?2,?3,?4,?5,?6,?7)",params![job.id,job.session_id,job.created_by,job.prompt,job.next_at,now,event.seq])?;
     }
@@ -3578,10 +4013,10 @@ pub(crate) fn restartable_auto_sessions(state: &Path) -> Result<Vec<String>> {
         "SELECT s.id FROM sessions s WHERE s.archived_at IS NULL
          AND (SELECT kind FROM events WHERE session_id=s.id
               AND kind IN ('auto_started','auto_stopped') ORDER BY seq DESC LIMIT 1)='auto_started'
-         AND NOT EXISTS (SELECT 1 FROM schedules WHERE session_id=s.id AND created_by=?1)",
+         AND NOT EXISTS (SELECT 1 FROM schedules WHERE session_id=s.id AND purpose='quota_park')",
     )?;
     let mut ids = Vec::new();
-    for id in stmt.query_map([QUOTA_PARK_CREATOR], |row| row.get::<_, String>(0))? {
+    for id in stmt.query_map([], |row| row.get::<_, String>(0))? {
         let id = id?;
         if pending_inbox_count_on(&db, &id)? == 0 {
             ids.push(id);
@@ -4413,6 +4848,10 @@ impl History {
 
     /// Remove a session that was created and then not started.
     pub fn discard(self) -> Result<()> {
+        self.discard_rows()
+    }
+
+    fn discard_rows(&self) -> Result<()> {
         self.db.execute(
             "DELETE FROM watches WHERE holder=?1 OR target=?1",
             [&self.session],
@@ -4435,8 +4874,11 @@ impl History {
     /// Remove the session if it never got a user message, with the settings
     /// it recorded. Returns whether it was removed.
     pub(crate) fn discard_unused(self) -> Result<bool> {
-        let used: bool = self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='user_message')",
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let used: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='user_message')
+                 OR EXISTS(SELECT 1 FROM delivery_grants WHERE session_id=?1 AND NOT revoked)
+                 OR EXISTS(SELECT 1 FROM delivery_inbox WHERE session_id=?1 AND status IN ('queued','running'))",
             [&self.session],
             |row| row.get(0),
         )?;
@@ -4445,7 +4887,8 @@ impl History {
         }
         self.db
             .execute("DELETE FROM events WHERE session_id=?1", [&self.session])?;
-        self.discard()?;
+        self.discard_rows()?;
+        tx.commit()?;
         Ok(true)
     }
 
@@ -5064,6 +5507,7 @@ fn unfinished_decisions(events: &[Event]) -> Vec<(String, Value)> {
                 opened.turn.clone(),
                 json!({
                     "decision_id": opened.payload["decision_id"],
+                    "source": "restart",
                     "accepted": false,
                     "reason": "interrupted by daemon restart",
                 }),
@@ -5667,25 +6111,49 @@ pub(crate) fn insert_published_result(state: &Path, row: &PublishedResultRow<'_>
     Ok(())
 }
 
-pub(crate) fn decision_questions(
+/// Select the winner after acquiring the SQLite writer, including time spent
+/// waiting for other sessions. The event itself is the unique receipt.
+pub(crate) fn resolve_decision(
+    state: &Path,
+    session: &str,
+    turn: &str,
+    id: &str,
+    choose: impl FnOnce() -> Value,
+    notify: impl FnOnce(&Event),
+) -> Result<Event> {
+    let _order = ORDER.lock().unwrap();
+    let mut db = connect(&state.canonicalize()?)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND turn_id=?2
+         AND kind='decision_opened' AND json_extract(payload,'$.decision_id')=?3)",
+        params![session, turn, id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err("missing decision request".into());
+    }
+    let mut payload = choose();
+    payload["decision_id"] = json!(id);
+    let event = insert_event_db(&tx, session, turn, "decision_resolved", &payload)?;
+    tx.commit()?;
+    notify(&event);
+    Ok(event)
+}
+
+pub(crate) fn decision_result(
     state: &Path,
     session_id: &str,
     decision_id: &str,
 ) -> Result<Option<Value>> {
-    if !state.join("history.db").exists() {
-        return Ok(None);
-    }
     let db = connect(&state.canonicalize()?)?;
     let raw: Option<String> = db
         .query_row(
-            "SELECT json_extract(payload, '$.questions') FROM events
-             WHERE session_id=?1 AND kind='decision_opened' AND json_extract(payload, '$.decision_id')=?2
-             ORDER BY seq DESC LIMIT 1",
+            "SELECT payload FROM events WHERE session_id=?1 AND kind='decision_resolved'
+             AND json_extract(payload,'$.decision_id')=?2",
             params![session_id, decision_id],
             |row| row.get(0),
         )
-        .optional()?
-        .flatten();
+        .optional()?;
     Ok(raw.map(|text| serde_json::from_str(&text)).transpose()?)
 }
 
@@ -6820,6 +7288,20 @@ mod tests {
         assert_eq!(events[0].kind, "decision_resolved");
         assert_eq!(events[0].turn, "t2");
         assert_eq!(events[0].payload["decision_id"], "d2");
+        let duplicate = resolve_decision(
+            &state,
+            &id,
+            "t2",
+            "d2",
+            || json!({"accepted": true}),
+            |_| panic!("duplicate resolution notified"),
+        );
+        assert!(duplicate.is_err());
+        assert_eq!(events[0].payload["source"], "restart");
+        assert_eq!(
+            decision_result(&state, &id, "d2").unwrap().unwrap(),
+            events[0].payload
+        );
         assert_eq!(events[0].payload["accepted"], false);
         assert_eq!(events[0].payload["reason"], "interrupted by daemon restart");
         assert_eq!(events[1].kind, "turn_failed");
@@ -6832,7 +7314,19 @@ mod tests {
     fn completion_reminder_survives_restart_once() {
         let fx = fixture();
         let id = &fx.history.session;
-        insert_notify(true, &fx.state, id, 0, id, None, Some("t1")).unwrap();
+        insert_notify(
+            &fx.state,
+            NewNotify {
+                automatic: true,
+                holder: id,
+                depth: 0,
+                target: id,
+                source_seq: None,
+                turn_id: Some("t1"),
+                holder_turn: None,
+            },
+        )
+        .unwrap();
         publish(
             &fx.state,
             id,
@@ -6882,7 +7376,19 @@ mod tests {
             .event("inbox_queued", &json!({"text":"old"}))
             .unwrap();
         let source = fx.history.seq;
-        insert_notify(false, &fx.state, "parent", 2, &id, Some(source), None).unwrap();
+        insert_notify(
+            &fx.state,
+            NewNotify {
+                automatic: false,
+                holder: "parent",
+                depth: 2,
+                target: &id,
+                source_seq: Some(source),
+                turn_id: None,
+                holder_turn: None,
+            },
+        )
+        .unwrap();
         let (_, edited) = replace_inbox(
             &fx.state,
             &id,
@@ -6901,18 +7407,205 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_holder_turn_withdraws_only_its_notifies() {
+        let mut fx = fixture();
+        let id = fx.history.session.clone();
+        publish(
+            &fx.state,
+            &id,
+            "t1",
+            "turn_finished",
+            &json!({"text":"done"}),
+            |_| {},
+        )
+        .unwrap();
+        insert_notify(
+            &fx.state,
+            NewNotify {
+                automatic: true,
+                holder: &id,
+                depth: 0,
+                target: &id,
+                source_seq: None,
+                turn_id: Some("t1"),
+                holder_turn: Some("p1"),
+            },
+        )
+        .unwrap();
+        insert_notify(
+            &fx.state,
+            NewNotify {
+                automatic: false,
+                holder: &id,
+                depth: 0,
+                target: &id,
+                source_seq: None,
+                turn_id: Some("t1"),
+                holder_turn: Some("p2"),
+            },
+        )
+        .unwrap();
+        fx.history
+            .event_in("p1", "turn_cancelled", &json!({"reason":"cancelled"}))
+            .unwrap();
+        let notes = take_notifies(&fx.state, &id, "t1", true).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].holder_turn.as_deref(), Some("p2"));
+
+        insert_notify(
+            &fx.state,
+            NewNotify {
+                automatic: true,
+                holder: &id,
+                depth: 0,
+                target: &id,
+                source_seq: None,
+                turn_id: Some("t1"),
+                holder_turn: Some("p3"),
+            },
+        )
+        .unwrap();
+        clear_notifies_for_turn(&fx.state, &id, "p3").unwrap();
+        assert!(
+            take_notifies(&fx.state, &id, "t1", true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cancelled_holder_turn_matches_the_holder_session_not_the_target() {
+        let fx = fixture();
+        let target = fx.history.session.clone();
+        publish(
+            &fx.state,
+            &target,
+            "t1",
+            "turn_finished",
+            &json!({"text":"done"}),
+            |_| {},
+        )
+        .unwrap();
+        insert_notify(
+            &fx.state,
+            NewNotify {
+                automatic: true,
+                holder: "parent-session",
+                depth: 1,
+                target: &target,
+                source_seq: None,
+                turn_id: Some("t1"),
+                holder_turn: Some("p1"),
+            },
+        )
+        .unwrap();
+        insert_notify(
+            &fx.state,
+            NewNotify {
+                automatic: true,
+                holder: "other-holder",
+                depth: 1,
+                target: &target,
+                source_seq: None,
+                turn_id: Some("t1"),
+                holder_turn: Some("p1"),
+            },
+        )
+        .unwrap();
+        publish(
+            &fx.state,
+            "parent-session",
+            "p1",
+            "turn_cancelled",
+            &json!({"reason":"cancelled"}),
+            |_| {},
+        )
+        .unwrap();
+        let notes = take_notifies(&fx.state, &target, "t1", true).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].holder, "other-holder");
+        assert_eq!(notes[0].holder_turn.as_deref(), Some("p1"));
+
+        insert_notify(
+            &fx.state,
+            NewNotify {
+                automatic: true,
+                holder: "other-holder",
+                depth: 1,
+                target: &target,
+                source_seq: None,
+                turn_id: Some("t1"),
+                holder_turn: Some("p9"),
+            },
+        )
+        .unwrap();
+        clear_notifies_for_turn(&fx.state, "other-holder", "p9").unwrap();
+        // A completed turn retains automatic reminders until the holder consumes them.
+        let remaining = take_notifies(&fx.state, &target, "t1", true).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].holder_turn.as_deref(), Some("p1"));
+        consume_reminder(&fx.state, "other-holder", &target, "t1").unwrap();
+        assert!(
+            take_notifies(&fx.state, &target, "t1", true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn recovery_skips_reminders_from_a_cancelled_holder_turn() {
+        let mut fx = fixture();
+        let id = fx.history.session.clone();
+        publish(
+            &fx.state,
+            &id,
+            "t1",
+            "turn_finished",
+            &json!({"text":"done"}),
+            |_| {},
+        )
+        .unwrap();
+        insert_notify(
+            &fx.state,
+            NewNotify {
+                automatic: true,
+                holder: &id,
+                depth: 0,
+                target: &id,
+                source_seq: None,
+                turn_id: Some("t1"),
+                holder_turn: Some("p1"),
+            },
+        )
+        .unwrap();
+        fx.history
+            .event_in("p1", "turn_cancelled", &json!({"reason":"cancelled"}))
+            .unwrap();
+        recover_completion_reminders(&fx.state).unwrap();
+        assert!(pending_inbox_messages(&fx.state, &id).unwrap().is_empty());
+        let db = connect(&fx.state.canonicalize().unwrap()).unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM notifies", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
     fn take_notifies_consumes_rows_once() {
         let fx = fixture();
         let id = fx.history.session.clone();
         for n in 0..8 {
             insert_notify(
-                false,
                 &fx.state,
-                &format!("asker-{n}"),
-                0,
-                &id,
-                None,
-                Some("t1"),
+                NewNotify {
+                    automatic: false,
+                    holder: &format!("asker-{n}"),
+                    depth: 0,
+                    target: &id,
+                    source_seq: None,
+                    turn_id: Some("t1"),
+                    holder_turn: None,
+                },
             )
             .unwrap();
         }
@@ -7013,6 +7706,7 @@ mod tests {
             100,
             None,
             0,
+            crate::schedule::SchedulePurpose::User,
         )
         .unwrap();
         for (i, kind) in ["turn_finished", "turn_failed", ""].iter().enumerate() {
@@ -7062,6 +7756,300 @@ mod tests {
         );
         p.caller = Some("other".into());
         assert!(schedule_runs(&fx.state, &p).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn schedule_purpose_version_update_and_remove_checks() {
+        use crate::schedule::{ScheduleKind, SchedulePurpose};
+        let fx = fixture();
+        let id = fx.history.session.clone();
+        let user = insert_schedule(
+            &fx.state,
+            &id,
+            "check",
+            ScheduleKind::Every,
+            "1m",
+            100,
+            None,
+            0,
+            SchedulePurpose::User,
+        )
+        .unwrap();
+        let park = insert_schedule(
+            &fx.state,
+            &id,
+            "resume",
+            ScheduleKind::At,
+            "1s",
+            200,
+            None,
+            0,
+            SchedulePurpose::QuotaPark,
+        )
+        .unwrap();
+        assert_eq!(
+            list_schedules(&fx.state, Some(&id), None, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            list_schedules(&fx.state, Some(&id), None, true)
+                .unwrap()
+                .len(),
+            2
+        );
+        let updated = match update_schedule_checked(
+            &fx.state,
+            &user.id,
+            user.version,
+            "changed",
+            ScheduleKind::Every,
+            "2m",
+            500,
+        )
+        .unwrap()
+        {
+            ScheduleUpdate::Updated(row) => row,
+            _ => panic!("expected update"),
+        };
+        assert_eq!(updated.version, 2);
+        assert_eq!(updated.prompt, "changed");
+        assert!(matches!(
+            update_schedule_checked(
+                &fx.state,
+                &user.id,
+                user.version,
+                "stale",
+                ScheduleKind::Every,
+                "2m",
+                600,
+            )
+            .unwrap(),
+            ScheduleUpdate::Conflict
+        ));
+        assert!(matches!(
+            delete_schedule_checked(&fx.state, &user.id, Some(user.version)).unwrap(),
+            ScheduleDelete::Conflict
+        ));
+        assert!(matches!(
+            delete_schedule_checked(&fx.state, &user.id, Some(updated.version)).unwrap(),
+            ScheduleDelete::Deleted
+        ));
+        assert_eq!(
+            cancel_quota_park_schedules(&fx.state, &id).unwrap(),
+            Some(park.id.clone())
+        );
+        assert!(get_schedule(&fx.state, &park.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn schedule_delivery_dedup_and_revocation_windows() {
+        use crate::schedule::{ScheduleKind, SchedulePurpose};
+        let fx = fixture();
+        let id = fx.history.session.clone();
+        let job = insert_schedule(
+            &fx.state,
+            &id,
+            "check",
+            ScheduleKind::Every,
+            "1m",
+            100,
+            None,
+            0,
+            SchedulePurpose::User,
+        )
+        .unwrap();
+        let due = get_schedule(&fx.state, &job.id).unwrap().unwrap();
+        let event = claim_schedule_and_publish(
+            &fx.state,
+            &due,
+            "inbox_queued",
+            &json!({"from": format!("schedule:{}", job.id), "schedule_id": job.id, "scheduled_at": due.next_at}),
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        // A retry of the same due snapshot cannot publish the occurrence twice.
+        assert!(
+            claim_schedule_and_publish(
+                &fx.state,
+                &due,
+                "inbox_queued",
+                &json!({"from": format!("schedule:{}", job.id)}),
+                |_| {},
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(matches!(
+            delivery_gate_for_event(&fx.state, event.seq).unwrap(),
+            DeliveryGate::Ready
+        ));
+        // Revocation after claim and before enqueue/start wins in both windows.
+        assert!(matches!(
+            delete_schedule_checked(&fx.state, &job.id, None).unwrap(),
+            ScheduleDelete::Deleted
+        ));
+        assert!(matches!(
+            delivery_gate_for_event(&fx.state, event.seq).unwrap(),
+            DeliveryGate::Cancelled(_)
+        ));
+        assert!(matches!(
+            start_schedule_delivery(&fx.state, event.seq).unwrap(),
+            DeliveryGate::Cancelled(_)
+        ));
+        reject_schedule_delivery(&fx.state, &id, event.seq, "schedule removed").unwrap();
+        assert!(pending_inbox(&fx.state, &id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn claimed_at_schedule_update_and_reject_cleanup() {
+        use crate::schedule::{ScheduleKind, SchedulePurpose};
+        let fx = fixture();
+        let id = fx.history.session.clone();
+        let job = insert_schedule(
+            &fx.state,
+            &id,
+            "old",
+            ScheduleKind::At,
+            "10m",
+            1,
+            None,
+            0,
+            SchedulePurpose::User,
+        )
+        .unwrap();
+        let due = get_schedule(&fx.state, &job.id).unwrap().unwrap();
+        claim_schedule_and_publish(
+            &fx.state,
+            &due,
+            "inbox_queued",
+            &json!({"text": "old", "from": format!("schedule:{}", job.id)}),
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        let claimed = get_schedule(&fx.state, &job.id).unwrap().unwrap();
+        assert!(claimed.claimed_at.is_some());
+        let next_at = crate::schedule::now_millis() + 600_000;
+        let updated = match update_schedule_checked(
+            &fx.state,
+            &job.id,
+            claimed.version,
+            "new",
+            ScheduleKind::At,
+            "10m",
+            next_at,
+        )
+        .unwrap()
+        {
+            ScheduleUpdate::Updated(row) => row,
+            _ => panic!("expected update"),
+        };
+        assert!(updated.claimed_at.is_none());
+        assert_eq!(updated.next_at, next_at);
+        assert_eq!(updated.version, claimed.version + 1);
+        assert_eq!(updated.prompt, "new");
+
+        let zombie = insert_schedule(
+            &fx.state,
+            &id,
+            "once",
+            ScheduleKind::At,
+            "1s",
+            2,
+            None,
+            0,
+            SchedulePurpose::User,
+        )
+        .unwrap();
+        let due = get_schedule(&fx.state, &zombie.id).unwrap().unwrap();
+        let event = claim_schedule_and_publish(
+            &fx.state,
+            &due,
+            "inbox_queued",
+            &json!({"text": "once", "from": format!("schedule:{}", zombie.id)}),
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            get_schedule(&fx.state, &zombie.id)
+                .unwrap()
+                .unwrap()
+                .claimed_at
+                .is_some()
+        );
+        reject_schedule_delivery(&fx.state, &id, event.seq, "schedule removed").unwrap();
+        assert!(get_schedule(&fx.state, &zombie.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn cancel_quota_park_cancels_every_pending_delivery() {
+        use crate::schedule::{ScheduleKind, SchedulePurpose};
+        let fx = fixture();
+        let id = fx.history.session.clone();
+        let first = insert_schedule(
+            &fx.state,
+            &id,
+            "resume-a",
+            ScheduleKind::At,
+            "1s",
+            1,
+            None,
+            0,
+            SchedulePurpose::QuotaPark,
+        )
+        .unwrap();
+        let second = insert_schedule(
+            &fx.state,
+            &id,
+            "resume-b",
+            ScheduleKind::At,
+            "1s",
+            2,
+            None,
+            0,
+            SchedulePurpose::QuotaPark,
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        for job in [&first, &second] {
+            let due = get_schedule(&fx.state, &job.id).unwrap().unwrap();
+            events.push(
+                claim_schedule_and_publish(
+                    &fx.state,
+                    &due,
+                    "inbox_queued",
+                    &json!({"text": job.prompt.as_str(), "from": format!("schedule:{}", job.id)}),
+                    |_| {},
+                )
+                .unwrap()
+                .unwrap(),
+            );
+        }
+        for event in &events {
+            assert!(matches!(
+                delivery_gate_for_event(&fx.state, event.seq).unwrap(),
+                DeliveryGate::Ready
+            ));
+        }
+        assert_eq!(
+            cancel_quota_park_schedules(&fx.state, &id).unwrap(),
+            Some(first.id.clone())
+        );
+        for event in &events {
+            assert!(matches!(
+                delivery_gate_for_event(&fx.state, event.seq).unwrap(),
+                DeliveryGate::Cancelled(_)
+            ));
+        }
+        assert!(
+            list_schedules(&fx.state, Some(&id), None, true)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
-import { rpc, newClientMsgId } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
+import { newClientMsgId } from "../../rpc/client";
 import type { ControlOp, ImageInput } from "../../rpc/types.generated";
 import { JAPANESE_PALETTES, useAppStore, type JapanesePaletteId } from "../../stores/app";
 import { copyText } from "@/utils/clipboard";

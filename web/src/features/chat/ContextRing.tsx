@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Loader2, Minimize2 } from "lucide-react";
-import { rpc, newClientMsgId } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
+import { newClientMsgId } from "../../rpc/client";
 import { useAppStore } from "../../stores/app";
 
 export interface ContextRingProps {

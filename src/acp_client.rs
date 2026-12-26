@@ -2323,6 +2323,11 @@ impl AcpSessionHandle {
                                 mut cancel_rx,
                                 done_tx,
                             } => {
+                                // A queued prompt can be cancelled before the connection is free.
+                                if !matches!(cancel_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                                    let _ = done_tx.send(Ok((AcpStopReason::Cancelled, None)));
+                                    continue;
+                                }
                                 if !images.is_empty() && !accepts_images {
                                     let _ = done_tx.send(Err(
                                         "ACP agent does not support image input (promptCapabilities.image)".into(),
@@ -2350,6 +2355,7 @@ impl AcpSessionHandle {
                                 let mut prompt_fut = Box::pin(cx.send_request(req).block_task());
                                 let mut desynced = false;
                                 let result = tokio::select! {
+                                    biased;
                                     res = &mut prompt_fut => {
                                         // Some agents acknowledge /compact before publishing its final patch.
                                         if compact && matches!(&res, Ok(r) if r.stop_reason == StopReason::EndTurn)
@@ -2365,7 +2371,12 @@ impl AcpSessionHandle {
                                         }
                                         res.map(|r| {
                                             let usage = extract_prompt_usage(&r);
-                                            (AcpStopReason::from(r.stop_reason), usage)
+                                            let stop = if desynced {
+                                                AcpStopReason::Cancelled
+                                            } else {
+                                                AcpStopReason::from(r.stop_reason)
+                                            };
+                                            (stop, usage)
                                         })
                                         .map_err(|e| format_acp_error(&e))
                                     }
@@ -2377,7 +2388,9 @@ impl AcpSessionHandle {
                                         match tokio::time::timeout(CANCEL_SETTLE_TIMEOUT, prompt_fut).await {
                                             Ok(Ok(r)) => {
                                                 let usage = extract_prompt_usage(&r);
-                                                Ok((AcpStopReason::from(r.stop_reason), usage))
+                                                // A compact acknowledgement can still have a late final patch.
+                                                desynced = compact;
+                                                Ok((AcpStopReason::Cancelled, usage))
                                             }
                                             Ok(Err(err)) => {
                                                 tracing::warn!(
@@ -3701,6 +3714,40 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn cancelling_pending_compaction_discards_the_early_end_turn() {
+        let handle = AcpSessionHandle::connect(fixture_spec(BTreeMap::new()), None)
+            .await
+            .unwrap();
+        let (events, mut updates) = mpsc::unbounded_channel();
+        let (cancel, cancelled) = oneshot::channel();
+        let prompt = handle.prompt("/compact stalled".into(), Vec::new(), events, cancelled);
+        let cancel_pending = async {
+            while let Some(event) = updates.recv().await {
+                if matches!(event, AcpEvent::Compaction { .. }) {
+                    cancel.send(()).unwrap();
+                    return;
+                }
+            }
+            panic!("missing compaction update");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(prompt, cancel_pending)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap().0, AcpStopReason::Cancelled);
+        assert!(!handle.is_alive());
+        let restored = AcpSessionHandle::connect(
+            fixture_spec(BTreeMap::new()),
+            Some(handle.acp_session_id().to_owned()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored.acp_session_id(), handle.acp_session_id());
+        restored.close().await;
+    }
+
+    #[tokio::test]
     async fn persistent_process_streams_multiturn_config_permission_cancel_and_crash() {
         // 1. Connect once and run two turns on the SAME persistent process + config option update.
         let handle = AcpSessionHandle::connect(fixture_spec(BTreeMap::new()), None)
@@ -3711,6 +3758,16 @@ for line in sys.stdin:
         assert!(handle.is_alive());
         assert_eq!(handle.config_options().len(), 1);
         assert_eq!(handle.config_options()[0].current_value, "build");
+
+        let (cancel, cancelled) = oneshot::channel();
+        cancel.send(()).unwrap();
+        let (events, mut updates) = mpsc::unbounded_channel();
+        let (stop, _) = handle
+            .prompt("CRASH_EXIT".into(), Vec::new(), events, cancelled)
+            .await
+            .unwrap();
+        assert_eq!(stop, AcpStopReason::Cancelled);
+        assert!(updates.recv().await.is_none());
 
         let (tx1, mut rx1) = mpsc::unbounded_channel();
         let (_c1_tx, c1_rx) = oneshot::channel();

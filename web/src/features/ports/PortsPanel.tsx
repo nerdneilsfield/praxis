@@ -16,7 +16,7 @@ import {
   Unlink,
   X,
 } from "lucide-react";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import { useAppStore } from "../../stores/app";
 import { copyText } from "@/utils/clipboard";
 import {

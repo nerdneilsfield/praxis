@@ -2,6 +2,7 @@
 //! thread per session, and a registry that keeps the subscribers and the
 //! control handle of every session.
 
+pub(crate) mod delivery;
 mod queue;
 use crate::{
     ControlOp, Result, TurnOp, UndoApprover,
@@ -268,8 +269,13 @@ pub(crate) struct Reply {
     pub(crate) origin: Option<Value>,
 }
 
-/// Where the first answer to an open decision lands.
-type Answer = Arc<(Mutex<Option<Reply>>, Condvar)>;
+/// Only Decider owns the receiver. None wakes it to check cancellation.
+pub(crate) type Answer = std::sync::mpsc::Sender<Option<DecisionProposal>>;
+
+pub(crate) struct DecisionProposal {
+    reply: Reply,
+    receipt: std::sync::mpsc::Sender<std::result::Result<(), OpError>>,
+}
 
 #[derive(Default)]
 pub(crate) struct Entry {
@@ -419,23 +425,37 @@ impl SessionSlot {
 
 // Subscribers can start the next turn as soon as the terminal event arrives.
 // Wait only for that writer's cleanup, without holding the daemon lifecycle lock.
-fn wait_for_turn_cleanup(svc: &Service, id: &str) {
+// A stuck cancelled turn must not block every later request forever.
+const TURN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn wait_for_turn_cleanup(svc: &Service, id: &str) -> std::result::Result<(), OpError> {
     let Some(slot) = svc.registry.lock().unwrap().get(id).cloned() else {
-        return;
+        return Ok(());
     };
     let guard = slot.entry.lock().unwrap();
     let Some(turn) = guard.active.clone() else {
-        return;
+        return Ok(());
     };
-    if turn.stream.lock().unwrap().view.phase == "finished" {
-        drop(
-            slot.turn_released
-                .wait_while(guard, |entry| {
-                    entry.active.as_ref().is_some_and(|t| Arc::ptr_eq(t, &turn))
-                })
-                .unwrap(),
-        );
+    let cancelled = turn.cancellation.is_cancelled();
+    if turn.stream.lock().unwrap().view.phase == "finished" || cancelled {
+        let (guard, _) = slot
+            .turn_released
+            .wait_timeout_while(guard, TURN_CLEANUP_TIMEOUT, |entry| {
+                entry.active.as_ref().is_some_and(|t| Arc::ptr_eq(t, &turn))
+            })
+            .unwrap();
+        if guard.active.as_ref().is_some_and(|t| Arc::ptr_eq(t, &turn)) {
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Busy,
+                if cancelled {
+                    format!("session {id} is still cancelling turn {}", turn.id)
+                } else {
+                    format!("session {id} turn cleanup is still in progress")
+                },
+            ));
+        }
     }
+    Ok(())
 }
 
 type Shared = Arc<Mutex<Entry>>;
@@ -476,37 +496,12 @@ struct JobsState {
     wake_in_flight: HashSet<String>,
 }
 
-#[cfg(unix)]
-type SettingsStamp = (Option<SystemTime>, u64, u64);
-#[cfg(not(unix))]
-type SettingsStamp = (Option<SystemTime>, u64);
-
-#[cfg(unix)]
-fn settings_stamp(meta: &fs::Metadata) -> SettingsStamp {
-    use std::os::unix::fs::MetadataExt;
-    (meta.modified().ok(), meta.len(), meta.ino())
-}
-
-#[cfg(not(unix))]
-fn settings_stamp(meta: &fs::Metadata) -> SettingsStamp {
-    (meta.modified().ok(), meta.len())
-}
-
-#[derive(Default)]
-struct HotSettings {
-    path: Option<PathBuf>,
-    stamp: Option<SettingsStamp>,
-    loaded: bool,
-    agents: crate::config::Agents,
-    decisions: crate::config::Decisions,
-}
-
 #[derive(Clone)]
 pub(crate) struct Service {
     pub(crate) state: PathBuf,
     config: Option<PathBuf>,
     pub(crate) settings: Arc<Settings>,
-    hot_settings: Arc<Mutex<HotSettings>>,
+    hot_settings: Arc<Mutex<crate::config::HotSettings>>,
     pub(crate) registry: Registry,
     pub(crate) watchers: Watchers,
     pub(crate) lifecycle: Arc<Mutex<()>>,
@@ -546,43 +541,29 @@ impl Service {
     }
 
     pub(crate) fn agents(&self) -> crate::config::Agents {
-        self.hot_settings().0
+        self.config_publication().agents
     }
 
     pub(crate) fn decisions(&self) -> crate::config::Decisions {
-        self.hot_settings().1
+        self.config_publication().decisions
     }
 
-    fn hot_settings(&self) -> (crate::config::Agents, crate::config::Decisions) {
+    /// The daemon's published configuration snapshot: hot settings, log
+    /// parameters, the content version and the last read error, refreshed from
+    /// the file in one place.
+    pub(crate) fn config_publication(&self) -> crate::config::ConfigPublication {
         let mut guard = self.hot_settings.lock().unwrap_or_else(|e| e.into_inner());
-        let path = match guard.path.as_ref().or(self.config.as_ref()) {
-            Some(path) => path.clone(),
-            None => return (self.settings.agents.clone(), self.settings.decisions),
-        };
-        let stamp = fs::metadata(&path).ok().map(|meta| settings_stamp(&meta));
-        if guard.loaded && stamp == guard.stamp {
-            return (guard.agents.clone(), guard.decisions);
-        }
-        if !guard.loaded {
-            guard.agents = self.settings.agents.clone();
-            guard.decisions = self.settings.decisions;
-        }
-        match Settings::load(self.config.as_deref()) {
-            Ok(fresh) => {
-                guard.agents = fresh.agents;
-                guard.decisions = fresh.decisions;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %error,
-                    "failed to reload config.toml; keeping previous agents and decisions settings"
-                );
-            }
-        }
-        guard.stamp = stamp;
-        guard.loaded = true;
-        (guard.agents.clone(), guard.decisions)
+        guard.publication(self.config.as_deref(), &self.settings)
+    }
+
+    pub(crate) fn remember_config_view(&self, key: String, view: crate::config::ConfigView) {
+        let mut guard = self.hot_settings.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remember_view(key, view);
+    }
+
+    pub(crate) fn config_view(&self, key: &str) -> Option<crate::config::ConfigView> {
+        let guard = self.hot_settings.lock().unwrap_or_else(|e| e.into_inner());
+        guard.view(key)
     }
 }
 
@@ -594,8 +575,7 @@ fn wake_scheduler(wake: &SchedulerWake) {
 
 fn notify_decisions(guard: &Entry) {
     for answer in guard.decisions.values() {
-        drop(answer.0.lock().unwrap_or_else(|e| e.into_inner()));
-        answer.1.notify_all();
+        let _ = answer.send(None);
     }
 }
 
@@ -1096,7 +1076,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         "daemon starting"
     );
     let mut settings = Settings::load(config)?;
-    crate::relay::configure(&state, &mut settings)?;
+    let relay_configs = crate::relay::configure(&state, &mut settings)?;
     let settings = Arc::new(settings);
     crate::config::refresh_model_metadata_background(
         state.clone(),
@@ -1106,6 +1086,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     let replaced = prepare_socket(&state, &path)?;
     // Recovery runs before the socket exists, so a client that sees the
     // socket sees a history that is already closed.
+    history::delivery::recover(&state)?;
     for recovered in history::recover_detailed(&state)? {
         tracing::warn!(
             session_id = %recovered.session_id,
@@ -1136,20 +1117,9 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         crate::runtime::remove_stale_dirs(Path::new("/tmp"));
         crate::runtime::remove_stale_dirs(&stale_exec_dir);
     });
-    let hot_path = Config::path(&Options {
-        config: config.map(Path::to_path_buf),
-        ..Default::default()
-    })?;
-    let hot_stamp = fs::metadata(&hot_path)
-        .ok()
-        .map(|meta| settings_stamp(&meta));
-    let hot_settings = Arc::new(Mutex::new(HotSettings {
-        path: Some(hot_path),
-        stamp: hot_stamp,
-        loaded: true,
-        agents: settings.agents.clone(),
-        decisions: settings.decisions,
-    }));
+    let hot_settings = Arc::new(Mutex::new(crate::config::HotSettings::startup(
+        config, &settings,
+    )));
     let svc = Service {
         state,
         config: config.map(Path::to_path_buf),
@@ -1198,8 +1168,10 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
             tracing::warn!(session_id = %id, %error, "failed to resume auto");
         }
     }
+    delivery::start(&svc, &rpc_rt)?;
     let bridges = supervise(
         &svc.settings.bridge,
+        relay_configs,
         &svc.state,
         Arc::clone(&svc.stopping),
         Arc::clone(&svc.bridges),
@@ -1299,8 +1271,7 @@ fn shutdown_sessions(svc: &Service) {
             cancel.cancel();
         }
         for answer in answers {
-            drop(answer.0.lock().unwrap_or_else(|e| e.into_inner()));
-            answer.1.notify_all();
+            let _ = answer.send(None);
         }
         slots
     };
@@ -3111,6 +3082,7 @@ fn drive_acp_prompt(
                 "command": title,
                 "output": tool_meta.get(call_id).and_then(|tool| tool.output.as_deref()).unwrap_or_default(),
                 "error": error,
+                "unknown": true,
                 "acp": true,
             });
             if let Some(sub) = subagent {
@@ -3280,6 +3252,7 @@ pub(crate) fn wake_accept(svc: &Service) {
 /// five seconds later some are still there, killed.
 fn supervise(
     config: &[Bridge],
+    relay_configs: std::collections::BTreeMap<String, PathBuf>,
     state: &Path,
     stopping: Arc<AtomicBool>,
     bridge_states: Arc<Mutex<Vec<BridgeRuntime>>>,
@@ -3299,32 +3272,8 @@ fn supervise(
         backoff: Duration,
     }
     const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
-    const MAX_BRIDGE_LOG_BYTES: u64 = 16 * 1024 * 1024;
-    fn rotate_bridge_log(log_path: &Path) {
-        let Ok(meta) = fs::metadata(log_path) else {
-            return;
-        };
-        if meta.len() < MAX_BRIDGE_LOG_BYTES {
-            return;
-        }
-        let mut backup = log_path.as_os_str().to_os_string();
-        backup.push(".1");
-        if let Err(error) = fs::rename(log_path, &backup) {
-            tracing::warn!(
-                path = %log_path.display(),
-                error = %error,
-                "failed to rotate oversized bridge log"
-            );
-        } else {
-            tracing::info!(
-                path = %log_path.display(),
-                bytes = meta.len(),
-                "rotated oversized bridge log"
-            );
-        }
-    }
     fn spawn_bridge(bridge: &Bridge, log_path: &Path) -> io::Result<Child> {
-        rotate_bridge_log(log_path);
+        crate::logging::rotate_bridge_log(log_path);
         let mut opts = fs::OpenOptions::new();
         opts.create(true).append(true);
         #[cfg(unix)]
@@ -3442,7 +3391,6 @@ fn supervise(
         }
     }
     *bridge_states.lock().unwrap() = states;
-    let relay_config = state.join("relay/config.json");
     Some(thread::spawn(move || {
         const MAX_BACKOFF: Duration = Duration::from_secs(60);
         const HEALTHY_WINDOW: Duration = Duration::from_secs(30);
@@ -3473,16 +3421,20 @@ fn supervise(
                             entry.exited_at = Some(crate::schedule::now_millis());
                             entry.detail = Some(status.to_string());
                         }
-                        // A clean exit after relay disable is intentional.
-                        let disabled = status.success()
-                            && slot.config.name == "praxis-relay"
-                            && !relay_config.exists();
-                        if !stop_now && !disabled {
+                        if !stop_now {
                             slot.next_restart = Some(Instant::now() + slot.backoff);
                             slot.backoff = (slot.backoff * 2).min(MAX_BACKOFF);
                         }
                     }
                 } else if !stop_now && slot.next_restart.is_some_and(|at| Instant::now() >= at) {
+                    // Disable can also happen while the connector is in backoff.
+                    if relay_configs
+                        .get(&slot.config.name)
+                        .is_some_and(|path| !path.exists())
+                    {
+                        slot.next_restart = None;
+                        continue;
+                    }
                     match spawn_bridge(&slot.config, &slot.log_path) {
                         Ok(child) => {
                             let pid = child.id();
@@ -4142,7 +4094,7 @@ pub(crate) fn start_turn_op(
         ));
     }
     if let Some(id) = id {
-        wait_for_turn_cleanup(svc, id);
+        wait_for_turn_cleanup(svc, id)?;
     }
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
@@ -4293,7 +4245,7 @@ pub(crate) fn run_control_op(
         {
             drop(guard);
             drop(lifecycle);
-            wait_for_turn_cleanup(svc, id);
+            wait_for_turn_cleanup(svc, id)?;
             continue;
         }
         let allowed_working = matches!(
@@ -4680,6 +4632,27 @@ fn auto_until_todos(svc: &Service, session: &str, goal: &history::GoalState) -> 
 
 /// Publish one session event under `slot.event_lock` and `guard`, notifying
 /// both active subscribers and workspace watchers.
+pub(crate) fn add_review(
+    svc: &Service,
+    params: &crate::rpc::types::SessionReviewParams,
+    principal: &crate::platform::identity::Principal,
+) -> std::result::Result<Value, OpError> {
+    let slot = slot(&svc.registry, &svc.state, &params.session_id).map_err(OpError::classify)?;
+    let _order = slot.event_lock.lock().unwrap();
+    let mut entry = slot.entry.lock().unwrap();
+    let mut db = history::connect(&svc.state).map_err(OpError::classify)?;
+    let event = history::review::add(&mut db, params, principal)
+        .map_err(OpError::classify)?
+        .ok_or_else(|| {
+            OpError::new(
+                RpcErrorCode::Invalid,
+                "review snapshot is no longer available",
+            )
+        })?;
+    send_event(&mut entry, &event);
+    Ok(json!({"seq":event.seq}))
+}
+
 fn publish_session_event(
     svc: &Service,
     slot: &SessionSlot,
@@ -5361,6 +5334,22 @@ pub(crate) fn queue_op(
                 guard.user_paused = false;
                 let _ = history::set_unattended(&svc.state, id, 0);
             }
+            match history::start_schedule_delivery(&svc.state, message.seq) {
+                Ok(history::DeliveryGate::Cancelled(reason)) => {
+                    guard.delivering.remove(&message.seq);
+                    guard.surfaces.remove(&message.seq);
+                    let _ = reject_scheduled_event(
+                        svc,
+                        &session_slot,
+                        &mut guard,
+                        message.seq,
+                        &reason,
+                    );
+                    continue;
+                }
+                Ok(_) => {}
+                Err(err) => return Err(OpError::classify(err)),
+            }
             let _ = history::bind_notify(&svc.state, id, message.seq, &next_id);
             let turn = Turn::new(
                 next_id.clone(),
@@ -5837,7 +5826,7 @@ pub(crate) fn acquire_undo(
     id: &str,
 ) -> std::result::Result<(SessionSlot, UndoFlag), OpError> {
     let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
-    wait_for_turn_cleanup(svc, id);
+    wait_for_turn_cleanup(svc, id)?;
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
         return Err(OpError::new(
@@ -5943,49 +5932,32 @@ pub(crate) fn answer_decision_op(
     reply: Reply,
 ) -> std::result::Result<(), OpError> {
     let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
-    let is_pending = {
+    let (receipt, result) = std::sync::mpsc::channel();
+    let sent = {
         let guard = session_slot.entry.lock().unwrap();
-        guard
-            .decisions
-            .get(decision)
-            .is_some_and(|answer| answer.0.lock().unwrap().is_none())
+        guard.decisions.get(decision).is_some_and(|answer| {
+            answer
+                .send(Some(DecisionProposal { reply, receipt }))
+                .is_ok()
+        })
     };
-    if !is_pending {
-        return Err(OpError::new(
-            crate::rpc::types::RpcErrorCode::AlreadyResolved,
-            "already_resolved",
-        ));
+    if sent && let Ok(outcome) = result.recv() {
+        return outcome;
     }
-    if reply.accepted
-        && let Some(questions) =
-            history::decision_questions(&svc.state, id, decision).map_err(OpError::classify)?
+    // A competing proposal or cancellation may have won. A dropped sender
+    // alone cannot distinguish that from a failed transaction.
+    use crate::rpc::types::RpcErrorCode;
+    if history::decision_result(&svc.state, id, decision)
+        .map_err(OpError::classify)?
+        .is_some()
     {
-        validate_form_answers(&questions, reply.answers.as_ref())
-            .map_err(|msg| OpError::new(crate::rpc::types::RpcErrorCode::Invalid, msg))?;
-    }
-    let answered = {
-        let guard = session_slot.entry.lock().unwrap();
-        match guard.decisions.get(decision) {
-            None => false,
-            Some(answer) => {
-                let mut slot = answer.0.lock().unwrap();
-                if slot.is_some() {
-                    false
-                } else {
-                    *slot = Some(reply);
-                    answer.1.notify_all();
-                    true
-                }
-            }
-        }
-    };
-    if !answered {
-        return Err(OpError::new(
-            crate::rpc::types::RpcErrorCode::AlreadyResolved,
+        Err(OpError::new(
+            RpcErrorCode::AlreadyResolved,
             "already_resolved",
-        ));
+        ))
+    } else {
+        Err(OpError::new(RpcErrorCode::NotFound, "decision unconfirmed"))
     }
-    Ok(())
 }
 
 pub(crate) fn cancel_turn_op(
@@ -6013,6 +5985,7 @@ pub(crate) fn cancel_turn_op(
                 guard.user_paused = true;
                 retain_foreign(svc, slot, &mut guard);
             }
+            let _ = history::clear_notifies_for_turn(&svc.state, session_id, &turn.id);
             return Ok(turn.id.clone());
         }
     }
@@ -6515,6 +6488,8 @@ pub(crate) fn agent_spawn_op(
         .transpose()?;
     let parent = delegation_parent(svc, caller)?;
     let project = parent.project;
+    let holder_turn =
+        active_sender_turn(svc, caller).filter(|active| active.as_str() == parent_turn);
     if let Some(name) = name
         && history::name_taken(&svc.state, name).map_err(OpError::classify)?
     {
@@ -6829,13 +6804,16 @@ pub(crate) fn agent_spawn_op(
     }
     if notify != Some(false) {
         let _ = history::insert_notify(
-            notify.is_none(),
             &svc.state,
-            caller,
-            parent_depth,
-            &id,
-            None,
-            Some(&child_turn),
+            history::NewNotify {
+                automatic: notify.is_none(),
+                holder: caller,
+                depth: parent_depth,
+                target: &id,
+                source_seq: None,
+                turn_id: Some(&child_turn),
+                holder_turn: holder_turn.as_deref(),
+            },
         );
     }
     // The opening prompt is the child's own task, not a message from another session.
@@ -7266,7 +7244,7 @@ pub(crate) fn agent_reuse_op(
             "compaction instructions or compact-only requests require always",
         ));
     }
-    wait_for_turn_cleanup(svc, &id);
+    wait_for_turn_cleanup(svc, &id)?;
     let turn = sender_turn(svc, caller);
     let send = AgentSend {
         text: params.prompt.as_deref().unwrap_or_default(),
@@ -7282,7 +7260,7 @@ pub(crate) fn agent_reuse_op(
         origin: None,
         claim_due_schedule: None,
     };
-    post_queue_inner(svc, &id, &send, Some(&params)).map_err(OpError::classify)?;
+    post_queue_inner(svc, &id, &send, Some(&params), None).map_err(OpError::classify)?;
     Ok(id)
 }
 
@@ -7372,6 +7350,7 @@ fn cancel_running_turn(
         && turn.cancellation.cancel()
     {
         turn.accepting_steer.store(false, Ordering::Release);
+        let _ = history::clear_notifies_for_turn(&svc.state, target, &turn.id);
         if let Some(slot) = slot {
             notify_decisions(&slot.entry.lock().unwrap());
         }
@@ -7450,16 +7429,20 @@ fn session_name(svc: &Service, id: &str) -> Option<String> {
         .and_then(|(_, name)| name)
 }
 
-fn sender_turn(svc: &Service, id: &str) -> String {
-    let active = svc.registry.lock().unwrap().get(id).and_then(|slot| {
+/// The turn a session is running right now, without a historical fallback.
+fn active_sender_turn(svc: &Service, id: &str) -> Option<String> {
+    svc.registry.lock().unwrap().get(id).and_then(|slot| {
         slot.entry
             .lock()
             .unwrap()
             .active
             .as_ref()
             .map(|turn| turn.id.clone())
-    });
-    if let Some(active) = active {
+    })
+}
+
+fn sender_turn(svc: &Service, id: &str) -> String {
+    if let Some(active) = active_sender_turn(svc, id) {
         return active;
     }
     history::latest_turn(&svc.state, id)
@@ -7497,6 +7480,11 @@ fn send_payload(send: &AgentSend<'_>, depth: u32, target_turn: Option<&str>) -> 
     }
     if let Some(origin) = send.origin {
         payload["origin"] = origin.clone();
+    }
+    if let Some(due) = send.claim_due_schedule {
+        payload["schedule_id"] = json!(&due.id);
+        payload["scheduled_at"] = json!(due.next_at);
+        payload["schedule_version"] = json!(due.version);
     }
     payload
 }
@@ -7559,12 +7547,38 @@ fn claim_or_append_send(
             return Ok(None);
         };
         send_event(guard, &event);
-        Ok(Some(event))
+        match history::delivery_gate_for_event(&svc.state, event.seq)? {
+            history::DeliveryGate::Cancelled(reason) => {
+                reject_scheduled_event(svc, slot, guard, event.seq, &reason)?;
+                Ok(None)
+            }
+            _ => Ok(Some(event)),
+        }
     } else {
         Ok(Some(append_inbox(
             svc, slot, guard, "inbox", kind, payload, None, None,
         )?))
     }
+}
+
+/// Record why a scheduled delivery can no longer start and hide its inbox
+/// event permanently so it also never revives after a restart.
+fn reject_scheduled_event(
+    svc: &Service,
+    slot: &SessionSlot,
+    guard: &mut Entry,
+    event_seq: i64,
+    reason: &str,
+) -> Result<()> {
+    let event = history::reject_schedule_delivery(&svc.state, &slot.id, event_seq, reason)?;
+    tracing::info!(
+        session_id = %slot.id,
+        delivery_seq = event_seq,
+        reason = %reason,
+        "scheduled delivery revoked"
+    );
+    send_event(guard, &event);
+    Ok(())
 }
 
 /// Keep a message for the user without starting or queueing a turn.
@@ -7673,6 +7687,16 @@ fn post_to_turn(
     send: AgentSend<'_>,
     turn_id: Option<&str>,
 ) -> Result<Posted> {
+    post_to_turn_with(svc, id, send, turn_id, None)
+}
+
+fn post_to_turn_with(
+    svc: &Service,
+    id: &str,
+    send: AgentSend<'_>,
+    turn_id: Option<&str>,
+    callback_turn: Option<&str>,
+) -> Result<Posted> {
     if history::worktree_removed(&svc.state, id)? {
         return Err(format!("session {id} worktree was removed").into());
     }
@@ -7688,7 +7712,10 @@ fn post_to_turn(
         }
     }
     let mut posted = match send.how {
-        "queue" => post_queue(svc, id, &send)?,
+        "queue" => match callback_turn {
+            Some(turn) => post_queue_inner(svc, id, &send, None, Some(turn))?,
+            None => post_queue(svc, id, &send)?,
+        },
         "steer" => post_steer(svc, id, &send, turn_id)?,
         "redirect" => post_redirect(svc, id, &send, turn_id)?,
         "inject" => post_inject(svc, id, &send, turn_id)?,
@@ -7702,16 +7729,26 @@ fn post_to_turn(
     Ok(posted)
 }
 
-fn arm_notify(svc: &Service, id: &str, send: &AgentSend<'_>, seq: i64, turn_id: Option<&str>) {
+fn arm_notify(
+    svc: &Service,
+    id: &str,
+    send: &AgentSend<'_>,
+    seq: i64,
+    turn_id: Option<&str>,
+    holder_turn: Option<&str>,
+) {
     if send.notify != Some(false) {
         let _ = history::insert_notify(
-            send.notify.is_none(),
             &svc.state,
-            send.from,
-            send.sender_depth,
-            id,
-            Some(seq),
-            turn_id,
+            history::NewNotify {
+                automatic: send.notify.is_none(),
+                holder: send.from,
+                depth: send.sender_depth,
+                target: id,
+                source_seq: Some(seq),
+                turn_id,
+                holder_turn,
+            },
         );
     }
 }
@@ -7746,6 +7783,7 @@ fn queue_busy_send(
     id: &str,
     send: &AgentSend<'_>,
     depth: u32,
+    holder_turn: Option<&str>,
 ) -> Result<Posted> {
     let Some(event) = claim_or_append_send(
         svc,
@@ -7760,7 +7798,7 @@ fn queue_busy_send(
     };
     guard.queue.push_back(inbox_message(event.seq, send, depth));
     publish_question_asked(svc, slot, guard, send, "inbox");
-    arm_notify(svc, id, send, event.seq, None);
+    arm_notify(svc, id, send, event.seq, None, holder_turn);
     Ok(Posted {
         seq: event.seq,
         duplicate: false,
@@ -7781,7 +7819,7 @@ fn noop_posted() -> Posted {
 }
 
 fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
-    post_queue_inner(svc, id, send, None)
+    post_queue_inner(svc, id, send, None, None)
 }
 
 fn post_queue_inner(
@@ -7789,12 +7827,14 @@ fn post_queue_inner(
     id: &str,
     send: &AgentSend<'_>,
     reuse: Option<&crate::rpc::types::AgentReuseParams>,
+    callback_turn: Option<&str>,
 ) -> Result<Posted> {
     let depth = message_depth(send);
     let auto = send.from == "auto";
     let is_quota_park = send
         .claim_due_schedule
-        .is_some_and(|due| due.created_by.as_deref() == Some(history::QUOTA_PARK_CREATOR));
+        .is_some_and(|due| due.purpose == crate::schedule::SchedulePurpose::QuotaPark);
+    let holder_turn = active_sender_turn(svc, send.from);
     let agents = svc.agents();
     let slot = slot(&svc.registry, &svc.state, id)?;
     let lifecycle = svc.lifecycle.lock().unwrap();
@@ -7808,6 +7848,19 @@ fn post_queue_inner(
     let mut guard = slot.entry.lock().unwrap();
     if guard.undoing {
         return Err(format!("session {id} has an undo in progress").into());
+    }
+    // Re-check a notification's arming turn under the holder's event and
+    // entry locks. A cancel racing with the earlier fire_notifies check
+    // therefore cannot leave a stale wake behind.
+    if let Some(armed) = callback_turn
+        && (guard
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == armed && active.cancellation.is_cancelled())
+            || history::turn_was_cancelled(&svc.state, id, armed).unwrap_or(false))
+    {
+        let _ = history::clear_notifies_for_turn(&svc.state, id, armed);
+        return Ok(noop_posted());
     }
     if reuse.is_some() {
         if guard.working || guard.user_paused || guard.queue_paused || !guard.queue.is_empty() {
@@ -7841,7 +7894,15 @@ fn post_queue_inner(
     }
     ensure_not_foreground(&svc.state, id, &guard)?;
     if guard.working || (!is_quota_park && guard.queue_paused) {
-        return queue_busy_send(svc, &slot, &mut guard, id, send, depth);
+        return queue_busy_send(
+            svc,
+            &slot,
+            &mut guard,
+            id,
+            send,
+            depth,
+            holder_turn.as_deref(),
+        );
     }
     if let Some(limit) = full {
         return Err(format!("max_running {limit} reached").into());
@@ -7905,10 +7966,23 @@ fn post_queue_inner(
         else {
             return Ok(noop_posted());
         };
+        if let history::DeliveryGate::Cancelled(reason) =
+            history::start_schedule_delivery(&svc.state, event.seq)?
+        {
+            reject_scheduled_event(svc, &slot, &mut guard, event.seq, &reason)?;
+            return Ok(noop_posted());
+        }
         guard.delivering.insert(event.seq);
         let turn = Turn::new(next_id, !is_acp_session(&svc.state, id), depth);
         publish_question_asked(svc, &slot, &mut guard, send, &turn.id);
-        arm_notify(svc, id, send, event.seq, Some(&turn.id));
+        arm_notify(
+            svc,
+            id,
+            send,
+            event.seq,
+            Some(&turn.id),
+            holder_turn.as_deref(),
+        );
         (
             TurnOp::Message(send.text.to_owned()),
             turn,
@@ -8045,6 +8119,7 @@ fn post_inject(
     turn_id: Option<&str>,
 ) -> Result<Posted> {
     let depth = message_depth(send);
+    let holder_turn = active_sender_turn(svc, send.from);
     let slot = slot(&svc.registry, &svc.state, id)?;
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
@@ -8082,7 +8157,14 @@ fn post_inject(
     } else {
         guard.injected.push_back(message);
     }
-    arm_notify(svc, id, send, event.seq, inline_turn.as_deref());
+    arm_notify(
+        svc,
+        id,
+        send,
+        event.seq,
+        inline_turn.as_deref(),
+        holder_turn.as_deref(),
+    );
     Ok(Posted {
         seq: event.seq,
         duplicate: false,
@@ -8099,6 +8181,7 @@ fn post_steer(
     turn_id: Option<&str>,
 ) -> Result<Posted> {
     let depth = message_depth(send);
+    let holder_turn = active_sender_turn(svc, send.from);
     let slot = slot(&svc.registry, &svc.state, id)?;
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
@@ -8150,7 +8233,14 @@ fn post_steer(
             poke: None,
         });
     }
-    arm_notify(svc, id, send, event.seq, Some(&target_turn));
+    arm_notify(
+        svc,
+        id,
+        send,
+        event.seq,
+        Some(&target_turn),
+        holder_turn.as_deref(),
+    );
     Ok(Posted {
         seq: event.seq,
         duplicate: false,
@@ -8167,6 +8257,7 @@ fn post_redirect(
     turn_id: Option<&str>,
 ) -> Result<Posted> {
     let depth = message_depth(send);
+    let holder_turn = active_sender_turn(svc, send.from);
     let slot = slot(&svc.registry, &svc.state, id)?;
     let (posted, cancellation) = {
         let _events = slot.event_lock.lock().unwrap();
@@ -8194,7 +8285,7 @@ fn post_redirect(
             None,
         )?;
         let message = inbox_message(event.seq, send, depth);
-        arm_notify(svc, id, send, event.seq, None);
+        arm_notify(svc, id, send, event.seq, None, holder_turn.as_deref());
         if guard.decision_summary.is_some() {
             guard.held.push_back(message);
             return Ok(Posted {
@@ -8289,6 +8380,24 @@ pub(crate) fn read_result(svc: &Service, caller: &str, target: &str, turn: &str)
     }
 }
 
+/// A callback armed by a turn that is now cancelled must not wake its holder.
+fn notify_suppressed(svc: &Service, holder: &str, holder_turn: Option<&str>) -> bool {
+    let Some(turn) = holder_turn else {
+        return false;
+    };
+    if let Ok(holder_slot) = slot(&svc.registry, &svc.state, holder) {
+        let guard = holder_slot.entry.lock().unwrap();
+        if guard
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == turn && active.cancellation.is_cancelled())
+        {
+            return true;
+        }
+    }
+    history::turn_was_cancelled(&svc.state, holder, turn).unwrap_or(false)
+}
+
 fn fire_notifies(svc: &Service, target: &str, turn_id: &str, body: &str, report: Option<String>) {
     let Ok(source) = slot(&svc.registry, &svc.state, target) else {
         return;
@@ -8306,6 +8415,12 @@ fn fire_notifies(svc: &Service, target: &str, turn_id: &str, body: &str, report:
     let name = session_name(svc, target);
     let mut reminded = HashSet::new();
     for note in notes {
+        if notify_suppressed(svc, &note.holder, note.holder_turn.as_deref()) {
+            if let Some(turn) = note.holder_turn.as_deref() {
+                let _ = history::clear_notifies_for_turn(&svc.state, &note.holder, turn);
+            }
+            continue;
+        }
         let auto = note.automatic && body.starts_with("turn_finished\n");
         let summary;
         let text = if auto {
@@ -8329,7 +8444,7 @@ fn fire_notifies(svc: &Service, target: &str, turn_id: &str, body: &str, report:
         } else {
             body
         };
-        let _ = post_message(
+        let _ = post_to_turn_with(
             svc,
             &note.holder,
             AgentSend {
@@ -8346,6 +8461,8 @@ fn fire_notifies(svc: &Service, target: &str, turn_id: &str, body: &str, report:
                 origin: None,
                 claim_due_schedule: None,
             },
+            None,
+            note.holder_turn.as_deref(),
         );
     }
 }
@@ -8459,30 +8576,137 @@ pub(crate) fn schedule_add_op(
         .map_err(|e| OpError::new(RpcErrorCode::Invalid, e.to_string()))?;
     let created_by = (!caller.is_empty()).then_some(caller);
     let row = history::insert_schedule(
-        &svc.state, &target, prompt, kind, &spec, next_at, created_by, now,
+        &svc.state,
+        &target,
+        prompt,
+        kind,
+        &spec,
+        next_at,
+        created_by,
+        now,
+        crate::schedule::SchedulePurpose::User,
     )
     .map_err(OpError::classify)?;
     svc.wake_scheduler();
     Ok(row)
 }
 
+pub(crate) fn schedule_update_op(
+    svc: &Service,
+    caller: &str,
+    id: &str,
+    version: u64,
+    prompt: Option<&str>,
+    kind: Option<crate::schedule::ScheduleKind>,
+    spec: Option<&str>,
+) -> std::result::Result<history::ScheduleRow, OpError> {
+    use crate::rpc::types::RpcErrorCode;
+    let Some(row) = history::get_schedule(&svc.state, id).map_err(OpError::classify)? else {
+        return Err(OpError::new(
+            RpcErrorCode::NotFound,
+            format!("unknown schedule {id}"),
+        ));
+    };
+    if row.purpose != crate::schedule::SchedulePurpose::User {
+        return Err(OpError::new(
+            RpcErrorCode::Denied,
+            "quota recovery wakes are not editable plans",
+        ));
+    }
+    if !caller.is_empty() && row.session_id != caller && row.created_by.as_deref() != Some(caller) {
+        return Err(OpError::new(
+            RpcErrorCode::Denied,
+            format!("schedule {id} belongs to another session"),
+        ));
+    }
+    if kind.is_some() != spec.is_some() {
+        return Err(OpError::new(
+            RpcErrorCode::Invalid,
+            "schedule kind and spec must be updated together",
+        ));
+    }
+    let prompt = match prompt {
+        Some(prompt) if prompt.trim().is_empty() => {
+            return Err(OpError::new(
+                RpcErrorCode::Invalid,
+                "schedule needs a prompt",
+            ));
+        }
+        Some(prompt) => prompt.trim().to_owned(),
+        None => row.prompt.clone(),
+    };
+    let now = crate::schedule::now_millis();
+    let reschedule = kind.is_some() || row.claimed_at.is_some() || row.next_at <= now;
+    let (kind, spec) = match (kind, spec) {
+        (Some(kind), Some(spec)) => (kind, spec.trim().to_owned()),
+        _ => (row.kind, row.spec.clone()),
+    };
+    let (kind, spec, next_at) = if reschedule {
+        let (spec, next_at) = crate::schedule::first_run(kind, &spec, now)
+            .map_err(|e| OpError::new(RpcErrorCode::Invalid, e.to_string()))?;
+        (kind, spec, next_at)
+    } else {
+        (kind, spec, row.next_at)
+    };
+    match history::update_schedule_checked(&svc.state, id, version, &prompt, kind, &spec, next_at)
+        .map_err(OpError::classify)?
+    {
+        history::ScheduleUpdate::Updated(row) => {
+            svc.wake_scheduler();
+            Ok(row)
+        }
+        history::ScheduleUpdate::NotFound => Err(OpError::new(
+            RpcErrorCode::NotFound,
+            format!("unknown schedule {id}"),
+        )),
+        history::ScheduleUpdate::Conflict => Err(OpError::new(
+            RpcErrorCode::Conflict,
+            format!("schedule {id} changed since version {version}"),
+        )),
+    }
+}
+
+pub(crate) fn schedule_cancel_wait_op(
+    svc: &Service,
+    caller: &str,
+    session_ref: &str,
+) -> std::result::Result<Option<String>, OpError> {
+    use crate::rpc::types::RpcErrorCode;
+    let target = caller_target_op(svc, caller, session_ref)?;
+    if !caller.is_empty() && target != caller {
+        return Err(OpError::new(
+            RpcErrorCode::Denied,
+            format!("session {caller} cannot cancel the wait of session {target}"),
+        ));
+    }
+    let removed =
+        history::cancel_quota_park_schedules(&svc.state, &target).map_err(OpError::classify)?;
+    if removed.is_some() {
+        svc.wake_scheduler();
+    }
+    Ok(removed)
+}
+
 pub(crate) fn schedule_list_op(
     svc: &Service,
     caller: &str,
     session_ref: Option<&str>,
+    include_system: bool,
 ) -> std::result::Result<Vec<history::ScheduleRow>, OpError> {
     let target = match session_ref.filter(|s| !s.is_empty()) {
         Some(raw) => Some(caller_target_op(svc, caller, raw)?),
         None => None,
     };
     let caller_filter = (!caller.is_empty()).then_some(caller);
-    history::list_schedules(&svc.state, target.as_deref(), caller_filter).map_err(OpError::classify)
+    history::list_schedules(&svc.state, target.as_deref(), caller_filter, include_system)
+        .map_err(OpError::classify)
 }
 
 pub(crate) fn schedule_remove_op(
     svc: &Service,
     caller: &str,
     id: &str,
+    version: Option<u64>,
 ) -> std::result::Result<(), OpError> {
     use crate::rpc::types::RpcErrorCode;
     let Some(row) = history::get_schedule(&svc.state, id).map_err(OpError::classify)? else {
@@ -8491,14 +8715,29 @@ pub(crate) fn schedule_remove_op(
             format!("unknown schedule {id}"),
         ));
     };
+    if row.purpose != crate::schedule::SchedulePurpose::User {
+        return Err(OpError::new(
+            RpcErrorCode::Denied,
+            "quota recovery wakes are cancelled through schedule/cancelWait",
+        ));
+    }
     if !caller.is_empty() && row.session_id != caller && row.created_by.as_deref() != Some(caller) {
         return Err(OpError::new(
             RpcErrorCode::Denied,
             format!("schedule {id} belongs to another session"),
         ));
     }
-    history::delete_schedule(&svc.state, id).map_err(OpError::classify)?;
-    Ok(())
+    match history::delete_schedule_checked(&svc.state, id, version).map_err(OpError::classify)? {
+        history::ScheduleDelete::Deleted => Ok(()),
+        history::ScheduleDelete::NotFound => Err(OpError::new(
+            RpcErrorCode::NotFound,
+            format!("unknown schedule {id}"),
+        )),
+        history::ScheduleDelete::Conflict => Err(OpError::new(
+            RpcErrorCode::Conflict,
+            format!("schedule {id} changed since the version the caller supplied"),
+        )),
+    }
 }
 
 const JOB_DEFAULT_READ_BYTES: usize = 8192;
@@ -9452,7 +9691,7 @@ fn start_scheduler(svc: Service) -> thread::JoinHandle<()> {
                 }
                 let from = format!("schedule:{}", job.id);
                 let origin = json!({"channel": &from});
-                let is_quota_park = job.created_by.as_deref() == Some(history::QUOTA_PARK_CREATOR);
+                let is_quota_park = job.purpose == crate::schedule::SchedulePurpose::QuotaPark;
                 let depth = if is_quota_park {
                     0
                 } else {
@@ -10667,6 +10906,15 @@ fn drive(
         };
         let outcome = history::unattended_wakes(&svc.state, active.id())
             .and_then(|unattended| {
+                if let Some(sender) = from.as_deref().filter(|s| s.starts_with("remote:")) {
+                    history::delivery::claim(
+                        &svc.state,
+                        active.id(),
+                        source_seq.ok_or("missing remote delivery sequence")?,
+                        &turn.id,
+                        sender,
+                    )?;
+                }
                 active.turn_started(
                     &turn.id,
                     op.kind(),
@@ -10802,6 +11050,7 @@ fn drive(
             let report = turn.stream.lock().unwrap().report.take();
             fire_notifies(&svc, &slot.id, &turn_id, &body, report);
         } else if turn.cancellation.is_cancelled() {
+            let _ = history::clear_notifies_for_turn(&svc.state, &slot.id, &turn_id);
             let _ = history::take_notifies(&svc.state, &slot.id, &turn_id, false);
         }
         match next {
@@ -10847,7 +11096,7 @@ impl Decider<'_> {
         questions: Option<Value>,
     ) -> Result<Reply> {
         if self.cancelled() {
-            return Ok(self.default());
+            return Ok(Self::rejected());
         }
         let deadline = self.rule.timeout.map(|timeout| Instant::now() + timeout);
         let id = history::new_id();
@@ -10867,53 +11116,163 @@ impl Decider<'_> {
             opened["expires_at"] = json!(now_millis() + timeout.as_millis() as u64);
             opened["on_timeout"] = json!(self.rule.on_timeout);
         }
-        let answer: Answer = Arc::new((Mutex::new(None), Condvar::new()));
-        self.write("decision_opened", &opened, |guard| {
-            guard.decisions.insert(id.clone(), Arc::clone(&answer));
+        let (answer, proposals) = std::sync::mpsc::channel();
+        {
+            let _events = self.slot.event_lock.lock().unwrap();
+            let mut guard = self.slot.entry.lock().unwrap();
+            let event = history::publish(
+                &self.svc.state,
+                &self.slot.id,
+                self.turn,
+                "decision_opened",
+                &opened,
+                |event| self.notify(event),
+            )?;
+            guard.decisions.insert(id.clone(), answer);
             guard.decision_summary = Some(stored);
-        })?;
+            send_event(&mut guard, &event);
+        }
+        self.svc.wake_scheduler();
         fire_watches(self.svc, &self.slot.id, "decision_opened", &body);
         fire_notifies(self.svc, &self.slot.id, self.turn, &body, None);
-        let reply = loop {
-            let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
-            // The answer stays in place: a later `decide` must find it there.
-            let mut slot = answer.0.lock().unwrap();
-            if let Some(reply) = slot.clone() {
-                break reply;
+        let (mut reply, receipt) = loop {
+            let poll = Duration::from_millis(200);
+            let wait = deadline.map_or(poll, |d| {
+                d.saturating_duration_since(Instant::now()).min(poll)
+            });
+            let proposal = match proposals.recv_timeout(wait) {
+                Ok(proposal) => proposal,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("decision closed".into());
+                }
+            };
+            if self.cancelled() || deadline.is_some_and(|d| Instant::now() >= d) {
+                break (Self::rejected(), proposal.map(|p| p.receipt));
             }
-            if self.cancelled() || expired {
-                break slot.get_or_insert(self.default()).clone();
+            let Some(DecisionProposal { reply, receipt }) = proposal else {
+                continue;
+            };
+            if reply.remember && (!reply.accepted || kind != "escalate") {
+                let _ = receipt.send(Err(OpError::new(
+                    crate::rpc::types::RpcErrorCode::Invalid,
+                    "remember requires an accepted escalation",
+                )));
+                continue;
             }
-            self.wait(&answer, slot, deadline);
+            // ACP maps the first selected label back to its original option ID.
+            if reply.origin.is_some()
+                && reply.accepted
+                && let Some(label) = reply
+                    .answers
+                    .as_ref()
+                    .and_then(|a| a[0]["choices"][0].as_str())
+                && opened["questions"][0]["options"]
+                    .as_array()
+                    .is_some_and(|options| {
+                        options.iter().any(|option| {
+                            option["label"] == label
+                                && matches!(
+                                    option["acp_kind"].as_str(),
+                                    Some("allow_always" | "reject_always")
+                                )
+                        })
+                    })
+            {
+                let _ = receipt.send(Err(OpError::new(
+                    crate::rpc::types::RpcErrorCode::Denied,
+                    "remote decisions cannot persist ACP permissions",
+                )));
+                continue;
+            }
+            if reply.accepted
+                && let Some(questions) = opened.get("questions")
+                && let Err(msg) = validate_form_answers(questions, reply.answers.as_ref())
+            {
+                let _ = receipt.send(Err(OpError::new(
+                    crate::rpc::types::RpcErrorCode::Invalid,
+                    msg,
+                )));
+                continue;
+            }
+            break (reply, Some(receipt));
         };
-        let mut resolved = json!({"decision_id": id, "accepted": reply.accepted});
-        if reply.accepted && reply.remember && kind == "escalate" {
-            resolved["remember"] = json!(true);
-        }
-        if let Some(answers) = &reply.answers {
-            resolved["answers"] = answers.clone();
-        }
-        if let Some(origin) = &reply.origin {
-            resolved["origin"] = origin.clone();
-        }
-        self.write("decision_resolved", &resolved, |guard| {
+        // Match History::finish_turn: cancellation precedes the event lock.
+        // The caller's gone callback may itself check cancellation.
+        let gone = self.gone.is_some_and(|gone| gone());
+        let slot = self.slot;
+        let mut commit = |cancelled: bool| {
+            let events = slot.event_lock.lock().unwrap();
+            let committed = history::resolve_decision(
+                &self.svc.state,
+                &self.slot.id,
+                self.turn,
+                &id,
+                || {
+                    if cancelled {
+                        reply = Self::rejected();
+                        return json!({"accepted": false, "source": "cancelled"});
+                    }
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        reply = Reply {
+                            accepted: self.rule.on_timeout == OnTimeout::Accept,
+                            origin: Some(json!({"channel": "timeout"})),
+                            ..Self::rejected()
+                        };
+                        return json!({"accepted": reply.accepted, "source": "timeout",
+                            "origin": reply.origin, "on_timeout": self.rule.on_timeout});
+                    }
+                    let mut resolved = json!({"accepted": reply.accepted, "source": "answer"});
+                    if reply.remember {
+                        resolved["remember"] = json!(true);
+                    }
+                    if let Some(answers) = &reply.answers {
+                        resolved["answers"] = answers.clone();
+                    }
+                    if let Some(origin) = &reply.origin {
+                        resolved["origin"] = origin.clone();
+                    }
+                    resolved
+                },
+                |event| self.notify(event),
+            );
+            (events, committed)
+        };
+        let (events, committed) = match &self.cancellation {
+            Some(token) if !gone => {
+                // Keep storage failures inside Ok so they never trigger a second write.
+                token
+                    .while_running(|| Ok(commit(false)))
+                    .unwrap_or_else(|_| commit(true))
+            }
+            _ => commit(gone),
+        };
+        let cancel = {
+            let mut guard = self.slot.entry.lock().unwrap();
             guard.decisions.remove(&id);
             if guard.decisions.is_empty() {
                 guard.decision_summary = None;
             }
-        })?;
-        let cancel = {
-            let _events = self.slot.event_lock.lock().unwrap();
-            let mut guard = self.slot.entry.lock().unwrap();
-            if guard.decisions.is_empty() {
-                flush_held(self.svc, self.slot, &mut guard)
-            } else {
-                None
+            if let Ok(event) = &committed {
+                send_event(&mut guard, event);
             }
+            flush_held(self.svc, self.slot, &mut guard)
         };
+        drop(events);
         if let Some(cancel) = cancel {
             cancel.cancel();
         }
+        if let Some(receipt) = receipt {
+            let _ = receipt.send(match &committed {
+                Err(err) => Err(OpError::classify(err)),
+                Ok(event) if event.payload["source"] == "answer" => Ok(()),
+                Ok(_) => Err(OpError::new(
+                    crate::rpc::types::RpcErrorCode::AlreadyResolved,
+                    "already_resolved",
+                )),
+            });
+        }
+        committed?;
         Ok(reply)
     }
 
@@ -10928,81 +11287,30 @@ impl Decider<'_> {
         Ok(reply.answers.filter(|_| reply.accepted))
     }
 
-    /// Persist one event of the decision under the locks that order it with
-    /// every other event, and give it to the subscribers and the watchers.
-    fn write(&self, kind: &str, payload: &Value, decisions: impl FnOnce(&mut Entry)) -> Result<()> {
-        let _events = self.slot.event_lock.lock().unwrap();
-        let mut guard = self.slot.entry.lock().unwrap();
-        // Register the answer before the event is visible, so a client that
-        // sees decision_opened can decide immediately.
-        decisions(&mut guard);
-        let event = history::publish(
-            &self.svc.state,
+    fn notify(&self, event: &Event) {
+        notify_watchers(
             &self.slot.id,
-            self.turn,
-            kind,
-            payload,
-            |event| {
-                notify_watchers(
-                    &self.slot.id,
-                    &self.slot.workspace,
-                    &self.slot.project,
-                    &self.svc.watchers,
-                    event,
-                )
-            },
-        )?;
-        send_event(&mut guard, &event);
-        drop(guard);
-        if is_scoped_watch_kind(kind) {
-            self.svc.wake_scheduler();
-        }
-        Ok(())
+            &self.slot.workspace,
+            &self.slot.project,
+            &self.svc.watchers,
+            event,
+        );
     }
 
-    /// The answer nobody gave: a cancelled turn rejects, an expired one
-    /// follows the configured rule and records that the timeout answered.
-    fn default(&self) -> Reply {
-        if self.cancelled() {
-            return Reply {
-                remember: false,
-                accepted: false,
-                answers: None,
-                origin: None,
-            };
-        }
+    fn rejected() -> Reply {
         Reply {
             remember: false,
-            accepted: self.rule.on_timeout == OnTimeout::Accept,
+            accepted: false,
             answers: None,
-            origin: Some(json!({"channel": "timeout"})),
+            origin: None,
         }
     }
 
     fn cancelled(&self) -> bool {
         self.cancellation
             .as_ref()
-            .is_some_and(Cancellation::is_cancelled)
+            .is_some_and(|token| token.is_cancelled() || token.is_closed())
             || self.gone.is_some_and(|gone| gone())
-    }
-
-    /// Wait for an answer or wake periodically to re-check cancellation and expiry.
-    fn wait(
-        &self,
-        answer: &Answer,
-        slot: std::sync::MutexGuard<'_, Option<Reply>>,
-        deadline: Option<Instant>,
-    ) {
-        let timeout = deadline
-            .map(|d| {
-                d.saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(200))
-            })
-            .unwrap_or(Duration::from_millis(200));
-        let _ = answer
-            .1
-            .wait_timeout(slot, timeout)
-            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -11300,12 +11608,25 @@ fn close(
             }
             guard.take_queued()
         } else {
-            clear_queue_questions(
-                svc,
-                slot,
-                &mut guard,
-                "target turn ended before queued question started",
-            );
+            // A failed turn retains queued work so it stays recoverable.
+            // A non-user cancel (model/peer/owner) leaves the baseline
+            // behavior: dropped messages are not marked retained, so a model
+            // canceling another session does not pin that session's queue.
+            if guard.user_paused || (!cancelled && outcome.is_err()) {
+                pause_queue(
+                    svc,
+                    slot,
+                    &mut guard,
+                    "target turn ended before queued question started",
+                );
+            } else {
+                clear_queue_questions(
+                    svc,
+                    slot,
+                    &mut guard,
+                    "target turn ended before queued question started",
+                );
+            }
             None
         };
         let Some(message) = message else {
@@ -11314,30 +11635,52 @@ fn close(
         if message.from.is_none() {
             guard.user_paused = false;
             let _ = history::set_unattended(&svc.state, &slot.id, 0);
-            break Some(message);
+        } else if message.from.as_deref() != Some("auto")
+            && let Ok(false) = admit_unattended(svc, slot, &mut guard)
+        {
+            unattended_hit = true;
+            guard.delivering.remove(&message.seq);
+            guard.surfaces.remove(&message.seq);
+            let _ = history::mark_retained(&svc.state, &slot.id, message.seq);
+            resolve_dropped_question(
+                svc,
+                slot,
+                &mut guard,
+                message.seq,
+                "unattended wake limit reached",
+            );
+            if message.how == "redirect" {
+                break None;
+            }
+            continue;
         }
-        if message.from.as_deref() == Some("auto") {
-            break Some(message);
-        }
-        match admit_unattended(svc, slot, &mut guard) {
-            Ok(false) => {
-                unattended_hit = true;
+        match history::start_schedule_delivery(&svc.state, message.seq) {
+            Ok(history::DeliveryGate::Cancelled(reason)) => {
                 guard.delivering.remove(&message.seq);
                 guard.surfaces.remove(&message.seq);
-                let _ = history::mark_retained(&svc.state, &slot.id, message.seq);
-                resolve_dropped_question(
-                    svc,
-                    slot,
-                    &mut guard,
-                    message.seq,
-                    "unattended wake limit reached",
-                );
+                let _ = reject_scheduled_event(svc, slot, &mut guard, message.seq, &reason);
                 if message.how == "redirect" {
                     break None;
                 }
+                continue;
             }
-            _ => break Some(message),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %slot.id,
+                    delivery_seq = message.seq,
+                    error = %error,
+                    "failed to gate scheduled delivery"
+                );
+                guard.delivering.remove(&message.seq);
+                guard.surfaces.remove(&message.seq);
+                if message.how == "redirect" {
+                    break None;
+                }
+                continue;
+            }
         }
+        break Some(message);
     };
 
     const MAX_CONSECUTIVE_PARKS: u32 = 8;
@@ -11489,8 +11832,9 @@ fn close(
                 crate::schedule::ScheduleKind::At,
                 &spec,
                 resume_at,
-                Some(history::QUOTA_PARK_CREATOR),
+                None,
                 now,
+                crate::schedule::SchedulePurpose::QuotaPark,
             ) {
                 Ok(row) => {
                     svc.wake_scheduler();
@@ -13207,8 +13551,9 @@ args = [{fixture:?}]
             crate::schedule::ScheduleKind::At,
             "1",
             1,
-            Some(crate::history::QUOTA_PARK_CREATOR),
+            None,
             1,
+            crate::schedule::SchedulePurpose::QuotaPark,
         )
         .unwrap();
         let res = post_queue(
@@ -13265,6 +13610,7 @@ args = [{fixture:?}]
             1,
             None,
             1,
+            crate::schedule::SchedulePurpose::User,
         )
         .unwrap();
         let recurring = crate::history::insert_schedule(
@@ -13276,6 +13622,7 @@ args = [{fixture:?}]
             1,
             None,
             1,
+            crate::schedule::SchedulePurpose::User,
         )
         .unwrap();
         let handle = start_scheduler(svc.clone());
@@ -13848,5 +14195,194 @@ args = [{fixture:?}]
             ],
             "events: {summary:?}"
         );
+    }
+    #[test]
+    fn scheduled_delivery_denied_by_unattended_limit_stays_claimed_for_retry() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let ws = root.path().join("ws");
+        let cfg_path = root.path().join("config.toml");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                reader.read_line(&mut headers).unwrap();
+            }
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let mut body = vec![0; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let sse = concat!(
+                "event: response.output_text.delta\r\n",
+                "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\r\n\r\n",
+                "event: response.completed\r\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"local\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\r\n\r\n",
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            )
+            .unwrap();
+        });
+
+        fs::write(
+            &cfg_path,
+            format!(
+                "[model]\nname='local'\nbase_url='http://{addr}/v1'\napi_key_env=''\n[agents]\nmax_unattended_wakes = 0\n"
+            ),
+        )
+        .unwrap();
+        let opts = Options {
+            workspace: Some(ws.clone()),
+            state_dir: Some(state.clone()),
+            config: Some(cfg_path.clone()),
+            ..Default::default()
+        };
+        let cfg = Config::load(opts.clone()).unwrap();
+        let id = Session::create(&cfg).unwrap().id().to_owned();
+
+        let sched = crate::history::insert_schedule(
+            &state,
+            &id,
+            "scheduled-once",
+            crate::schedule::ScheduleKind::At,
+            "1s",
+            1,
+            None,
+            0,
+            crate::schedule::SchedulePurpose::User,
+        )
+        .unwrap();
+        let due = crate::history::get_schedule(&state, &sched.id)
+            .unwrap()
+            .unwrap();
+        let delivery = crate::history::claim_schedule_and_publish(
+            &state,
+            &due,
+            "inbox_queued",
+            &json!({"text": "scheduled-once", "from": format!("schedule:{}", sched.id)}),
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+
+        let svc = test_service(&state, Some(cfg_path));
+        let loaded = slot(&svc.registry, &svc.state, &id).unwrap();
+        assert_eq!(loaded.entry.lock().unwrap().queue.len(), 1);
+        let _ = queue_op(
+            &svc,
+            &id,
+            "user-follow-up",
+            Vec::new(),
+            None,
+            false,
+            false,
+            opts,
+            None,
+            None,
+            None,
+            |seq, turn_id| json!({"seq": seq, "turn_id": turn_id}),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while loaded.entry.lock().unwrap().working && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        server.join().unwrap();
+
+        let kept = crate::history::get_schedule(&state, &sched.id)
+            .unwrap()
+            .unwrap();
+        assert!(kept.claimed_at.is_some());
+        assert!(matches!(
+            crate::history::delivery_gate_for_event(&state, delivery.seq).unwrap(),
+            crate::history::DeliveryGate::Ready
+        ));
+        let history = crate::history::History::open(&ws, &state, &id, false).unwrap();
+        let events = history.events(0, 100).unwrap();
+        let user_messages: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "user_message")
+            .map(|e| e.payload["content"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(user_messages, vec!["user-follow-up".to_owned()]);
+    }
+
+    #[test]
+    fn schedule_update_rearms_a_claimed_at_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let h = crate::history::History::create(
+            &ws,
+            &state,
+            &crate::config::SessionConfig::default(),
+            &json!({}),
+            None,
+        )
+        .unwrap();
+        let id = h.session.clone();
+        drop(h);
+        let svc = test_service(&state, None);
+        let row = crate::history::insert_schedule(
+            &state,
+            &id,
+            "old",
+            crate::schedule::ScheduleKind::At,
+            "10m",
+            1,
+            None,
+            0,
+            crate::schedule::SchedulePurpose::User,
+        )
+        .unwrap();
+        let due = crate::history::get_schedule(&state, &row.id)
+            .unwrap()
+            .unwrap();
+        crate::history::claim_schedule_and_publish(
+            &state,
+            &due,
+            "inbox_queued",
+            &json!({"text": "old", "from": format!("schedule:{}", row.id)}),
+            |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        let claimed = crate::history::get_schedule(&state, &row.id)
+            .unwrap()
+            .unwrap();
+        assert!(claimed.claimed_at.is_some());
+        let updated = super::schedule_update_op(
+            &svc,
+            "",
+            &row.id,
+            claimed.version,
+            Some("new prompt"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(updated.prompt, "new prompt");
+        assert!(updated.claimed_at.is_none());
+        assert!(updated.next_at > crate::schedule::now_millis());
     }
 }

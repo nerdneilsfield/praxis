@@ -11,7 +11,8 @@ import {
   Share2,
   X,
 } from "lucide-react";
-import { newClientMsgId, rpc } from "../rpc/client";
+import { rpc } from "../rpc/connection";
+import { newClientMsgId } from "../rpc/client";
 import { useAppStore } from "../stores/app";
 
 export interface HandoffLaunchModalProps {

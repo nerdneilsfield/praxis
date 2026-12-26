@@ -1,6 +1,7 @@
 use crate::Result;
 #[cfg(feature = "local")]
 use crate::auth::{self, AuthProvider, AuthStore};
+pub use crate::logging::{Log, LogRotation};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -1197,6 +1198,7 @@ impl Default for Timeouts {
     }
 }
 impl Execution {
+    #[cfg(feature = "local")]
     pub(crate) fn hook_timeout_ms(&self) -> Option<u64> {
         self.timeout_ms
             .into_iter()
@@ -1558,58 +1560,13 @@ struct Global {
     sandbox: Sandbox,
 }
 
-/// How Praxis rotates log files, set by the user.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LogRotation {
-    #[default]
-    Daily,
-    Hourly,
-    Never,
-}
-
-impl LogRotation {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Daily => "daily",
-            Self::Hourly => "hourly",
-            Self::Never => "never",
+fn validate_bridges(bridges: &[Bridge], path: &Path) -> Result<()> {
+    for bridge in bridges {
+        if bridge.name.is_empty() || bridge.name.contains('/') {
+            return Err(format!("{}: bridge name must be a file name", path.display()).into());
         }
     }
-}
-
-/// How Praxis emits diagnostic logs, set by the user.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default)]
-pub struct Log {
-    /// Minimum level for the log file (`off`, `error`, `warn`, `info`, `debug`,
-    /// `trace`) or an `EnvFilter` directive.
-    pub file_level: String,
-    /// Minimum level for `stderr`; `None` lets the run mode pick (`warn` for
-    /// daemon/proxy/acp, `off` for TUI and CLI commands).
-    pub stderr_level: Option<String>,
-    /// Minimum level for `stdout` (defaults to `off`).
-    pub stdout_level: String,
-    /// Optional path to write rotated logs to (supports `~` and env vars).
-    /// Defaults to `<state_dir>/logs/praxis.log`.
-    pub file: Option<PathBuf>,
-    /// How log files rotate (`daily`, `hourly`, `never`).
-    pub rotation: LogRotation,
-    /// Number of rotated log files to keep (`0` disables pruning).
-    pub max_files: usize,
-}
-
-impl Default for Log {
-    fn default() -> Self {
-        Self {
-            file_level: "warn".into(),
-            stderr_level: None,
-            stdout_level: "off".into(),
-            file: None,
-            rotation: LogRotation::Daily,
-            max_files: 7,
-        }
-    }
+    Ok(())
 }
 
 fn validate_log(log: &Log, path: &Path) -> Result<()> {
@@ -1762,71 +1719,7 @@ impl Default for Sandbox {
     }
 }
 
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    Deserialize,
-    Eq,
-    PartialEq,
-    Serialize,
-    clap::ValueEnum,
-    schemars::JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum SandboxMode {
-    /// Write to the workspace, the temporary directories and `writable_roots`.
-    #[default]
-    WorkspaceWrite,
-    /// Write only to the temporary directories.
-    ReadOnly,
-    Off,
-}
-
-impl SandboxMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::WorkspaceWrite => "workspace-write",
-            Self::ReadOnly => "read-only",
-            Self::Off => "off",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw {
-            "workspace-write" => Ok(Self::WorkspaceWrite),
-            "read-only" => Ok(Self::ReadOnly),
-            "off" => Ok(Self::Off),
-            _ => Err(format!(
-                "invalid sandbox mode {raw:?}; expected workspace-write, read-only or off"
-            )
-            .into()),
-        }
-    }
-}
-
-/// How to handle a request to run outside the sandbox.
-#[derive(
-    Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum Approval {
-    OnRequest,
-    #[default]
-    Auto,
-    Never,
-}
-
-impl Approval {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::OnRequest => "on-request",
-            Self::Auto => "auto",
-            Self::Never => "never",
-        }
-    }
-}
+pub use praxis_client::values::{Approval, SandboxMode};
 
 /// A sandbox mode with its approval and optional session capability grants:
 /// what a session can override. The four presets of `/permissions` are the pairs
@@ -2276,6 +2169,15 @@ pub enum OnTimeout {
     Deny,
 }
 
+impl OnTimeout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Deny => "deny",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Decisions {
@@ -2316,6 +2218,7 @@ pub struct Daemon {
     pub bridge: Vec<Bridge>,
     pub decisions: Decisions,
     pub agents: Agents,
+    pub log: Log,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -2338,11 +2241,7 @@ impl Daemon {
         let global = read_global(&path, named.is_none())?;
         validate_log(&global.log, &path)?;
         validate_agents(&global.agents, &path)?;
-        for bridge in &global.bridge {
-            if bridge.name.is_empty() || bridge.name.contains('/') {
-                return Err(format!("{}: bridge name must be a file name", path.display()).into());
-            }
-        }
+        validate_bridges(&global.bridge, &path)?;
         Ok(Self {
             config: config.map(Path::to_path_buf),
             remote: global.remote,
@@ -2350,6 +2249,7 @@ impl Daemon {
             bridge: global.bridge,
             decisions: global.decisions,
             agents: global.agents,
+            log: global.log,
         })
     }
 }
@@ -2650,6 +2550,473 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// When a configuration value takes effect for a running host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApplyTiming {
+    /// Read again per operation; no restart or new session.
+    Hot,
+    /// Existing sessions pick it up when they reload between turns.
+    NextTurn,
+    /// The next model request uses the new selection.
+    NextModelRequest,
+    /// Fixed when the process starts; applying the change waits for a restart.
+    Restart,
+}
+
+impl ApplyTiming {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hot => "hot",
+            Self::NextTurn => "next_turn",
+            Self::NextModelRequest => "next_model_request",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+fn apply_timing(key: &str) -> ApplyTiming {
+    if key.starts_with("agents.") || key.starts_with("decisions.") {
+        ApplyTiming::Hot
+    } else if key.starts_with("model.") || key.starts_with("models.") {
+        ApplyTiming::NextModelRequest
+    } else if key.starts_with("log.")
+        || matches!(
+            key,
+            "config" | "state_dir" | "workspace" | "project.trust" | "project.enabled"
+        )
+    {
+        ApplyTiming::Restart
+    } else {
+        ApplyTiming::NextTurn
+    }
+}
+
+fn duration_value(value: Option<Duration>) -> String {
+    value.map_or_else(
+        || "none".to_owned(),
+        |duration| humantime::format_duration(duration).to_string(),
+    )
+}
+
+/// One configuration field: the effective value, the value written in the
+/// file when it comes from one, where it came from, and when it applies.
+#[derive(Clone, Debug)]
+pub struct ConfigField {
+    pub key: String,
+    pub value: String,
+    pub file: Option<String>,
+    pub source: String,
+    pub scope: &'static str,
+    pub apply: &'static str,
+}
+
+impl ConfigField {
+    fn new(key: &str, value: String, source: &str) -> Self {
+        Self {
+            key: key.to_owned(),
+            value,
+            file: None,
+            source: source.to_owned(),
+            scope: "config",
+            apply: apply_timing(key).as_str(),
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "value": self.value,
+            "source": self.source,
+            "file": self.file,
+            "scope": self.scope,
+            "apply": self.apply,
+        })
+    }
+}
+
+#[cfg(feature = "local")]
+fn field_scope(source: &str, global: &str, local: &str) -> &'static str {
+    if source == "CLI" {
+        "cli"
+    } else if source.starts_with("PRAXIS_") || source == "RUST_LOG" {
+        "env"
+    } else if source == "trust state" || source == "disabled" {
+        "trust"
+    } else if source == "builtin model catalog" {
+        "catalog"
+    } else if source == "default" || source == "default model" {
+        "default"
+    } else if !global.is_empty() && source == global {
+        "global"
+    } else if !local.is_empty() && source == local {
+        "project"
+    } else if source.ends_with("models.json") {
+        "models"
+    } else if source.ends_with(".json") {
+        "catalog"
+    } else {
+        "config"
+    }
+}
+
+#[cfg(feature = "local")]
+fn toml_field<'a>(table: &'a toml::Table, key: &str) -> Option<&'a toml::Value> {
+    let mut parts = key.split('.');
+    let mut value = table.get(parts.next()?)?;
+    for part in parts {
+        value = value.get(part)?;
+    }
+    Some(value)
+}
+
+#[cfg(feature = "local")]
+fn toml_display(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// A resolved configuration view kept for repeated queries of the same inputs.
+#[derive(Clone, Debug)]
+pub struct ConfigView {
+    pub fields: Vec<ConfigField>,
+    pub version: String,
+}
+
+impl ConfigView {
+    pub fn fields_json(&self) -> serde_json::Value {
+        serde_json::Value::Object(
+            self.fields
+                .iter()
+                .map(|field| (field.key.clone(), field.json()))
+                .collect(),
+        )
+    }
+
+    pub fn report(&self, sources: bool) -> String {
+        self.fields
+            .iter()
+            .map(|field| {
+                if sources {
+                    format!("{} = {} ({})", field.key, field.value, field.source)
+                } else {
+                    format!("{} = {}", field.key, field.value)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// A published view of the daemon's settings, read under one lock.
+#[derive(Clone, Debug, Default)]
+pub struct ConfigPublication {
+    pub path: Option<PathBuf>,
+    /// Content version of the file the snapshot was built from.
+    pub version: String,
+    /// Error from the most recent failed read; the snapshot keeps the last
+    /// valid values.
+    pub error: Option<String>,
+    pub agents: Agents,
+    pub decisions: Decisions,
+    pub log: Log,
+}
+
+#[cfg(unix)]
+type SettingsStamp = (Option<std::time::SystemTime>, u64, u64);
+#[cfg(not(unix))]
+type SettingsStamp = (Option<std::time::SystemTime>, u64);
+
+#[cfg(unix)]
+fn settings_stamp(meta: &fs::Metadata) -> SettingsStamp {
+    use std::os::unix::fs::MetadataExt;
+    (meta.modified().ok(), meta.len(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn settings_stamp(meta: &fs::Metadata) -> SettingsStamp {
+    (meta.modified().ok(), meta.len())
+}
+
+/// A short digest identifying the configuration file content.
+fn content_version(bytes: &[u8]) -> String {
+    crate::sha256_hex(bytes).chars().take(16).collect()
+}
+
+/// The daemon's published snapshot of the global settings it reads between
+/// operations. A successful read replaces the whole snapshot under a new
+/// version; a failed read keeps the previous snapshot and records the error.
+#[derive(Default)]
+pub struct HotSettings {
+    config: Option<PathBuf>,
+    path: Option<PathBuf>,
+    stamp: Option<SettingsStamp>,
+    loaded: bool,
+    version: String,
+    agents: Agents,
+    decisions: Decisions,
+    log: Log,
+    error: Option<String>,
+    /// Last valid `config/show` views, keyed by the query inputs, kept so a
+    /// broken file still answers with the last valid values and the error.
+    views: BTreeMap<String, ConfigView>,
+}
+
+impl ConfigPublication {
+    /// Published hot values: agent limits and decision timeouts.
+    fn hot_values(&self) -> Vec<(String, String)> {
+        let limits =
+            |value: Option<u32>| value.map_or_else(|| "unlimited".to_owned(), |n| n.to_string());
+        let mut values: Vec<(String, String)> = vec![
+            (
+                "agents.max_running".to_owned(),
+                limits(self.agents.max_running),
+            ),
+            (
+                "agents.max_wake_depth".to_owned(),
+                limits(self.agents.max_wake_depth),
+            ),
+            (
+                "agents.max_unattended_wakes".to_owned(),
+                limits(self.agents.max_unattended_wakes),
+            ),
+            (
+                "agents.discover_acp".to_owned(),
+                self.agents.discover_acp.to_string(),
+            ),
+        ];
+        for (prefix, decision) in [
+            ("decisions.write", self.decisions.write),
+            ("decisions.undo", self.decisions.undo),
+            ("decisions.auto", self.decisions.auto),
+        ] {
+            values.push((
+                format!("{prefix}.timeout"),
+                duration_value(decision.timeout),
+            ));
+            values.push((
+                format!("{prefix}.on_timeout"),
+                decision.on_timeout.as_str().to_owned(),
+            ));
+        }
+        values.push((
+            "decisions.question.timeout".to_owned(),
+            duration_value(self.decisions.question.timeout),
+        ));
+        values
+    }
+
+    fn log_values(&self) -> Vec<(String, String)> {
+        vec![
+            ("log.file_level".to_owned(), self.log.file_level.clone()),
+            (
+                "log.stderr_level".to_owned(),
+                self.log
+                    .stderr_level
+                    .clone()
+                    .unwrap_or_else(|| "auto".to_owned()),
+            ),
+            ("log.stdout_level".to_owned(), self.log.stdout_level.clone()),
+            (
+                "log.file".to_owned(),
+                self.log
+                    .file
+                    .as_deref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+            ),
+            (
+                "log.rotation".to_owned(),
+                self.log.rotation.as_str().to_owned(),
+            ),
+            ("log.max_files".to_owned(), self.log.max_files.to_string()),
+        ]
+    }
+
+    fn active_log_values(active: &crate::logging::ActiveLogConfig) -> Vec<(String, String)> {
+        vec![
+            ("log.file_level".to_owned(), active.file_level.clone()),
+            ("log.stderr_level".to_owned(), active.stderr_level.clone()),
+            ("log.stdout_level".to_owned(), active.stdout_level.clone()),
+            (
+                "log.file".to_owned(),
+                active
+                    .file
+                    .as_deref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+            ),
+            (
+                "log.rotation".to_owned(),
+                active.rotation.as_str().to_owned(),
+            ),
+            ("log.max_files".to_owned(), active.max_files.to_string()),
+        ]
+    }
+
+    /// Apply the values the daemon is actually using to a freshly parsed view.
+    /// Hot fields come from this published snapshot; log fields keep the
+    /// output the process resolved at startup, so a change that needs a
+    /// restart shows the pending file value beside the running one.
+    pub fn apply_runtime(
+        &self,
+        view: &mut ConfigView,
+        active_log: Option<&crate::logging::ActiveLogConfig>,
+    ) {
+        let mut values = self.hot_values();
+        if let Some(active) = active_log {
+            values.extend(Self::active_log_values(active));
+        }
+        for (key, value) in values {
+            if let Some(field) = view.fields.iter_mut().find(|field| field.key == key) {
+                field.value = value;
+            }
+        }
+    }
+
+    /// Fields the daemon knows from its published snapshot, used when the file
+    /// cannot be read and there is no previous query view to answer with. The
+    /// log parameters keep what the process resolved at startup when known.
+    pub fn fields(&self, active_log: Option<&crate::logging::ActiveLogConfig>) -> Vec<ConfigField> {
+        let mut values = match active_log {
+            Some(active) => Self::active_log_values(active),
+            None => self.log_values(),
+        };
+        values.extend(self.hot_values());
+        values
+            .into_iter()
+            .map(|(key, value)| {
+                let mut field = ConfigField::new(&key, value, "published");
+                field.scope = "global";
+                field
+            })
+            .collect()
+    }
+}
+
+impl HotSettings {
+    /// Start from the daemon sections loaded at startup.
+    pub fn startup(config: Option<&Path>, settings: &Daemon) -> Self {
+        let options = Options {
+            config: config.map(Path::to_path_buf),
+            ..Default::default()
+        };
+        let path = Config::path(&options).ok();
+        let (version, stamp) = match path.as_deref() {
+            Some(path) => (
+                content_version(&fs::read(path).unwrap_or_default()),
+                fs::metadata(path).ok().map(|meta| settings_stamp(&meta)),
+            ),
+            None => (String::new(), None),
+        };
+        Self {
+            config: config.map(Path::to_path_buf),
+            path,
+            stamp,
+            loaded: true,
+            version,
+            agents: settings.agents.clone(),
+            decisions: settings.decisions,
+            log: settings.log.clone(),
+            error: None,
+            views: BTreeMap::new(),
+        }
+    }
+
+    /// Re-read the file when its stamp changed, then return the published
+    /// snapshot. `config` is the optional file option the daemon runs with,
+    /// `fallback` the settings it loaded at startup.
+    pub fn publication(&mut self, config: Option<&Path>, fallback: &Daemon) -> ConfigPublication {
+        self.sync(config, fallback);
+        ConfigPublication {
+            path: self.path.clone(),
+            version: self.version.clone(),
+            error: self.error.clone(),
+            agents: self.agents.clone(),
+            decisions: self.decisions,
+            log: self.log.clone(),
+        }
+    }
+
+    fn sync(&mut self, config: Option<&Path>, fallback: &Daemon) {
+        if self.path.is_none() {
+            if self.config.is_none() {
+                self.config = config.map(Path::to_path_buf);
+            }
+            if self.config.is_none() {
+                // A publisher that was never started from a file keeps the
+                // fallback settings instead of reading the host default file.
+                if !self.loaded {
+                    self.agents = fallback.agents.clone();
+                    self.decisions = fallback.decisions;
+                    self.log = fallback.log.clone();
+                    self.loaded = true;
+                }
+                return;
+            }
+            let options = Options {
+                config: self.config.clone(),
+                ..Default::default()
+            };
+            self.path = Config::path(&options).ok();
+        }
+        if !self.loaded {
+            self.agents = fallback.agents.clone();
+            self.decisions = fallback.decisions;
+            self.log = fallback.log.clone();
+        }
+        let Some(path) = self.path.clone() else {
+            self.loaded = true;
+            return;
+        };
+        let stamp = fs::metadata(&path).ok().map(|meta| settings_stamp(&meta));
+        if self.loaded && stamp == self.stamp {
+            return;
+        }
+        let bytes = fs::read(&path).ok();
+        match Daemon::load(self.config.as_deref()) {
+            Ok(fresh) => {
+                self.version = bytes.as_deref().map(content_version).unwrap_or_default();
+                self.agents = fresh.agents;
+                self.decisions = fresh.decisions;
+                self.log = fresh.log;
+                self.error = None;
+                // Cached query views describe the previous published version.
+                self.views.clear();
+            }
+            Err(error) => {
+                let message = error.to_string();
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %message,
+                    "failed to reload config.toml; keeping previous published settings"
+                );
+                self.error = Some(message);
+            }
+        }
+        self.stamp = stamp;
+        self.loaded = true;
+    }
+
+    pub fn agents(&mut self, config: Option<&Path>, fallback: &Daemon) -> Agents {
+        self.sync(config, fallback);
+        self.agents.clone()
+    }
+
+    pub fn decisions(&mut self, config: Option<&Path>, fallback: &Daemon) -> Decisions {
+        self.sync(config, fallback);
+        self.decisions
+    }
+
+    pub fn remember_view(&mut self, key: String, view: ConfigView) {
+        self.views.insert(key, view);
+    }
+
+    pub fn view(&self, key: &str) -> Option<ConfigView> {
+        self.views.get(key).cloned()
+    }
+}
+
 #[cfg(feature = "local")]
 pub struct Config {
     pub workspace: PathBuf,
@@ -2659,6 +3026,8 @@ pub struct Config {
     /// default path that does not exist is not a configuration of its own,
     /// so a client must not pass it on as one.
     pub config_explicit: bool,
+    /// Digest of the configuration file content this snapshot was built from.
+    pub version: String,
     pub memory_dir: PathBuf,
     pub model: Option<String>,
     pub model_key: String,
@@ -2690,7 +3059,7 @@ pub struct Config {
     /// The `[[hooks]]` of the user's configuration, then those of the
     /// project's when it is trusted.
     pub hooks: Vec<Hook>,
-    fields: Vec<(String, String, String)>,
+    fields: Vec<ConfigField>,
 }
 
 const GLOBAL_TOP_LEVEL_KEYS: &[&str] = &[
@@ -3157,6 +3526,22 @@ fn resolved_config_path(config: Option<PathBuf>) -> Result<PathBuf> {
     } else {
         path
     })
+}
+
+/// The global configuration file a query resolves to, before parsing it.
+#[cfg(feature = "local")]
+pub(crate) fn query_config_path(
+    config: Option<&Path>,
+    env_override: Option<&ConfigEnv>,
+) -> Result<PathBuf> {
+    let (config, _) = resolve_with(
+        config.map(Path::to_path_buf),
+        "PRAXIS_CONFIG",
+        env_override,
+        None,
+        "",
+    );
+    resolved_config_path(config)
 }
 
 #[cfg(feature = "local")]
@@ -4355,9 +4740,9 @@ impl Config {
         env_override: Option<&ConfigEnv>,
         precomputed_trust: Option<ProjectTrust>,
     ) -> Result<Self> {
-        let mut fields = Vec::new();
+        let mut fields: Vec<ConfigField> = Vec::new();
         let mut add = |key: &str, value: String, source: &str| {
-            fields.push((key.to_owned(), value, source.to_owned()))
+            fields.push(ConfigField::new(key, value, source));
         };
         let source = if opts.workspace.is_some() {
             "CLI"
@@ -4432,108 +4817,77 @@ impl Config {
         };
         validate_log(&g.log, &path)?;
         validate_tui(&g.tui, &path)?;
-        let (
-            praxis_file_level,
-            praxis_log,
-            rust_log,
-            praxis_log_file,
-            praxis_stderr,
-            praxis_stdout,
-        ) = match env_override {
-            Some(overrides) => (
-                overrides.log_file_level.clone(),
-                overrides.log.clone(),
-                overrides.rust_log.clone(),
-                overrides.log_file.clone(),
-                overrides.log_stderr.clone(),
-                overrides.log_stdout.clone(),
-            ),
-            None => (
-                env::var("PRAXIS_LOG_FILE_LEVEL").ok(),
-                env::var("PRAXIS_LOG").ok(),
-                env::var("RUST_LOG").ok(),
-                env::var("PRAXIS_LOG_FILE").ok(),
-                env::var("PRAXIS_LOG_STDERR").ok(),
-                env::var("PRAXIS_LOG_STDOUT").ok(),
-            ),
-        };
-        let (file_level, file_level_source) = crate::logging::resolve_file_level_from(
-            praxis_file_level.as_deref(),
-            praxis_log.as_deref(),
-            rust_log.as_deref(),
-            &g.log.file_level,
-            origin("log", "file_level"),
-        );
-        crate::logging::validate_filter(&file_level)
-            .map_err(|error| format!("{file_level_source}: {error}"))?;
-        add("log.file_level", file_level.clone(), file_level_source);
-        let (stderr_level, stderr_source, stderr_configured) = match praxis_stderr
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(level) => (Some(level.to_owned()), "PRAXIS_LOG_STDERR", true),
-            None => match g.log.stderr_level.as_deref() {
-                Some(level) => (
-                    Some(level.trim().to_owned()),
-                    origin("log", "stderr_level"),
-                    true,
-                ),
-                None => (None, "default", false),
+        let log_env = match env_override {
+            Some(overrides) => crate::logging::LogEnv {
+                file_level: overrides.log_file_level.clone(),
+                log: overrides.log.clone(),
+                rust_log: overrides.rust_log.clone(),
+                file: overrides.log_file.clone(),
+                stderr: overrides.log_stderr.clone(),
+                stdout: overrides.log_stdout.clone(),
             },
+            None => crate::logging::LogEnv::from_process(),
         };
-        if let Some(ref level) = stderr_level {
+        let resolved = g.log.resolve(
+            &log_env,
+            crate::logging::LogSources {
+                file_level: origin("log", "file_level"),
+                stderr_level: origin("log", "stderr_level"),
+                stdout_level: origin("log", "stdout_level"),
+                file: origin("log", "file"),
+            },
+        )?;
+        crate::logging::validate_filter(&resolved.file_level)
+            .map_err(|error| format!("{}: {error}", resolved.file_level_source))?;
+        if let Some(level) = resolved.stderr_level.as_deref() {
             crate::logging::validate_filter(level)
-                .map_err(|error| format!("{stderr_source}: {error}"))?;
+                .map_err(|error| format!("{}: {error}", resolved.stderr_level_source))?;
         }
+        crate::logging::validate_filter(&resolved.stdout_level)
+            .map_err(|error| format!("{}: {error}", resolved.stdout_level_source))?;
+        add(
+            "log.file_level",
+            resolved.file_level.clone(),
+            &resolved.file_level_source,
+        );
         add(
             "log.stderr_level",
-            if stderr_configured {
-                stderr_level.clone().unwrap_or_default()
+            if resolved.stderr_configured {
+                resolved.stderr_level.clone().unwrap_or_default()
             } else {
                 "auto".into()
             },
-            stderr_source,
+            &resolved.stderr_level_source,
         );
-        let (stdout_level, stdout_source) = crate::logging::resolve_stream_level_from(
-            praxis_stdout.as_deref(),
-            "PRAXIS_LOG_STDOUT",
-            Some(&g.log.stdout_level),
-            origin("log", "stdout_level"),
-            "off",
+        add(
+            "log.stdout_level",
+            resolved.stdout_level.clone(),
+            &resolved.stdout_level_source,
         );
-        crate::logging::validate_filter(&stdout_level)
-            .map_err(|error| format!("{stdout_source}: {error}"))?;
-        add("log.stdout_level", stdout_level.clone(), stdout_source);
-        let (explicit_file, log_file_source) = crate::logging::resolve_file_from(
-            praxis_log_file.as_deref(),
-            g.log.file.as_deref(),
-            origin("log", "file"),
-        )?;
         let default_file = crate::logging::default_log_file(&state_dir);
-        let display_file = explicit_file.as_deref().unwrap_or(&default_file);
+        let display_file = resolved.file.as_deref().unwrap_or(&default_file);
         add(
             "log.file",
             display_file.display().to_string(),
-            log_file_source,
+            &resolved.file_source,
         );
         add(
             "log.rotation",
-            g.log.rotation.as_str().into(),
+            resolved.rotation.as_str().into(),
             origin("log", "rotation"),
         );
         add(
             "log.max_files",
-            g.log.max_files.to_string(),
+            resolved.max_files.to_string(),
             origin("log", "max_files"),
         );
         let log = Log {
-            file_level,
-            stderr_level,
-            stdout_level,
-            file: explicit_file,
-            rotation: g.log.rotation,
-            max_files: g.log.max_files,
+            file_level: resolved.file_level,
+            stderr_level: resolved.stderr_level,
+            stdout_level: resolved.stdout_level,
+            file: resolved.file,
+            rotation: resolved.rotation,
+            max_files: resolved.max_files,
         };
         let (model, s) = resolve_with(
             opts.model,
@@ -4858,6 +5212,7 @@ impl Config {
             env_references.push(key_env.to_owned());
         }
         validate_agents(&g.agents, &path)?;
+        validate_bridges(&g.bridge, &path)?;
         let mut acp_env_refs = BTreeSet::new();
         for profile in g.agents.profiles.values() {
             for value in profile.env.values() {
@@ -4965,11 +5320,88 @@ impl Config {
                 &source,
             );
         }
+        let agent_origin = |key: &str| {
+            if toml_field(&table, &format!("agents.{key}")).is_some() {
+                global.as_str()
+            } else {
+                "default"
+            }
+        };
+        let limits =
+            |value: Option<u32>| value.map_or_else(|| "unlimited".to_owned(), |n| n.to_string());
+        add(
+            "agents.max_running",
+            limits(g.agents.max_running),
+            agent_origin("max_running"),
+        );
+        add(
+            "agents.max_wake_depth",
+            limits(g.agents.max_wake_depth),
+            agent_origin("max_wake_depth"),
+        );
+        add(
+            "agents.max_unattended_wakes",
+            limits(g.agents.max_unattended_wakes),
+            agent_origin("max_unattended_wakes"),
+        );
+        add(
+            "agents.discover_acp",
+            g.agents.discover_acp.to_string(),
+            agent_origin("discover_acp"),
+        );
+        let decisions_origin = |key: &str| {
+            if toml_field(&table, key).is_some() {
+                global.as_str()
+            } else {
+                "default"
+            }
+        };
+        for (prefix, decision) in [
+            ("decisions.write", g.decisions.write),
+            ("decisions.undo", g.decisions.undo),
+            ("decisions.auto", g.decisions.auto),
+        ] {
+            add(
+                &format!("{prefix}.timeout"),
+                duration_value(decision.timeout),
+                decisions_origin(&format!("{prefix}.timeout")),
+            );
+            add(
+                &format!("{prefix}.on_timeout"),
+                decision.on_timeout.as_str().to_owned(),
+                decisions_origin(&format!("{prefix}.on_timeout")),
+            );
+        }
+        add(
+            "decisions.question.timeout",
+            duration_value(g.decisions.question.timeout),
+            decisions_origin("decisions.question.timeout"),
+        );
+        let project_table = if project_enabled {
+            read(&project, true).ok()
+        } else {
+            None
+        };
+        for field in &mut fields {
+            if let Some(rest) = field.key.strip_prefix("project.") {
+                field.file = project_table
+                    .as_ref()
+                    .and_then(|table| toml_field(table, rest))
+                    .map(toml_display);
+            } else if !field.key.starts_with("models.")
+                && !matches!(field.key.as_str(), "workspace" | "config" | "state_dir")
+            {
+                field.file = toml_field(&table, &field.key).map(toml_display);
+            }
+            field.scope = field_scope(&field.source, &global, &local);
+        }
+        let version = content_version(&fs::read(&path).unwrap_or_default());
         Ok(Self {
             workspace,
             state_dir,
             config_path: path,
             config_explicit: !optional,
+            version,
             memory_dir: dir,
             model,
             model_key: selected.key,
@@ -5116,18 +5548,16 @@ impl Config {
         providers
     }
 
+    /// The resolved field snapshot and the file version it was built from.
+    pub fn view(&self) -> ConfigView {
+        ConfigView {
+            fields: self.fields.clone(),
+            version: self.version.clone(),
+        }
+    }
+
     pub fn show_json(&self) -> serde_json::Value {
-        serde_json::Value::Object(
-            self.fields
-                .iter()
-                .map(|(key, value, source)| {
-                    (
-                        key.clone(),
-                        serde_json::json!({"value": value, "source": source}),
-                    )
-                })
-                .collect(),
-        )
+        self.view().fields_json()
     }
 
     pub fn models_json(&self, current: Option<&str>) -> serde_json::Value {
@@ -5135,17 +5565,7 @@ impl Config {
     }
 
     pub fn show(&self, sources: bool) -> String {
-        self.fields
-            .iter()
-            .map(|(key, value, source)| {
-                if sources {
-                    format!("{key} = {value} ({source})")
-                } else {
-                    format!("{key} = {value}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.view().report(sources)
     }
 }
 
@@ -5275,8 +5695,8 @@ mod tests {
             config
                 .fields
                 .iter()
-                .find(|(name, _, _)| name == key)
-                .map(|(_, _, origin)| origin.clone())
+                .find(|field| field.key == key)
+                .map(|field| field.source.clone())
                 .unwrap()
         };
         for key in [
@@ -6492,5 +6912,184 @@ extra_memory_opt = "x"
         );
         let spec = cfg.model_spec("custom-gw/m1").unwrap();
         assert_eq!(spec.pricing.input, Some(1.5));
+    }
+
+    #[test]
+    fn fields_report_file_runtime_value_scope_and_apply_timing() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        let state = root.path().join("state");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let path = root.path().join("config.toml");
+        fs::write(
+            &path,
+            "[log]\nfile_level = \"debug\"\n[agents]\nmax_running = 4\n\
+             [timeouts]\nacp_idle_ms = 10\n\
+             [decisions.write]\ntimeout = \"12s\"\non_timeout = \"accept\"\n",
+        )
+        .unwrap();
+        let env = super::ConfigEnv {
+            log_file_level: Some("error".into()),
+            ..Default::default()
+        };
+        let cfg = Config::load_for_env(
+            Options {
+                workspace: Some(workspace),
+                config: Some(path.clone()),
+                state_dir: Some(state),
+                ..Default::default()
+            },
+            None,
+            Some(&env),
+        )
+        .unwrap();
+        let fields = cfg.show_json();
+        assert!(!cfg.version.is_empty());
+        let log = &fields["log.file_level"];
+        assert_eq!(log["value"], "error");
+        assert_eq!(log["file"], "debug");
+        assert_eq!(log["source"], "PRAXIS_LOG_FILE_LEVEL");
+        assert_eq!(log["scope"], "env");
+        assert_eq!(log["apply"], "restart");
+        let agents = &fields["agents.max_running"];
+        assert_eq!(agents["value"], "4");
+        assert_eq!(agents["file"], "4");
+        assert_eq!(agents["scope"], "global");
+        assert_eq!(agents["apply"], "hot");
+        let timeouts = &fields["timeouts.acp_idle_ms"];
+        assert_eq!(timeouts["value"], "10");
+        assert_eq!(timeouts["file"], "10");
+        assert_eq!(timeouts["apply"], "next_turn");
+        let decisions = &fields["decisions.write.timeout"];
+        assert_eq!(decisions["value"], "12s");
+        assert_eq!(decisions["file"], "12s");
+        assert_eq!(decisions["source"], path.display().to_string());
+        assert_eq!(decisions["scope"], "global");
+        assert_eq!(decisions["apply"], "hot");
+        assert_eq!(fields["decisions.write.on_timeout"]["value"], "accept");
+        assert_eq!(
+            fields["decisions.write.on_timeout"]["source"],
+            path.display().to_string()
+        );
+        let implicit = &fields["decisions.undo.timeout"];
+        assert_eq!(implicit["source"], "default");
+        assert_eq!(implicit["scope"], "default");
+        assert_eq!(implicit["apply"], "hot");
+    }
+
+    #[test]
+    fn hot_settings_publish_version_and_keep_last_valid_values_on_error() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        fs::write(&path, "[agents]\nmax_running = 2\n").unwrap();
+        let settings = super::Daemon::load(Some(&path)).unwrap();
+        let mut hot = super::HotSettings::startup(Some(&path), &settings);
+        let first = hot.publication(Some(&path), &settings);
+        assert!(!first.version.is_empty());
+        assert!(first.error.is_none());
+        assert_eq!(first.agents.max_running, Some(2));
+        assert!(
+            first
+                .fields(None)
+                .iter()
+                .any(|field| field.key == "log.file_level")
+        );
+        // A cached query view belongs to the published version; a failed read
+        // keeps it, a newer successful publish drops it.
+        hot.remember_view(
+            "k".into(),
+            super::ConfigView {
+                fields: Vec::new(),
+                version: first.version.clone(),
+            },
+        );
+        assert!(hot.view("k").is_some());
+
+        fs::write(&path, "not valid toml = [").unwrap();
+        let failed = hot.publication(Some(&path), &settings);
+        assert!(failed.error.is_some());
+        assert_eq!(failed.agents.max_running, Some(2));
+        assert_eq!(failed.version, first.version);
+        assert!(hot.view("k").is_some());
+
+        fs::write(&path, "[agents]\nmax_running = 5\nmax_wake_depth = 6\n").unwrap();
+        let updated = hot.publication(Some(&path), &settings);
+        assert!(updated.error.is_none());
+        assert_eq!(updated.agents.max_running, Some(5));
+        assert_ne!(updated.version, first.version);
+        assert!(hot.view("k").is_none());
+    }
+
+    #[test]
+    fn default_publisher_keeps_fallback_and_fields_use_active_log() {
+        let fallback = super::Daemon {
+            agents: super::Agents {
+                max_running: Some(1234),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut hot = super::HotSettings::default();
+        let published = hot.publication(None, &fallback);
+        assert_eq!(published.agents.max_running, Some(1234));
+        assert!(published.path.is_none());
+        assert!(
+            published
+                .fields(None)
+                .iter()
+                .any(|field| field.key == "log.file_level")
+        );
+
+        let active = crate::logging::ActiveLogConfig {
+            file: Some(std::path::PathBuf::from("/tmp/active.log")),
+            file_level: "error".into(),
+            stderr_level: "off".into(),
+            stdout_level: "warn".into(),
+            rotation: crate::logging::LogRotation::Hourly,
+            max_files: 3,
+        };
+        let fields = published.fields(Some(&active));
+        let find = |key: &str| fields.iter().find(|field| field.key == key).unwrap();
+        assert_eq!(find("log.file_level").value, "error");
+        assert_eq!(find("log.stderr_level").value, "off");
+        assert_eq!(find("log.stdout_level").value, "warn");
+        assert_eq!(find("log.file").value, "/tmp/active.log");
+        assert_eq!(find("log.rotation").value, "hourly");
+        assert_eq!(find("log.max_files").value, "3");
+        assert_eq!(find("agents.max_running").value, "1234");
+    }
+
+    #[test]
+    fn invalid_bridge_name_fails_config_and_daemon_load() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        let state = root.path().join("state");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let path = root.path().join("config.toml");
+        fs::write(
+            &path,
+            "[[bridge]]\nname = \"bad/name\"\ncommand = \"true\"\n",
+        )
+        .unwrap();
+        let daemon_error = super::Daemon::load(Some(&path)).err().unwrap().to_string();
+        assert!(
+            daemon_error.contains("bridge name must be a file name"),
+            "{daemon_error}"
+        );
+        let config_error = Config::load(Options {
+            workspace: Some(workspace),
+            config: Some(path),
+            state_dir: Some(state),
+            ..Default::default()
+        })
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            config_error.contains("bridge name must be a file name"),
+            "{config_error}"
+        );
     }
 }

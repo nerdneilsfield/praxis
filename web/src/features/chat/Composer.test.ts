@@ -1,7 +1,31 @@
 import { expect, spyOn, test } from "bun:test";
-import { rpc, RpcError } from "../../rpc/client";
+import { activateConnection, closeConnection, openConnection, rpc } from "../../rpc/connection";
+import { memoryStorage } from "../../stores/app";
+import { RpcError } from "../../rpc/client";
 import { acpQueuedSteer, compactSendWarning, resolveSendMode, sendComposerMessage } from "./Composer";
 import { acpCommandPrompt, acpSlashCommands, executeSlashOrBang, slashMatchesForToken } from "./slashCommands";
+
+test("an uncertain send on one host is not answered by the same session on another host", async () => {
+  const call = spyOn(rpc, "call").mockRejectedValue(new Error("WebSocket closed (code=1006)"));
+  const params = { session_id: "same-id", text: "hello" };
+  const send = () => sendComposerMessage("inbox/queue", params);
+  try {
+    openConnection({ key: "send-a", storage: memoryStorage() });
+    await expect(send()).rejects.toThrow("WebSocket closed");
+    openConnection({ key: "send-b", storage: memoryStorage() });
+    await expect(send()).rejects.toThrow("WebSocket closed");
+    // Back on the first host the same text is still the same uncertain message.
+    activateConnection("send-a");
+    await expect(send()).rejects.toThrow("WebSocket closed");
+    const ids = call.mock.calls.map(([, p]) => p.client_msg_id);
+    expect(ids[1]).not.toBe(ids[0]);
+    expect(ids[2]).toBe(ids[0]);
+  } finally {
+    call.mockRestore();
+    closeConnection("send-a");
+    closeConnection("send-b");
+  }
+});
 
 test("default sends respect a paused queue and explicit actions keep their mode", () => {
   const live = { busy: false, paused: true };

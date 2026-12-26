@@ -28,7 +28,7 @@ import {
   User,
   X,
 } from "lucide-react";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import { ackForumPost } from "../../rpc/sync";
 import type { ForumPostDetail, ForumPostSummary, ForumReply } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";

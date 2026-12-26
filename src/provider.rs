@@ -1,5 +1,6 @@
 pub mod chat;
 pub(crate) mod cooldown;
+pub(crate) mod projection;
 #[cfg(feature = "local")]
 pub mod quota;
 use crate::{Result, config::RuntimeModel};

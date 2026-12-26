@@ -24,25 +24,7 @@ pub struct TodoItem {
     pub notes: Option<String>,
 }
 
-/// One entry a caller supplies to `SetTodo` or `praxis.todo.set`: a plain
-/// text, or an object with optional id and status.
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(untagged)]
-pub enum TodoInput {
-    Text(String),
-    Item {
-        #[serde(default)]
-        id: Option<u32>,
-        #[serde(default)]
-        text: String,
-        #[serde(default)]
-        status: Option<String>,
-        #[serde(default)]
-        phase: Option<String>,
-        #[serde(default)]
-        notes: Option<String>,
-    },
-}
+pub use praxis_client::values::TodoInput;
 
 impl From<&TodoItem> for TodoInput {
     fn from(item: &TodoItem) -> Self {

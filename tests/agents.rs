@@ -858,6 +858,144 @@ fn parent_end_spares_a_reused_child_turn() -> Result<()> {
 }
 
 #[test]
+fn cancelling_the_parent_withdraws_a_reused_child_reminder() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let _daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "cancel reused child")?;
+    let timeout = Duration::from_secs(10);
+    gateway.request(timeout)?;
+    gateway.respond(python(
+        "child = await praxis.spawn('original task')\nprint(await child.wait())",
+    ))?;
+    assert_eq!(user_text(&gateway.request(timeout)?), "original task");
+    gateway.respond(final_answer("original done"))?;
+    assert!(tool_blob(&gateway.request(timeout)?).contains("original done"));
+
+    // The serial gateway holds the parent's model request while reuse installs
+    // the child's next task with the default automatic reminder.
+    let (child, _, parent) = children(&layout.state)?.remove(0);
+    rpc_request(
+        &layout.state,
+        "agent/reuse",
+        json!({"session_id": parent, "target": child, "prompt": "second task"}),
+    )?;
+    let armed: i64 = db(&layout.state)?.query_row(
+        "SELECT count(*) FROM notifies WHERE holder=?1 AND target=?2 AND holder_turn IS NOT NULL",
+        [&parent, &child],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        armed, 1,
+        "reuse did not bind the reminder to the parent turn"
+    );
+
+    // Cancel the parent before it answers. The reused child turn is not owned
+    // by the parent turn, so it keeps running; its old reminder must not wake
+    // the cancelled parent afterwards.
+    let cancelled: Value =
+        rpc_request(&layout.state, "turn/cancel", json!({"session_id": parent}))?;
+    assert_eq!(cancelled["turn_id"], "t1");
+    gateway.respond(final_answer("late parent answer"))?;
+    wait_idle(&layout.state, &parent)?;
+    assert_eq!(
+        wait_payload(&layout.state, &parent, "turn_cancelled")?["reason"],
+        "cancelled"
+    );
+    let left: i64 = db(&layout.state)?.query_row(
+        "SELECT count(*) FROM notifies WHERE holder=?1",
+        [&parent],
+        |row| row.get(0),
+    )?;
+    assert_eq!(left, 0, "cancelling the parent left its reminder armed");
+
+    let request = gateway.request(timeout)?;
+    assert!(has_user(&request, "second task"), "{request}");
+    gateway.respond(final_answer("second done"))?;
+    wait_idle(&layout.state, &child)?;
+
+    // Both child results stay queryable, including the old one.
+    let finished = payloads(&layout.state, &child, "turn_finished")?;
+    assert_eq!(finished.len(), 2, "{finished:?}");
+    assert!(
+        finished[0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("original done")
+    );
+    assert!(
+        finished[1]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("second done")
+    );
+    let rows = rpc_request(
+        &layout.state,
+        "session/peerHistory",
+        json!({"session_id": parent, "target": child, "limit": 20, "calls": false}),
+    )?;
+    let texts: Vec<&str> = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["kind"] == "turn_finished")
+        .filter_map(|row| row["payload"]["text"].as_str())
+        .collect();
+    assert!(
+        texts.iter().any(|text| text.contains("original done"))
+            && texts.iter().any(|text| text.contains("second done")),
+        "{texts:?}"
+    );
+
+    // The cancelled parent got no reminder and started no new turn.
+    assert_eq!(payloads(&layout.state, &parent, "turn_started")?.len(), 1);
+    let reminders: Vec<Value> = payloads(&layout.state, &parent, "inbox_queued")?
+        .into_iter()
+        .filter(|payload| {
+            payload["from"] == child
+                && (payload["reminder_turn"] == "t2"
+                    || payload["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("second done")))
+        })
+        .collect();
+    assert!(reminders.is_empty(), "stale child reminder: {reminders:?}");
+
+    // The same child is reusable again after the parent's cancellation.
+    rpc_request(
+        &layout.state,
+        "agent/reuse",
+        json!({"session_id": parent, "target": child, "prompt": "third task"}),
+    )?;
+    let request = gateway.request(timeout)?;
+    assert!(has_user(&request, "third task"), "{request}");
+    gateway.respond(final_answer("third done"))?;
+    wait_idle(&layout.state, &child)?;
+    let finished = payloads(&layout.state, &child, "turn_finished")?;
+    assert_eq!(finished.len(), 3, "{finished:?}");
+    assert!(
+        finished[2]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("third done")
+    );
+    assert_eq!(payloads(&layout.state, &parent, "turn_started")?.len(), 1);
+    // The idle parent's new reuse task still gets its completion reminder;
+    // it must not be bound to the earlier cancelled turn's holder_turn.
+    let reminder = payloads(&layout.state, &parent, "inbox_queued")?
+        .into_iter()
+        .find(|payload| {
+            payload["from"] == child
+                && payload["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("third done"))
+        })
+        .ok_or("the new reuse completion reminder was dropped")?;
+    assert_eq!(reminder["paused"], true, "{reminder}");
+    Ok(())
+}
+
+#[test]
 fn detached_child_survives_the_parent_turn() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;

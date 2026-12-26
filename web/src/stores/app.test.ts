@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   computeCommittedBytesForTurn,
+  decisionKey,
   JAPANESE_PALETTES,
   resolveInitialActiveTabs,
   selectVisibleChatId,
@@ -113,7 +114,7 @@ describe("app store session synchronization invariants", () => {
       kind: "decision_opened",
       payload: { decision_id: "dec-1", kind: "acp_permission", summary: "Run ls" },
     });
-    expect(useAppStore.getState().decisions["dec-1"]?.kind).toBe("acp_permission");
+    expect(useAppStore.getState().decisions[decisionKey("test-dec-panel", "dec-1")]?.kind).toBe("acp_permission");
 
     store.applySessionEvent(sid, {
       seq: 11,
@@ -123,7 +124,7 @@ describe("app store session synchronization invariants", () => {
       kind: "decision_resolved",
       payload: { decision_id: "dec-1", accepted: true },
     });
-    expect(useAppStore.getState().decisions["dec-1"]).toBeUndefined();
+    expect(useAppStore.getState().decisions[decisionKey("test-dec-panel", "dec-1")]).toBeUndefined();
 
     store.applySessionEvent(sid, {
       seq: 12,
@@ -802,7 +803,7 @@ describe("app store session synchronization invariants", () => {
     expect(cur.sessionWorkspaces["rm-1"]).toBe("/repo/rm");
     expect(cur.pinnedSessions).toContain("rm-1");
     expect(cur.sessionTags["rm-1"]).toEqual(["bug", "urgent"]);
-    expect(cur.decisions["dec-rm-1"]).toBeDefined();
+    expect(cur.decisions[decisionKey("rm-1", "dec-rm-1")]).toBeDefined();
 
     // With purge: wipes all session-specific UI state while leaving other sessions intact.
     store.setSplitSecondary({ kind: "session", targetId: "rm-1" });
@@ -813,11 +814,11 @@ describe("app store session synchronization invariants", () => {
     expect(cur.sessionWorkspaces["rm-1"]).toBeUndefined();
     expect(cur.pinnedSessions).not.toContain("rm-1");
     expect(cur.sessionTags["rm-1"]).toBeUndefined();
-    expect(cur.decisions["dec-rm-1"]).toBeUndefined();
-    expect(cur.decisions["dec-keep"]).toBeDefined();
+    expect(cur.decisions[decisionKey("rm-1", "dec-rm-1")]).toBeUndefined();
+    expect(cur.decisions[decisionKey("rm-keep", "dec-keep")]).toBeDefined();
     expect(cur.pendingComposerAttaches.some((x) => x.sessionId === "rm-1")).toBe(false);
 
-    store.removeDecision("dec-keep");
+    store.removeDecision("rm-keep", "dec-keep");
     store.removeSessionUiState("rm-keep", { purge: true });
   });
 

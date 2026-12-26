@@ -15,7 +15,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { rpc } from "../rpc/client";
+import { rpc } from "../rpc/connection";
 import type {
   ScheduleInfo,
   ScheduleKind,
@@ -23,6 +23,7 @@ import type {
   SessionSummary,
 } from "../rpc/types.generated";
 import { useAppStore } from "../stores/app";
+import { scheduleUpdateParams } from "./scheduleUpdate";
 
 export interface AutomationsModalProps {
   open: boolean;
@@ -130,6 +131,16 @@ function runStatusBadge(status: string): {
   return { label: status || "queued", bg: "var(--warn-soft)", fg: "var(--warn)" };
 }
 
+type ScheduleExtras = { purpose?: string; version?: number };
+
+function isSystemSchedule(row: ScheduleInfo): boolean {
+  return (row as ScheduleInfo & ScheduleExtras).purpose === "quota_park" || row.created_by === "quota-park";
+}
+
+function scheduleVersion(row: ScheduleInfo): number | undefined {
+  return (row as ScheduleInfo & ScheduleExtras).version;
+}
+
 const CREATE_PRESETS: Record<ScheduleKind, Array<{ label: string; spec: () => string }>> = {
   at: [
     { label: "10 分钟后", spec: () => "10m" },
@@ -166,6 +177,11 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
   const [filterScheduleId, setFilterScheduleId] = useState<string | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editKind, setEditKind] = useState<ScheduleKind>("every");
+  const [editSpec, setEditSpec] = useState("");
+  const [editPrompt, setEditPrompt] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Create form state
@@ -323,7 +339,7 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
   });
 
   const sortedSchedules = useMemo(() => {
-    const list = schedulesData?.schedules ?? [];
+    const list = (schedulesData?.schedules ?? []).filter((row) => !isSystemSchedule(row));
     return [...list].sort((a, b) => a.next_at - b.next_at);
   }, [schedulesData]);
 
@@ -340,9 +356,18 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
 
   const handleDelete = async (id: string) => {
     if (removingId) return;
+    const row = schedulesData?.schedules?.find((item) => item.id === id);
+    if (row && isSystemSchedule(row)) {
+      pushToast("warn", "限流恢复任务不能作为普通计划移除");
+      return;
+    }
     setRemovingId(id);
     try {
-      await rpc.call("schedule/remove", { id });
+      const version = row ? scheduleVersion(row) : undefined;
+      await rpc.call(
+        "schedule/remove",
+        version === undefined ? { id } : { id, version },
+      );
       setConfirmRemoveId(null);
       await queryClient.invalidateQueries({ queryKey: ["schedules"] });
       if (filterScheduleId === id) {
@@ -353,6 +378,40 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
       setRemovingId(null);
+    }
+  };
+
+  const beginEdit = (item: ScheduleInfo) => {
+    setConfirmRemoveId(null);
+    setEditingId(item.id);
+    setEditKind(item.kind);
+    setEditSpec(item.spec);
+    setEditPrompt(item.prompt);
+  };
+
+  const handleUpdate = async (item: ScheduleInfo, e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingEdit) return;
+    const spec = editSpec.trim();
+    const prompt = editPrompt.trim();
+    if (!spec || !prompt) {
+      pushToast("warn", "请填写触发规则与指令内容");
+      return;
+    }
+    const version = item.version;
+    setSavingEdit(true);
+    try {
+      await rpc.call(
+        "schedule/update",
+        scheduleUpdateParams(item, editKind, spec, prompt),
+      );
+      setEditingId(null);
+      await queryClient.invalidateQueries({ queryKey: ["schedules"] });
+      pushToast("ok", "已更新自动化任务");
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -452,7 +511,7 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
                 onClick={() => {
                   setScope("current");
                   if (filterScheduleId) {
-                    const matched = schedulesData?.schedules?.find(
+                    const matched = sortedSchedules.find(
                       (s) => s.id === filterScheduleId,
                     );
                     if (!matched || matched.session_id !== activeSessionId) {
@@ -817,6 +876,46 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
                               <History size={11} />
                               <span>查看该任务历史</span>
                             </button>
+                            {editingId === item.id ? (
+                              <span className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  form={`edit-schedule-${item.id}`}
+                                  disabled={savingEdit}
+                                  className="rounded px-2 py-1 text-[11px] font-medium disabled:opacity-50"
+                                  style={{
+                                    background: "var(--accent)",
+                                    color: "var(--text-inverse)",
+                                  }}
+                                >
+                                  {savingEdit ? "保存中..." : "保存"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingId(null)}
+                                  className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                                  style={{
+                                    borderColor: "var(--border-default)",
+                                    color: "var(--text-secondary)",
+                                  }}
+                                >
+                                  取消
+                                </button>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => beginEdit(item)}
+                                className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                                style={{
+                                  borderColor: "var(--border-default)",
+                                  color: "var(--text-secondary)",
+                                }}
+                                title="编辑该任务"
+                              >
+                                <span>编辑</span>
+                              </button>
+                            )}
                             {isConfirming ? (
                               <span className="inline-flex items-center gap-1">
                                 <button
@@ -861,16 +960,69 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
                           </div>
                         </div>
 
-                        <div
-                          className="mt-2 whitespace-pre-wrap break-words rounded-lg border px-2.5 py-2 text-xs leading-relaxed"
-                          style={{
-                            borderColor: "var(--border-subtle)",
-                            background: "var(--bg-surface)",
-                            color: "var(--text-primary)",
-                          }}
-                        >
-                          {item.prompt}
-                        </div>
+                        {editingId === item.id ? (
+                          <form
+                            id={`edit-schedule-${item.id}`}
+                            onSubmit={(e) => void handleUpdate(item, e)}
+                            className="mt-2 space-y-2 rounded-lg border p-2.5"
+                            style={{
+                              borderColor: "var(--border-subtle)",
+                              background: "var(--bg-surface)",
+                            }}
+                          >
+                            <div className="grid grid-cols-[auto_1fr] gap-2">
+                              <select
+                                aria-label="编辑触发方式"
+                                value={editKind}
+                                onChange={(e) => setEditKind(e.target.value as ScheduleKind)}
+                                className="rounded-md border px-2 py-1.5 text-xs focus:outline-none"
+                                style={{
+                                  background: "var(--bg-input)",
+                                  borderColor: "var(--border-default)",
+                                  color: "var(--text-primary)",
+                                }}
+                              >
+                                <option value="at">定时一次 (at)</option>
+                                <option value="every">固定间隔 (every)</option>
+                                <option value="cron">Cron 表达式 (cron)</option>
+                              </select>
+                              <input
+                                aria-label="编辑触发规则"
+                                value={editSpec}
+                                onChange={(e) => setEditSpec(e.target.value)}
+                                className="mono rounded-md border px-2 py-1.5 text-xs focus:outline-none"
+                                style={{
+                                  background: "var(--bg-input)",
+                                  borderColor: "var(--border-default)",
+                                  color: "var(--text-primary)",
+                                }}
+                              />
+                            </div>
+                            <textarea
+                              aria-label="编辑任务指令"
+                              rows={2}
+                              value={editPrompt}
+                              onChange={(e) => setEditPrompt(e.target.value)}
+                              className="w-full resize-y rounded-md border px-2.5 py-1.5 text-xs leading-relaxed focus:outline-none"
+                              style={{
+                                background: "var(--bg-input)",
+                                borderColor: "var(--border-default)",
+                                color: "var(--text-primary)",
+                              }}
+                            />
+                          </form>
+                        ) : (
+                          <div
+                            className="mt-2 whitespace-pre-wrap break-words rounded-lg border px-2.5 py-2 text-xs leading-relaxed"
+                            style={{
+                              borderColor: "var(--border-subtle)",
+                              background: "var(--bg-surface)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            {item.prompt}
+                          </div>
+                        )}
                       </div>
                     );
                   })}

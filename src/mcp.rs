@@ -309,6 +309,12 @@ impl Mcp {
         deadline: Option<Instant>,
         server_timeout: bool,
     ) -> Result<ServerResult> {
+        cancellation.check()?;
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(Box::new(Timeout {
+                execute: !server_timeout,
+            }));
+        }
         let notify_cancel = matches!(
             (
                 self.config.servers[server].transport,
@@ -563,13 +569,14 @@ enum RequestError {
     Timeout(Timeout),
 }
 
-async fn request_stage<T>(
+async fn receive_reply<T>(
     future: impl Future<Output = T>,
     cancellation: &Cancellation,
     deadline: Option<Instant>,
     server_timeout: bool,
 ) -> std::result::Result<T, RequestError> {
     tokio::select! {
+        biased;
         result = future => Ok(result),
         () = cancellation.cancelled() => Err(RequestError::Cancelled { notified: false }),
         () = wait_until(deadline) => Err(RequestError::Timeout(Timeout {
@@ -586,11 +593,15 @@ async fn request(
     server_timeout: bool,
     notify_cancel: bool,
 ) -> std::result::Result<ServerResult, RequestError> {
+    // Cancellation wins before dispatch. Once sent, preserve a ready reply.
     let send = client.send_cancellable_request(request, PeerRequestOptions::no_options());
-    let mut handle = request_stage(send, cancellation, deadline, server_timeout)
-        .await?
-        .map_err(RequestError::Service)?;
-    let received = request_stage(&mut handle.rx, cancellation, deadline, server_timeout)
+    let mut handle = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => return Err(RequestError::Cancelled { notified: false }),
+        () = wait_until(deadline) => return Err(RequestError::Timeout(Timeout { execute: !server_timeout })),
+        result = send => result.map_err(RequestError::Service)?,
+    };
+    let received = receive_reply(&mut handle.rx, cancellation, deadline, server_timeout)
         .await
         .and_then(|result| {
             result.map_err(|_| RequestError::Service(ServiceError::TransportClosed))
@@ -652,9 +663,9 @@ fn request_deadline(
 
 #[cfg(test)]
 #[tokio::test]
-async fn blocked_request_stage_observes_cancel_and_deadline() {
+async fn blocked_receive_reply_observes_cancel_and_deadline() {
     let cancellation = Cancellation::new();
-    let blocked = request_stage(
+    let blocked = receive_reply(
         tokio::time::sleep(Duration::from_secs(2)),
         &cancellation,
         None,
@@ -670,7 +681,11 @@ async fn blocked_request_stage_observes_cancel_and_deadline() {
         Err(RequestError::Cancelled { notified: false })
     ));
 
-    let result = request_stage(
+    assert!(matches!(
+        receive_reply(std::future::ready(42), &cancellation, None, false).await,
+        Ok(42)
+    ));
+    let result = receive_reply(
         tokio::time::sleep(Duration::from_secs(2)),
         &Cancellation::new(),
         Some(Instant::now()),

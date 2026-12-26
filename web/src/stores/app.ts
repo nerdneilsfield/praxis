@@ -1,5 +1,7 @@
 import { useEffect } from "react";
-import { create } from "zustand";
+import { useStore } from "zustand";
+import type { StoreApi } from "zustand";
+import { createStore } from "zustand/vanilla";
 import { toast } from "sonner";
 import type {
   GoalBlockInfo as GoalBlock,
@@ -11,9 +13,30 @@ import type {
   UiPanelInfo,
 } from "../rpc/types.generated";
 import type { ConnectionState } from "../rpc/client";
-import { abortSessionUploads } from "../rpc/auth";
+import { getActiveConnection, subscribeActiveConnection } from "../rpc/active";
+import { UploadTable } from "../rpc/auth";
 import type { DraftComment } from "../components/SelectionCommentBar";
 import type { DesktopBrowserState } from "../types/desktop";
+
+/** Storage of one connection instance: the keys below are namespaced by the caller. */
+export interface KeyValueStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export function memoryStorage(): KeyValueStorage {
+  const items = new Map<string, string>();
+  return {
+    getItem: (key) => items.get(key) ?? null,
+    setItem: (key, value) => {
+      items.set(key, value);
+    },
+    removeItem: (key) => {
+      items.delete(key);
+    },
+  };
+}
 
 export type ThemeMode = "dark" | "light";
 export type JapanesePaletteId = "kinari" | "seiji" | "rikyu" | "sumi" | "kachi" | "kintsugi";
@@ -251,6 +274,7 @@ export const DETAIL_PRESET_META: Record<
 export interface PendingDecisionItem {
   decision_id: string;
   session_id: string;
+  turn_id?: string | null;
   workspace?: string;
   kind: string;
   summary: string;
@@ -380,14 +404,20 @@ export interface DiffTurnTarget {
   nonce: number;
 }
 
+/** Decisions belong to one session: two sessions may reuse the same decision id. */
+export function decisionKey(sessionId: string, decisionId: string): string {
+  return JSON.stringify([sessionId, decisionId]);
+}
+
 function cleanupSessionDraft(
+  uploads: UploadTable,
   drafts: Record<string, SessionDraft>,
   sessionIds: string | string[],
 ): Record<string, SessionDraft> {
   const ids = Array.isArray(sessionIds) ? sessionIds : [sessionIds];
   let next: Record<string, SessionDraft> | null = null;
   for (const sid of ids) {
-    abortSessionUploads(sid);
+    uploads.abortSession(sid);
     const draft = drafts[sid];
     if (!draft) continue;
     for (const img of draft.images) {
@@ -517,9 +547,9 @@ function loadInitialFontScale(): FontScale {
   return "md";
 }
 
-function loadStringArray(key: string): string[] {
+function loadStringArray(storage: KeyValueStorage, key: string): string[] {
   try {
-    const raw = localStorage.getItem(key);
+    const raw = storage.getItem(key);
     if (raw) {
       const arr = JSON.parse(raw);
       if (Array.isArray(arr)) return arr.filter((x): x is string => typeof x === "string");
@@ -530,9 +560,9 @@ function loadStringArray(key: string): string[] {
   return [];
 }
 
-function loadSessionTags(): Record<string, string[]> {
+function loadSessionTags(storage: KeyValueStorage): Record<string, string[]> {
   try {
-    const raw = localStorage.getItem("praxis-session-tags");
+    const raw = storage.getItem("praxis-session-tags");
     if (raw) {
       const obj = JSON.parse(raw);
       if (obj && typeof obj === "object") return obj as Record<string, string[]>;
@@ -556,9 +586,9 @@ function loadInitialTheme(): ThemeMode {
   return "dark";
 }
 
-function loadSavedTabs(): string[] {
+function loadSavedTabs(storage: KeyValueStorage): string[] {
   try {
-    const raw = localStorage.getItem("praxis-open-tabs");
+    const raw = storage.getItem("praxis-open-tabs");
     if (raw) {
       const arr = JSON.parse(raw);
       if (Array.isArray(arr)) return arr.filter((x): x is string => typeof x === "string");
@@ -617,9 +647,9 @@ const PINNED_TABS_KEY = "praxis-pinned-tabs";
 const PINNED_APPS_KEY = "praxis-pinned-apps-v1";
 const WORKSPACE_SCOPED_TABS_KEY = "praxis-workspace-scoped-tabs";
 
-function loadPinnedApps(): PinnedApp[] {
+function loadPinnedApps(storage: KeyValueStorage): PinnedApp[] {
   try {
-    const raw = localStorage.getItem(PINNED_APPS_KEY);
+    const raw = storage.getItem(PINNED_APPS_KEY);
     if (raw) {
       const arr = JSON.parse(raw);
       if (Array.isArray(arr)) {
@@ -640,9 +670,9 @@ function loadPinnedApps(): PinnedApp[] {
   return [];
 }
 
-function savePinnedApps(apps: PinnedApp[]): void {
+function savePinnedApps(storage: KeyValueStorage, apps: PinnedApp[]): void {
   try {
-    localStorage.setItem(PINNED_APPS_KEY, JSON.stringify(apps));
+    storage.setItem(PINNED_APPS_KEY, JSON.stringify(apps));
   } catch {
     // ignore
   }
@@ -654,40 +684,58 @@ function isTabKeyString(value: string): value is TabKey {
   return parseTabKey(value) !== null;
 }
 
-function loadSavedTabKeys(storageKey: string, maxItems?: number): string[] {
-  const arr = loadStringArray(storageKey).filter(isTabKeyString);
+function loadSavedTabKeys(storage: KeyValueStorage, storageKey: string, maxItems?: number): string[] {
+  const arr = loadStringArray(storage, storageKey).filter(isTabKeyString);
   const deduped = Array.from(new Set(arr));
   return maxItems ? deduped.slice(0, maxItems) : deduped;
 }
 
-function saveStringArrayPref(storageKey: string, values: string[], maxItems?: number): void {
+function saveStringArrayPref(
+  storage: KeyValueStorage,
+  storageKey: string,
+  values: string[],
+  maxItems?: number,
+): void {
   try {
     const slice = maxItems ? values.slice(0, maxItems) : values;
-    localStorage.setItem(storageKey, JSON.stringify(slice));
+    storage.setItem(storageKey, JSON.stringify(slice));
   } catch {
     // ignore
   }
 }
 
-function moveTabMruFront(mru: string[], key: TabKey): string[] {
+function moveTabMruFront(storage: KeyValueStorage, mru: string[], key: TabKey): string[] {
   const next = [key, ...mru.filter((k) => k !== key)].slice(0, MAX_TAB_MRU);
-  saveStringArrayPref(TAB_MRU_KEY, next, MAX_TAB_MRU);
+  saveStringArrayPref(storage, TAB_MRU_KEY, next, MAX_TAB_MRU);
   return next;
 }
 
-function removeTabKeys(list: string[], removeKeys: Set<string>, storageKey: string, maxItems?: number): string[] {
+function removeTabKeys(
+  storage: KeyValueStorage,
+  list: string[],
+  removeKeys: Set<string>,
+  storageKey: string,
+  maxItems?: number,
+): string[] {
   if (removeKeys.size === 0) return list;
   const next = list.filter((k) => !removeKeys.has(k));
   if (next.length !== list.length) {
-    saveStringArrayPref(storageKey, next, maxItems);
+    saveStringArrayPref(storage, storageKey, next, maxItems);
   }
   return next;
 }
 
-function replaceTabKey(list: string[], oldKey: TabKey, newKey: TabKey, storageKey: string, maxItems?: number): string[] {
+function replaceTabKey(
+  storage: KeyValueStorage,
+  list: string[],
+  oldKey: TabKey,
+  newKey: TabKey,
+  storageKey: string,
+  maxItems?: number,
+): string[] {
   if (!list.includes(oldKey)) return list;
   const next = Array.from(new Set(list.map((k) => (k === oldKey ? newKey : k))));
-  saveStringArrayPref(storageKey, next, maxItems);
+  saveStringArrayPref(storage, storageKey, next, maxItems);
   return next;
 }
 
@@ -738,17 +786,17 @@ export function resolveInitialActiveTabs(
   };
 }
 
-function saveTabs(tabs: string[]): void {
+function saveTabs(storage: KeyValueStorage, tabs: string[]): void {
   try {
-    localStorage.setItem("praxis-open-tabs", JSON.stringify(tabs.slice(0, MAX_TAB_MRU)));
+    storage.setItem("praxis-open-tabs", JSON.stringify(tabs.slice(0, MAX_TAB_MRU)));
   } catch {
     // ignore
   }
 }
 
-function loadSavedTerminalTabs(): StandaloneTerminalTab[] {
+function loadSavedTerminalTabs(storage: KeyValueStorage): StandaloneTerminalTab[] {
   try {
-    const raw = localStorage.getItem("praxis-open-terminal-tabs");
+    const raw = storage.getItem("praxis-open-terminal-tabs");
     if (raw) {
       const arr = JSON.parse(raw);
       if (Array.isArray(arr)) {
@@ -769,9 +817,9 @@ function loadSavedTerminalTabs(): StandaloneTerminalTab[] {
   return [];
 }
 
-function saveTerminalTabs(tabs: StandaloneTerminalTab[]): void {
+function saveTerminalTabs(storage: KeyValueStorage, tabs: StandaloneTerminalTab[]): void {
   try {
-    localStorage.setItem("praxis-open-terminal-tabs", JSON.stringify(tabs.slice(0, MAX_TAB_MRU)));
+    storage.setItem("praxis-open-terminal-tabs", JSON.stringify(tabs.slice(0, MAX_TAB_MRU)));
   } catch {
     // ignore
   }
@@ -946,7 +994,7 @@ function mergeEvents(existing: SessionEvent[], incoming: SessionEvent[]): Sessio
   return Array.from(map.values()).sort((a, b) => a.seq - b.seq);
 }
 
-interface AppStore {
+export interface AppStore {
   theme: ThemeMode;
   palette: JapanesePaletteId;
   density: DensityMode;
@@ -1151,7 +1199,7 @@ interface AppStore {
 
   // Decisions
   upsertDecision: (item: PendingDecisionItem) => void;
-  removeDecision: (decisionId: string) => void;
+  removeDecision: (sessionId: string, decisionId: string) => void;
 
   // Files & Toasts
   openWorkspaceFile: (target: Omit<OpenFileTarget, "nonce">) => void;
@@ -1176,10 +1224,18 @@ let nextNotificationSeq = 1;
 let nextComposerAttachSeq = 1;
 const MAX_PENDING_COMPOSER_ATTACHES = 10;
 
-export const useAppStore = create<AppStore>((set, get) => {
-  const initialOpenTabs = loadSavedTabs();
-  const initialOpenTerminalTabs = loadSavedTerminalTabs();
-  const initialTabMru = loadSavedTabKeys(TAB_MRU_KEY, MAX_TAB_MRU);
+export interface AppStoreOptions {
+  /** Where this instance keeps its tabs, pins, tags, composer history and pinned apps. */
+  storage: KeyValueStorage;
+  uploads: UploadTable;
+}
+
+/** A store owned by one connection instance: sessions, drafts and tabs never cross instances. */
+export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<AppStore> {
+  return createStore<AppStore>()((set, get) => {
+  const initialOpenTabs = loadSavedTabs(storage);
+  const initialOpenTerminalTabs = loadSavedTerminalTabs(storage);
+  const initialTabMru = loadSavedTabKeys(storage, TAB_MRU_KEY, MAX_TAB_MRU);
   const initialActive = resolveInitialActiveTabs(
     initialOpenTabs,
     initialOpenTerminalTabs,
@@ -1208,7 +1264,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       : next.activeSessionId ? sessionTabKey(next.activeSessionId) : null;
     return {
       ...next,
-      tabMru: key && tabMru[0] !== key ? moveTabMruFront(tabMru, key) : tabMru,
+      tabMru: key && tabMru[0] !== key ? moveTabMruFront(storage, tabMru, key) : tabMru,
     };
   }
 
@@ -1245,11 +1301,11 @@ export const useAppStore = create<AppStore>((set, get) => {
       return { closedTerminalIds: [] };
     }
 
-    saveTabs(openTabs);
-    saveTerminalTabs(openTerminalTabs);
-    const tabMru = removeTabKeys(s.tabMru, closedKeys, TAB_MRU_KEY, MAX_TAB_MRU);
+    saveTabs(storage, openTabs);
+    saveTerminalTabs(storage, openTerminalTabs);
+    const tabMru = removeTabKeys(storage, s.tabMru, closedKeys, TAB_MRU_KEY, MAX_TAB_MRU);
 
-    const drafts = cleanupSessionDraft(s.drafts, closedSessionIds);
+    const drafts = cleanupSessionDraft(uploads, s.drafts, closedSessionIds);
     const closedSessionSet = new Set(closedSessionIds);
     const pendingComposerAttaches =
       closedSessionSet.size > 0
@@ -1273,11 +1329,11 @@ export const useAppStore = create<AppStore>((set, get) => {
 
   const buildCloseSessionTabPatch = (s: AppStore, sessionId: string): Partial<AppStore> => {
     const openTabs = s.openTabs.filter((id) => id !== sessionId);
-    saveTabs(openTabs);
+    saveTabs(storage, openTabs);
     const removeSet = new Set([sessionTabKey(sessionId)]);
-    const tabMru = removeTabKeys(s.tabMru, removeSet, TAB_MRU_KEY, MAX_TAB_MRU);
-    const pinnedTabs = removeTabKeys(s.pinnedTabs, removeSet, PINNED_TABS_KEY);
-    const drafts = cleanupSessionDraft(s.drafts, sessionId);
+    const tabMru = removeTabKeys(storage, s.tabMru, removeSet, TAB_MRU_KEY, MAX_TAB_MRU);
+    const pinnedTabs = removeTabKeys(storage, s.pinnedTabs, removeSet, PINNED_TABS_KEY);
+    const drafts = cleanupSessionDraft(uploads, s.drafts, sessionId);
     const pendingComposerAttaches = s.pendingComposerAttaches.filter(
       (item) => item.sessionId !== sessionId,
     );
@@ -1344,13 +1400,13 @@ export const useAppStore = create<AppStore>((set, get) => {
   activeSessionId: initialActive.activeSessionId,
   openTerminalTabs: initialOpenTerminalTabs,
   activeTerminalTabId: initialActive.activeTerminalTabId,
-  pinnedTabs: loadSavedTabKeys(PINNED_TABS_KEY),
+  pinnedTabs: loadSavedTabKeys(storage, PINNED_TABS_KEY),
   workspaceScopedTabs: loadBoolPref(WORKSPACE_SCOPED_TABS_KEY, false),
   tabMru: initialTabMru,
   lastGlobalCursor: 0,
-  pinnedSessions: loadStringArray("praxis-pinned-sessions"),
-  sessionTags: loadSessionTags(),
-  composerHistory: loadStringArray("praxis-composer-history"),
+  pinnedSessions: loadStringArray(storage, "praxis-pinned-sessions"),
+  sessionTags: loadSessionTags(storage),
+  composerHistory: loadStringArray(storage, "praxis-composer-history"),
 
   sessions: {},
   drafts: {},
@@ -1367,7 +1423,7 @@ export const useAppStore = create<AppStore>((set, get) => {
   openFileTarget: null,
   diffTurnTarget: null,
   toasts: [],
-  pinnedApps: loadPinnedApps(),
+  pinnedApps: loadPinnedApps(storage),
   nativeBrowserSuspendCount: 0,
   nativeBrowserState: null,
   pendingComposerAttaches: [],
@@ -1511,7 +1567,7 @@ export const useAppStore = create<AppStore>((set, get) => {
         ? s.pinnedSessions.filter((id) => id !== sessionId)
         : [sessionId, ...s.pinnedSessions];
       try {
-        localStorage.setItem("praxis-pinned-sessions", JSON.stringify(next));
+        storage.setItem("praxis-pinned-sessions", JSON.stringify(next));
       } catch {
         // ignore
       }
@@ -1524,7 +1580,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       if (clean.length === 0) delete next[sessionId];
       else next[sessionId] = clean;
       try {
-        localStorage.setItem("praxis-session-tags", JSON.stringify(next));
+        storage.setItem("praxis-session-tags", JSON.stringify(next));
       } catch {
         // ignore
       }
@@ -1537,7 +1593,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       const filtered = s.composerHistory.filter((h) => h !== trimmed);
       const next = [...filtered, trimmed].slice(-80);
       try {
-        localStorage.setItem("praxis-composer-history", JSON.stringify(next));
+        storage.setItem("praxis-composer-history", JSON.stringify(next));
       } catch {
         // ignore
       }
@@ -1633,7 +1689,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       viewMode,
       activeTerminalTabId: null,
       ...(viewMode === "chat" && s.activeSessionId && s.tabMru[0] !== sessionTabKey(s.activeSessionId)
-        ? { tabMru: moveTabMruFront(s.tabMru, sessionTabKey(s.activeSessionId)) }
+        ? { tabMru: moveTabMruFront(storage, s.tabMru, sessionTabKey(s.activeSessionId)) }
         : {}),
     })),
   toggleStudioFullscreen: (target) =>
@@ -1738,8 +1794,8 @@ export const useAppStore = create<AppStore>((set, get) => {
   selectSession: (sessionId, opts) =>
     set((s) => {
       const openTabs = s.openTabs.includes(sessionId) ? s.openTabs : [...s.openTabs, sessionId];
-      saveTabs(openTabs);
-      const tabMru = moveTabMruFront(s.tabMru, sessionTabKey(sessionId));
+      saveTabs(storage, openTabs);
+      const tabMru = moveTabMruFront(storage, s.tabMru, sessionTabKey(sessionId));
       const sessions = s.sessions[sessionId]
         ? s.sessions
         : { ...s.sessions, [sessionId]: createEmptyLiveSession(sessionId) };
@@ -1766,7 +1822,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       const openTabs = s.openTabs.filter((id) => validSessionIds.has(id));
       const openTabsChanged = openTabs.length !== s.openTabs.length;
       if (openTabsChanged) {
-        saveTabs(openTabs);
+        saveTabs(storage, openTabs);
       }
 
       const pinnedTabs = s.pinnedTabs.filter((k) => {
@@ -1775,7 +1831,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       });
       const pinnedTabsChanged = pinnedTabs.length !== s.pinnedTabs.length;
       if (pinnedTabsChanged) {
-        saveStringArrayPref(PINNED_TABS_KEY, pinnedTabs);
+        saveStringArrayPref(storage, PINNED_TABS_KEY, pinnedTabs);
       }
 
       const tabMru = s.tabMru.filter((k) => {
@@ -1784,7 +1840,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       });
       const tabMruChanged = tabMru.length !== s.tabMru.length;
       if (tabMruChanged) {
-        saveStringArrayPref(TAB_MRU_KEY, tabMru, MAX_TAB_MRU);
+        saveStringArrayPref(storage, TAB_MRU_KEY, tabMru, MAX_TAB_MRU);
       }
 
       const splitInvalid =
@@ -1820,7 +1876,7 @@ export const useAppStore = create<AppStore>((set, get) => {
         : [];
       const nextDrafts =
         removedOpenSessionIds.length > 0
-          ? cleanupSessionDraft(s.drafts, removedOpenSessionIds)
+          ? cleanupSessionDraft(uploads, s.drafts, removedOpenSessionIds)
           : s.drafts;
 
       if (
@@ -1869,7 +1925,7 @@ export const useAppStore = create<AppStore>((set, get) => {
         if (s.pinnedSessions.includes(sessionId)) {
           const pinnedSessions = s.pinnedSessions.filter((id) => id !== sessionId);
           try {
-            localStorage.setItem("praxis-pinned-sessions", JSON.stringify(pinnedSessions));
+            storage.setItem("praxis-pinned-sessions", JSON.stringify(pinnedSessions));
           } catch {
             // ignore
           }
@@ -1879,7 +1935,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           const sessionTags = { ...s.sessionTags };
           delete sessionTags[sessionId];
           try {
-            localStorage.setItem("praxis-session-tags", JSON.stringify(sessionTags));
+            storage.setItem("praxis-session-tags", JSON.stringify(sessionTags));
           } catch {
             // ignore
           }
@@ -1923,8 +1979,8 @@ export const useAppStore = create<AppStore>((set, get) => {
       const openTerminalTabs = exists
         ? s.openTerminalTabs.map((t) => (t.id === tab.id ? { ...t, ...tab } : t))
         : [...s.openTerminalTabs, tab];
-      saveTerminalTabs(openTerminalTabs);
-      const tabMru = moveTabMruFront(s.tabMru, terminalTabKey(tab.id));
+      saveTerminalTabs(storage, openTerminalTabs);
+      const tabMru = moveTabMruFront(storage, s.tabMru, terminalTabKey(tab.id));
       return {
         openTerminalTabs,
         tabMru,
@@ -1936,7 +1992,7 @@ export const useAppStore = create<AppStore>((set, get) => {
   selectTerminalTab: (terminalId) =>
     set((s) => ({
       activeTerminalTabId: terminalId,
-      tabMru: moveTabMruFront(s.tabMru, terminalTabKey(terminalId)),
+      tabMru: moveTabMruFront(storage, s.tabMru, terminalTabKey(terminalId)),
     })),
 
   updateTerminalTabTitle: (terminalId, title) =>
@@ -1950,17 +2006,17 @@ export const useAppStore = create<AppStore>((set, get) => {
         return t;
       });
       if (!changed) return s;
-      saveTerminalTabs(openTerminalTabs);
+      saveTerminalTabs(storage, openTerminalTabs);
       return { openTerminalTabs };
     }),
 
   closeTerminalTab: (terminalId) =>
     set((s) => {
       const openTerminalTabs = s.openTerminalTabs.filter((t) => t.id !== terminalId);
-      saveTerminalTabs(openTerminalTabs);
+      saveTerminalTabs(storage, openTerminalTabs);
       const removeSet = new Set([terminalTabKey(terminalId)]);
-      const tabMru = removeTabKeys(s.tabMru, removeSet, TAB_MRU_KEY, MAX_TAB_MRU);
-      const pinnedTabs = removeTabKeys(s.pinnedTabs, removeSet, PINNED_TABS_KEY);
+      const tabMru = removeTabKeys(storage, s.tabMru, removeSet, TAB_MRU_KEY, MAX_TAB_MRU);
+      const pinnedTabs = removeTabKeys(storage, s.pinnedTabs, removeSet, PINNED_TABS_KEY);
       return {
         openTerminalTabs,
         pinnedTabs,
@@ -1977,11 +2033,11 @@ export const useAppStore = create<AppStore>((set, get) => {
       replaced = true;
       const withoutDup = s.openTerminalTabs.filter((t) => t.id !== nextTab.id || t.id === oldId);
       const openTerminalTabs = withoutDup.map((t) => (t.id === oldId ? nextTab : t));
-      saveTerminalTabs(openTerminalTabs);
+      saveTerminalTabs(storage, openTerminalTabs);
       const oldKey = terminalTabKey(oldId);
       const newKey = terminalTabKey(nextTab.id);
-      const tabMru = replaceTabKey(s.tabMru, oldKey, newKey, TAB_MRU_KEY, MAX_TAB_MRU);
-      const pinnedTabs = replaceTabKey(s.pinnedTabs, oldKey, newKey, PINNED_TABS_KEY);
+      const tabMru = replaceTabKey(storage, s.tabMru, oldKey, newKey, TAB_MRU_KEY, MAX_TAB_MRU);
+      const pinnedTabs = replaceTabKey(storage, s.pinnedTabs, oldKey, newKey, PINNED_TABS_KEY);
       return {
         openTerminalTabs,
         tabMru,
@@ -2001,9 +2057,9 @@ export const useAppStore = create<AppStore>((set, get) => {
         return keep;
       });
       if (openTerminalTabs.length === s.openTerminalTabs.length) return s;
-      saveTerminalTabs(openTerminalTabs);
-      const tabMru = removeTabKeys(s.tabMru, removedKeys, TAB_MRU_KEY, MAX_TAB_MRU);
-      const pinnedTabs = removeTabKeys(s.pinnedTabs, removedKeys, PINNED_TABS_KEY);
+      saveTerminalTabs(storage, openTerminalTabs);
+      const tabMru = removeTabKeys(storage, s.tabMru, removedKeys, TAB_MRU_KEY, MAX_TAB_MRU);
+      const pinnedTabs = removeTabKeys(storage, s.pinnedTabs, removedKeys, PINNED_TABS_KEY);
       return {
         openTerminalTabs,
         pinnedTabs,
@@ -2016,7 +2072,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       const pinnedTabs = s.pinnedTabs.includes(key)
         ? s.pinnedTabs.filter((k) => k !== key)
         : [...s.pinnedTabs, key];
-      saveStringArrayPref(PINNED_TABS_KEY, pinnedTabs);
+      saveStringArrayPref(storage, PINNED_TABS_KEY, pinnedTabs);
       return { pinnedTabs };
     }),
 
@@ -2305,9 +2361,10 @@ export const useAppStore = create<AppStore>((set, get) => {
       } else if (event.kind === "decision_opened") {
         const id = String(payload.decision_id ?? "");
         if (id) {
-          decisions[id] = {
+          decisions[decisionKey(sessionId, id)] = {
             decision_id: id,
             session_id: sessionId,
+            turn_id: event.turn_id,
             kind: String(payload.kind ?? "write"),
             summary: String(payload.summary ?? ""),
             paths: Array.isArray(payload.paths) ? (payload.paths as string[]) : undefined,
@@ -2325,7 +2382,7 @@ export const useAppStore = create<AppStore>((set, get) => {
         }
       } else if (event.kind === "decision_resolved") {
         const id = String(payload.decision_id ?? "");
-        if (id) delete decisions[id];
+        if (id) delete decisions[decisionKey(sessionId, id)];
       } else if (event.kind === "goal_set") {
         todos = [];
         blocked = null;
@@ -2841,7 +2898,7 @@ export const useAppStore = create<AppStore>((set, get) => {
   clearDraft: (sessionId, opts) => {
     const sentFileIds = opts?.sentFileIds;
     if (!sentFileIds) {
-      abortSessionUploads(sessionId);
+      uploads.abortSession(sessionId);
     }
     set((s) => {
       const prev = s.drafts[sessionId];
@@ -2895,23 +2952,26 @@ export const useAppStore = create<AppStore>((set, get) => {
           ? s.pinnedApps.filter((x) => !(x.kind === "port" && x.url === app.url))
           : s.pinnedApps;
       const next = [nextItem, ...filtered];
-      savePinnedApps(next);
+      savePinnedApps(storage, next);
       return { pinnedApps: next };
     }),
   unpinApp: (id) =>
     set((s) => {
       const next = s.pinnedApps.filter((x) => x.id !== id);
-      savePinnedApps(next);
+      savePinnedApps(storage, next);
       return { pinnedApps: next };
     }),
 
   upsertDecision: (item) =>
-    set((s) => ({ decisions: { ...s.decisions, [item.decision_id]: item } })),
-  removeDecision: (decisionId) =>
+    set((s) => ({
+      decisions: { ...s.decisions, [decisionKey(item.session_id, item.decision_id)]: item },
+    })),
+  removeDecision: (sessionId, decisionId) =>
     set((s) => {
-      if (!s.decisions[decisionId]) return s;
+      const key = decisionKey(sessionId, decisionId);
+      if (!s.decisions[key]) return s;
       const decisions = { ...s.decisions };
-      delete decisions[decisionId];
+      delete decisions[key];
       return { decisions };
     }),
 
@@ -3008,8 +3068,71 @@ export const useAppStore = create<AppStore>((set, get) => {
     return matched;
   },
   };
-});
+  });
+}
 
+// Store used only when no connection instance is bound (unit tests of store helpers).
+let unbound: StoreApi<AppStore> | null = null;
+
+function activeStore(): StoreApi<AppStore> {
+  return getActiveConnection()?.store
+    ?? (unbound ??= createAppStore({ storage: memoryStorage(), uploads: new UploadTable() }));
+}
+
+const activeStoreApi = {
+  getState: () => activeStore().getState(),
+  getInitialState: () => activeStore().getInitialState(),
+  subscribe: (listener: (state: AppStore, prevState: AppStore) => void) => {
+    let unsubscribeStore = activeStore().subscribe(listener);
+    const unsubscribeActive = subscribeActiveConnection(() => {
+      unsubscribeStore();
+      unsubscribeStore = activeStore().subscribe(listener);
+      const state = activeStore().getState();
+      listener(state, state);
+    });
+    return () => {
+      unsubscribeStore();
+      unsubscribeActive();
+    };
+  },
+};
+
+function setActiveState(partial: unknown, replace?: boolean): void {
+  if (replace) {
+    activeStore().setState(partial as AppStore | ((state: AppStore) => AppStore), true);
+  } else {
+    activeStore().setState(
+      partial as AppStore | Partial<AppStore> | ((state: AppStore) => AppStore | Partial<AppStore>),
+    );
+  }
+}
+
+type AppStoreSetState = {
+  (
+    partial: AppStore | Partial<AppStore> | ((state: AppStore) => AppStore | Partial<AppStore>),
+    replace?: false,
+  ): void;
+  (state: AppStore | ((state: AppStore) => AppStore), replace: true): void;
+};
+
+export interface AppStoreHook {
+  <U>(selector: (state: AppStore) => U): U;
+  getState(): AppStore;
+  getInitialState(): AppStore;
+  setState: AppStoreSetState;
+  subscribe(listener: (state: AppStore, prevState: AppStore) => void): () => void;
+}
+
+/** The active connection instance's store: components and helpers read the instance in front of the user. */
+export const useAppStore: AppStoreHook = Object.assign(
+  <U,>(selector: (state: AppStore) => U) => useStore(activeStoreApi, selector),
+  {
+    getState: activeStoreApi.getState,
+    getInitialState: activeStoreApi.getInitialState,
+    setState: setActiveState as AppStoreSetState,
+    subscribe: activeStoreApi.subscribe,
+  },
+);
 export function useSuspendNativeBrowser(active: boolean): void {
   useEffect(() => {
     if (!active) return;

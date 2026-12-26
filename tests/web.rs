@@ -1042,6 +1042,56 @@ async fn web_gateway_local_tcp_port_forward_lifecycle() -> Result<()> {
         "local TCP port should stop listening after unbind"
     );
 
+    // An upgraded proxy must close both socket halves when its cookie is revoked.
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let ws_port: praxis::rpc::types::ForwardedPortInfo = rpc_client
+        .request(
+            "ports/forward",
+            praxis::rpc::types::PortsForwardParams {
+                port: upstream.local_addr()?.port(),
+                label: None,
+                session_id: None,
+                workspace: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut req = format!("ws://{addr}/api/ports/{}/", ws_port.id).into_client_request()?;
+    req.headers_mut()
+        .insert("Origin", HeaderValue::from_str(&base)?);
+    req.headers_mut()
+        .insert("Cookie", HeaderValue::from_str(&cookie_kv)?);
+    let accept = async {
+        let (socket, _) = upstream.accept().await.unwrap();
+        tokio_tungstenite::accept_async(socket).await.unwrap()
+    };
+    let (browser, mut service) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(connect_async(req), accept)
+    })
+    .await?;
+    let (mut browser, _) = browser?;
+    browser
+        .send(WsMessage::Text("before logout".into()))
+        .await?;
+    assert_eq!(
+        service.next().await.unwrap()?,
+        WsMessage::Text("before logout".into())
+    );
+    http.post(format!("{base}/api/auth/logout"))
+        .header("Origin", &base)
+        .header("Cookie", &cookie_kv)
+        .send()
+        .await?
+        .error_for_status()?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for frame in [browser.next().await, service.next().await] {
+            assert!(matches!(
+                frame,
+                None | Some(Err(_)) | Some(Ok(WsMessage::Close(_)))
+            ));
+        }
+    })
+    .await?;
     echo_task.abort();
     server_task.abort();
     Ok(())

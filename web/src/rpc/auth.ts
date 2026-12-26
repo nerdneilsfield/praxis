@@ -126,45 +126,49 @@ interface UploadControllerEntry {
   ctrl: AbortController;
 }
 
-const uploadControllers = new Map<string, UploadControllerEntry>();
+/** In-flight uploads of one connection instance; a same-named file on another host is a different entry. */
+export class UploadTable {
+  private controllers = new Map<string, UploadControllerEntry>();
 
-export function registerUploadController(
-  sessionId: string,
-  fileId: string,
-  ctrl: AbortController,
-): void {
-  const prev = uploadControllers.get(fileId);
-  if (prev && prev.ctrl !== ctrl) {
-    prev.ctrl.abort();
+  register(sessionId: string, fileId: string, ctrl: AbortController): void {
+    const prev = this.controllers.get(fileId);
+    if (prev && prev.ctrl !== ctrl) {
+      prev.ctrl.abort();
+    }
+    this.controllers.set(fileId, { sessionId, ctrl });
   }
-  uploadControllers.set(fileId, { sessionId, ctrl });
-}
 
-export function isCurrentUploadController(fileId: string, ctrl: AbortController): boolean {
-  return uploadControllers.get(fileId)?.ctrl === ctrl;
-}
-
-export function clearUploadController(fileId: string, ctrl?: AbortController): void {
-  if (!ctrl || uploadControllers.get(fileId)?.ctrl === ctrl) {
-    uploadControllers.delete(fileId);
+  isCurrent(fileId: string, ctrl: AbortController): boolean {
+    return this.controllers.get(fileId)?.ctrl === ctrl;
   }
-}
 
-export function abortUploadController(fileId: string): void {
-  const entry = uploadControllers.get(fileId);
-  if (!entry) return;
-  uploadControllers.delete(fileId);
-  entry.ctrl.abort();
-}
-
-export function abortSessionUploads(sessionId: string): void {
-  for (const [fileId, entry] of uploadControllers.entries()) {
-    if (entry.sessionId === sessionId) {
-      uploadControllers.delete(fileId);
-      entry.ctrl.abort();
+  clear(fileId: string, ctrl?: AbortController): void {
+    if (!ctrl || this.controllers.get(fileId)?.ctrl === ctrl) {
+      this.controllers.delete(fileId);
     }
   }
+
+  abort(fileId: string): void {
+    const entry = this.controllers.get(fileId);
+    if (!entry) return;
+    this.controllers.delete(fileId);
+    entry.ctrl.abort();
+  }
+
+  abortSession(sessionId: string): void {
+    for (const [fileId, entry] of this.controllers.entries()) {
+      if (entry.sessionId === sessionId) {
+        this.controllers.delete(fileId);
+        entry.ctrl.abort();
+      }
+    }
+  }
+
+  abortAll(): void {
+    for (const fileId of Array.from(this.controllers.keys())) this.abort(fileId);
+  }
 }
+
 
 export async function queryUploadStatus(
   sessionId: string,

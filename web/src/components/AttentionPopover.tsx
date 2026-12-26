@@ -10,7 +10,7 @@ import {
   ShieldAlert,
   XCircle,
 } from "lucide-react";
-import { rpc } from "../rpc/client";
+import { rpc } from "../rpc/connection";
 import type { SessionSummary } from "../rpc/types.generated";
 import { useAppStore, type PendingDecisionItem } from "../stores/app";
 import { workspaceDotColor } from "./TabBar";

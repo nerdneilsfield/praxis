@@ -21,11 +21,22 @@ import {
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
+import {
+  EMPTY_TERMINAL_SIZE_CLAIM,
+  blurTerminalSizeClaim,
+  focusTerminalSizeClaim,
+  isTerminalSizeClaimCurrent,
+  planTerminalSizeClaim,
+  terminalSizeNeedsClaim,
+  type TerminalSize,
+  type TerminalSizeClaimState,
+} from "./terminalSizeClaim";
 import TerminalKeybar, {
   applyTerminalModifiers,
   type ModifierState,
 } from "./TerminalKeybar";
-import { rpc, type ActiveSubscription } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
+import { type ActiveSubscription } from "../../rpc/client";
 import {
   useAppStore,
   type FontScale,
@@ -419,7 +430,14 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   const ctrlStateRef = useRef<ModifierState>("off");
   const altStateRef = useRef<ModifierState>("off");
   const writeToPtyRef = useRef<((data: string) => void) | null>(null);
-  const fitAndScheduleResizeRef = useRef<((immediate?: boolean) => void) | null>(null);
+  const fitAndScheduleResizeRef = useRef<
+    ((options?: { immediate?: boolean; passive?: boolean }) => void) | null
+  >(null);
+  const claimSizeRef = useRef<(() => void) | null>(null);
+  const resizeClaimRef = useRef<TerminalSizeClaimState>(EMPTY_TERMINAL_SIZE_CLAIM);
+  const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressProgrammaticFocusRef = useRef(false);
+  const pendingClaimTerminalRef = useRef<string | null>(null);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const savedViewportRef = useRef<{ atBottom: boolean; line: number }>({
@@ -437,8 +455,83 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     setAltState(next);
   }, []);
 
+  const cancelPendingResize = useCallback(() => {
+    if (resizeTimerRef.current) {
+      clearTimeout(resizeTimerRef.current);
+      resizeTimerRef.current = null;
+    }
+  }, []);
+
+  const focusProgrammatically = useCallback(() => {
+    const term = termRef.current;
+    if (!term) return;
+    suppressProgrammaticFocusRef.current = true;
+    term.focus();
+    queueMicrotask(() => {
+      suppressProgrammaticFocusRef.current = false;
+    });
+  }, []);
+
+  const handleTerminalFocus = useCallback(() => {
+    if (suppressProgrammaticFocusRef.current) {
+      suppressProgrammaticFocusRef.current = false;
+      return;
+    }
+    if (!resizeClaimRef.current.focused) {
+      claimSizeRef.current?.();
+    }
+  }, []);
+
+  const handleTerminalBlur = useCallback(
+    (event: React.FocusEvent<HTMLDivElement>) => {
+      const container = containerRef.current;
+      if (
+        container &&
+        typeof Node !== "undefined" &&
+        event.relatedTarget instanceof Node &&
+        container.contains(event.relatedTarget)
+      ) {
+        return;
+      }
+      cancelPendingResize();
+      resizeClaimRef.current = blurTerminalSizeClaim(resizeClaimRef.current);
+    },
+    [cancelPendingResize],
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onWindowBlur = () => {
+      cancelPendingResize();
+      resizeClaimRef.current = blurTerminalSizeClaim(resizeClaimRef.current);
+    };
+    const onWindowFocus = () => {
+      const container = containerRef.current;
+      const active =
+        typeof document !== "undefined" ? document.activeElement : null;
+      if (container && active && container.contains(active)) {
+        claimSizeRef.current?.();
+      }
+    };
+    const onVisibilityChange = () => {
+      if (typeof document === "undefined") return;
+      if (document.visibilityState === "hidden") onWindowBlur();
+      else onWindowFocus();
+    };
+    window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("focus", onWindowFocus);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("focus", onWindowFocus);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [cancelPendingResize]);
+
   const isStandalone = Boolean(standaloneTerminalId);
   const effectiveTerminalId = standaloneTerminalId || activeTerminalId;
+  const effectiveTerminalIdRef = useRef<string | null>(effectiveTerminalId);
+  effectiveTerminalIdRef.current = effectiveTerminalId;
 
   const activeTerminal = useMemo(
     () => terminals.find((t) => t.terminal_id === effectiveTerminalId) ?? null,
@@ -469,6 +562,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         cols,
         rows,
       });
+      pendingClaimTerminalRef.current = info.terminal_id;
       setTerminals((prev) => {
         const rest = prev.filter((t) => t.terminal_id !== info.terminal_id);
         return [...rest, info];
@@ -576,6 +670,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         cols,
         rows,
       });
+      pendingClaimTerminalRef.current = newInfo.terminal_id;
       void terminalRpc.call("terminal/close", { terminal_id: standaloneTerminalId }).catch(() => {});
       onStandaloneReplaced?.(standaloneTerminalId, newInfo);
     } catch (err) {
@@ -634,9 +729,9 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     }
 
     let disposed = false;
-    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
-    let lastCols = 0;
-    let lastRows = 0;
+    resizeClaimRef.current = EMPTY_TERMINAL_SIZE_CLAIM;
+    cancelPendingResize();
+    suppressProgrammaticFocusRef.current = false;
 
     const st = useAppStore.getState();
     const term = new XTerm({
@@ -676,52 +771,110 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     fitAddonRef.current = fitAddon;
     setHasSelection(false);
 
-    const sendResize = (cols: number, rows: number) => {
-      if (disposed || cols <= 0 || rows <= 0) return;
+    const sendTerminalSize = (size: TerminalSize, force: boolean) => {
+      if (disposed || size.cols <= 0 || size.rows <= 0) return;
       if (useAppStore.getState().connectionState !== "connected") return;
-      if (cols === lastCols && rows === lastRows) return;
-      lastCols = cols;
-      lastRows = rows;
+      if (typeof document !== "undefined") {
+        if (document.visibilityState !== "visible") return;
+        // Explicit focus/tap claims may arrive before the window gains focus;
+        // background layout updates only apply while this window is active.
+        if (!force && !document.hasFocus()) return;
+      }
+      const plan = planTerminalSizeClaim(resizeClaimRef.current, {
+        size,
+        force,
+      });
+      resizeClaimRef.current = plan.state;
+      if (!plan.send) return;
       void terminalRpc
         .call("terminal/resize", {
           terminal_id: effectiveTerminalId,
-          cols,
-          rows,
+          cols: plan.send.cols,
+          rows: plan.send.rows,
         })
         .catch(() => {
           // Terminal may have already exited.
         });
     };
 
-    const fitAndScheduleResize = (immediate = false) => {
+    const fitTerminal = (
+      options: { immediate?: boolean; passive?: boolean } = {},
+    ) => {
       if (disposed || container.clientWidth === 0 || container.clientHeight === 0) return;
       try {
         fitAddon.fit();
       } catch {
         return;
       }
-      const cols = term.cols;
-      const rows = term.rows;
-      if (immediate) {
-        sendResize(cols, rows);
+      if (options.passive || !resizeClaimRef.current.focused) return;
+      if (options.immediate) {
+        cancelPendingResize();
+        sendTerminalSize({ cols: term.cols, rows: term.rows }, false);
         return;
       }
-      if (resizeTimer) clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => {
-        resizeTimer = null;
-        sendResize(term.cols, term.rows);
+      cancelPendingResize();
+      const generation = resizeClaimRef.current.generation;
+      resizeTimerRef.current = setTimeout(() => {
+        resizeTimerRef.current = null;
+        if (
+          disposed ||
+          !isTerminalSizeClaimCurrent(resizeClaimRef.current, generation)
+        ) {
+          return;
+        }
+        if (container.clientWidth === 0 || container.clientHeight === 0) return;
+        try {
+          fitAddon.fit();
+        } catch {
+          return;
+        }
+        sendTerminalSize({ cols: term.cols, rows: term.rows }, false);
       }, 80);
     };
-    fitAndScheduleResizeRef.current = fitAndScheduleResize;
+    fitAndScheduleResizeRef.current = fitTerminal;
 
-    // Initial fit on next animation frame so container layout is settled
+    const claimCurrentSize = () => {
+      if (
+        disposed ||
+        container.clientWidth === 0 ||
+        container.clientHeight === 0
+      ) {
+        return;
+      }
+      cancelPendingResize();
+      resizeClaimRef.current = focusTerminalSizeClaim(resizeClaimRef.current);
+      try {
+        fitAddon.fit();
+      } catch {
+        return;
+      }
+      sendTerminalSize({ cols: term.cols, rows: term.rows }, true);
+    };
+    claimSizeRef.current = claimCurrentSize;
+
+    // Initial fit on next animation frame so container layout is settled.
+    // Mounting and autofocus are passive: fit locally without resizing the PTY.
     const rafId = requestAnimationFrame(() => {
-      fitAndScheduleResize(true);
-      if (!disposed && visibleRef.current && !searchInput.current) term.focus();
+      fitTerminal({ immediate: true, passive: true });
+      if (!disposed && visibleRef.current && !searchInput.current) {
+        suppressProgrammaticFocusRef.current = true;
+        term.focus();
+        queueMicrotask(() => {
+          suppressProgrammaticFocusRef.current = false;
+        });
+      }
+      if (
+        !disposed &&
+        visibleRef.current &&
+        pendingClaimTerminalRef.current === effectiveTerminalId
+      ) {
+        pendingClaimTerminalRef.current = null;
+        claimCurrentSize();
+      }
     });
 
     const resizeObserver = new ResizeObserver(() => {
-      fitAndScheduleResize(false);
+      fitTerminal();
     });
     resizeObserver.observe(container);
 
@@ -837,6 +990,14 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
     const dataDisposable = term.onData((data) => {
       if (disposed || !data) return;
+      if (
+        terminalSizeNeedsClaim(resizeClaimRef.current, {
+          cols: term.cols,
+          rows: term.rows,
+        })
+      ) {
+        claimSizeRef.current?.();
+      }
       const { out, consumeCtrl, consumeAlt } = applyTerminalModifiers(
         data,
         ctrlStateRef.current,
@@ -856,7 +1017,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     return () => {
       disposed = true;
       cancelAnimationFrame(rafId);
-      if (resizeTimer) clearTimeout(resizeTimer);
+      cancelPendingResize();
       resizeObserver.disconnect();
       selDisposable.dispose();
       scrollDisposable.dispose();
@@ -864,9 +1025,11 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       dataDisposable.dispose();
       replayingRef.current = false;
       if (writeToPtyRef.current === enqueueWrite) writeToPtyRef.current = null;
-      if (fitAndScheduleResizeRef.current === fitAndScheduleResize) {
+      if (claimSizeRef.current === claimCurrentSize) claimSizeRef.current = null;
+      if (fitAndScheduleResizeRef.current === fitTerminal) {
         fitAndScheduleResizeRef.current = null;
       }
+      resizeClaimRef.current = blurTerminalSizeClaim(resizeClaimRef.current);
       term.dispose();
       searchRef.current = null;
       setSearchOpen(false);
@@ -888,14 +1051,8 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     let cancelled = false;
     let activeSub: ActiveSubscription | null = null;
 
-    if (visibleRef.current && term.cols > 0 && term.rows > 0) {
-      void terminalRpc
-        .call("terminal/resize", {
-          terminal_id: effectiveTerminalId,
-          cols: term.cols,
-          rows: term.rows,
-        })
-        .catch(() => {});
+    if (resizeClaimRef.current.focused) {
+      claimSizeRef.current?.();
     }
 
     void terminalRpc
@@ -989,7 +1146,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         Math.round(window.innerHeight - vv.height - vv.offsetTop),
       );
       setKeyboardInset((prev) => (prev === next ? prev : next));
-      fitAndScheduleResizeRef.current?.(true);
+      fitAndScheduleResizeRef.current?.({ immediate: true });
     };
     update();
     vv.addEventListener("resize", update);
@@ -1003,7 +1160,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   // Re-fit terminal after keyboard inset or keybar layout changes settle
   useEffect(() => {
     const id = requestAnimationFrame(() => {
-      fitAndScheduleResizeRef.current?.(true);
+      fitAndScheduleResizeRef.current?.({ immediate: true });
     });
     return () => cancelAnimationFrame(id);
   }, [keyboardInset, showKeybar]);
@@ -1012,7 +1169,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   useEffect(() => {
     if (!visible || !termRef.current) return;
     const id = requestAnimationFrame(() => {
-      fitAndScheduleResizeRef.current?.(true);
+      fitAndScheduleResizeRef.current?.({ immediate: true, passive: true });
       const term = termRef.current;
       if (!term) return;
       const saved = savedViewportRef.current;
@@ -1021,10 +1178,17 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       } else {
         term.scrollToLine(saved.line);
       }
-      term.focus();
+      focusProgrammatically();
+      if (
+        pendingClaimTerminalRef.current !== null &&
+        pendingClaimTerminalRef.current === effectiveTerminalIdRef.current
+      ) {
+        pendingClaimTerminalRef.current = null;
+        claimSizeRef.current?.();
+      }
     });
     return () => cancelAnimationFrame(id);
-  }, [visible]);
+  }, [visible, focusProgrammatically]);
 
   // Live theme & font-scale sync without recreating PTY session
   useEffect(() => {
@@ -1032,7 +1196,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     if (!term) return;
     term.options.theme = buildTerminalTheme(palette, theme);
     term.options.fontSize = fontSizeForScale(fontScale, isNarrowPhone);
-    fitAndScheduleResizeRef.current?.(false);
+    fitAndScheduleResizeRef.current?.({});
   }, [palette, theme, fontScale, isNarrowPhone]);
 
   const quoteOutputToChat = useCallback(() => {
@@ -1390,6 +1554,9 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
           <div
             ref={containerRef}
             className="praxis-xterm-host h-full w-full overflow-hidden"
+            onPointerDown={() => claimSizeRef.current?.()}
+            onFocus={handleTerminalFocus}
+            onBlur={handleTerminalBlur}
             onClick={() => termRef.current?.focus()}
           />
         ) : (
@@ -1479,14 +1646,16 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
       {/* Termius-style Mobile Terminal Keybar */}
       {activeTerminal && showKeybar && (
-        <TerminalKeybar
-          ctrlState={ctrlState}
-          altState={altState}
-          onCtrlStateChange={updateCtrlState}
-          onAltStateChange={updateAltState}
-          onSendData={(data) => writeToPtyRef.current?.(data)}
-          onRestoreFocus={() => termRef.current?.focus()}
-        />
+        <div className="shrink-0" onPointerDownCapture={() => claimSizeRef.current?.()}>
+          <TerminalKeybar
+            ctrlState={ctrlState}
+            altState={altState}
+            onCtrlStateChange={updateCtrlState}
+            onAltStateChange={updateAltState}
+            onSendData={(data) => writeToPtyRef.current?.(data)}
+            onRestoreFocus={() => termRef.current?.focus()}
+          />
+        </div>
       )}
     </section>
   );

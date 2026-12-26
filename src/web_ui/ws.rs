@@ -38,16 +38,22 @@ pub async fn ws_handler(
         tracing::warn!(peer = %peer.ip(), reason = "cross_origin", "rejected web WebSocket handshake");
         return (StatusCode::FORBIDDEN, msg).into_response();
     }
+    let session = state.auth.browser_session(&headers);
     if !state.auth.is_authenticated(&headers, peer.ip()) {
         tracing::warn!(peer = %peer.ip(), reason = "unauthenticated", "rejected unauthenticated web WebSocket upgrade");
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, peer))
+        .on_upgrade(move |socket| handle_socket(socket, state, peer, session))
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>, peer: SocketAddr) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    peer: SocketAddr,
+    session: Option<super::auth::BrowserSession>,
+) {
     let mut shutdown = state.shutdown.clone();
     if *shutdown.borrow_and_update() {
         let mut socket = socket;
@@ -103,6 +109,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, peer: SocketAddr
     let allow_stop = state.allow_daemon_stop;
     let surface_url = state.remote_host.is_none().then(|| state.local_url.clone());
     let out_tx_in = out_tx.clone();
+    let device = session.as_ref().map(|s| s.device.clone());
     let browser_peer = peer.ip();
     let mut from_browser = tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
@@ -144,6 +151,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, peer: SocketAddr
                                 &text,
                                 allow_stop,
                                 surface_url.as_deref(),
+                                device.as_deref(),
                             ) {
                                 SanitizedFrame::Forward(serialized) => serialized,
                                 SanitizedFrame::Reject(err_frame) => {
@@ -196,6 +204,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, peer: SocketAddr
 
     let mut premature_exit: Option<Option<String>> = None;
     tokio::select! {
+        _ = super::auth::BrowserSession::ended(session) => {
+            writer_task.abort();
+            from_browser.abort();
+            from_upstream.abort();
+        }
         res = &mut from_upstream => {
             from_browser.abort();
             let _ = from_browser.await;
@@ -370,6 +383,7 @@ fn sanitize_client_frame(
     raw: &str,
     allow_daemon_stop: bool,
     surface_url: Option<&str>,
+    device: Option<&str>,
 ) -> SanitizedFrame {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -427,7 +441,7 @@ fn sanitize_client_frame(
         return SanitizedFrame::Reject(err.to_string());
     }
 
-    crate::rpc::owner::browser_frame(&mut value, surface_url);
+    crate::rpc::owner::browser_frame(&mut value, surface_url, device);
 
     match serde_json::to_string(&value) {
         Ok(s) => SanitizedFrame::Forward(s),

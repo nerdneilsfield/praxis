@@ -3,6 +3,7 @@ use crate::rpc::types::SessionPendingResult;
 
 pub(crate) enum QueueAction {
     List,
+    WakeDelivery,
     Pause(bool),
     Move(i64, Option<i64>),
     Edit(i64, String),
@@ -33,14 +34,23 @@ pub(crate) fn queue_control(
     };
     match action {
         QueueAction::List => {}
-        QueueAction::Pause(paused) => {
+        QueueAction::Pause(_) | QueueAction::WakeDelivery => {
+            let wake = matches!(action, QueueAction::WakeDelivery);
+            let paused = matches!(action, QueueAction::Pause(true));
             if sender.is_some() {
                 return Err("only the user may pause the queue".into());
             }
             if !paused && history::worktree_removed(&svc.state, id)? {
                 return Err(format!("session {id} worktree was removed").into());
             }
-            if guard.queue_paused != paused {
+            if (wake
+                && !guard.queue_paused
+                && guard
+                    .queue
+                    .front()
+                    .is_some_and(|m| m.from.as_deref().is_some_and(|s| s.starts_with("remote:"))))
+                || (!wake && guard.queue_paused != paused)
+            {
                 let start =
                     if !paused && !guard.working && !guard.user_paused && !guard.queue.is_empty() {
                         (|| -> Result<_> {
@@ -68,15 +78,17 @@ pub(crate) fn queue_control(
                     } else {
                         None
                     };
-                publish_session_event(
-                    svc,
-                    &slot,
-                    &mut guard,
-                    "inbox",
-                    "inbox_pause",
-                    &json!({"paused":paused}),
-                )?;
-                guard.queue_paused = paused;
+                if !wake {
+                    publish_session_event(
+                        svc,
+                        &slot,
+                        &mut guard,
+                        "inbox",
+                        "inbox_pause",
+                        &json!({"paused":paused}),
+                    )?;
+                    guard.queue_paused = paused;
+                }
                 if let Some((config, mut session, next)) = start {
                     while let Some(message) = guard.take_queued() {
                         if message.from.as_deref().is_some_and(|s| s != "auto") {
@@ -263,5 +275,52 @@ pub(crate) fn queue_control(
         session_id: id.to_owned(),
         pending,
         paused: guard.queue_paused,
+    })
+}
+
+pub(super) fn receive_delivery(
+    svc: &Service,
+    key: &str,
+    r: &history::delivery::Request,
+) -> Result<Value> {
+    let id = &r.session_id;
+    let slot = slot(&svc.registry, &svc.state, id)?;
+    let _life = svc.lifecycle.lock().unwrap();
+    let _events = slot.event_lock.lock().unwrap();
+    let mut guard = slot.entry.lock().unwrap();
+    if guard.undoing
+        || svc.stopping.load(Ordering::Relaxed)
+        || history::worktree_removed(&svc.state, id)?
+    {
+        return Err("session unavailable".into());
+    }
+    if svc
+        .agents()
+        .max_wake_depth
+        .is_some_and(|limit| r.depth > limit)
+        || r.depth == 0
+    {
+        return Ok(json!({"status":"denied"}));
+    }
+    ensure_not_foreground(&svc.state, id, &guard)?;
+    history::delivery::receive(&svc.state, key, r, |event| {
+        notify_watchers(id, &slot.workspace, &slot.project, &svc.watchers, event);
+        send_event(&mut guard, event);
+        if event.payload["paused"] == true {
+            return;
+        }
+        guard.queue.push_back(InboxMessage {
+            seq: event.seq,
+            text: event.payload["text"].as_str().unwrap().to_owned(),
+            images: Vec::new(),
+            origin: None,
+            from: event.payload["from"].as_str().map(str::to_owned),
+            from_name: None,
+            depth: r.depth,
+            how: "queue".into(),
+            todo: None,
+            mode: None,
+            sandbox: None,
+        });
     })
 }

@@ -1768,7 +1768,10 @@ async fn an_image_is_stored_once_sent_to_the_model_and_sent_again_on_replay() ->
     let draft = fork.draft.unwrap();
     assert_eq!(draft.content, "first [image #1]");
     assert_eq!(json!(draft.images), first.payload["images"]);
-    assert_eq!(fs::read(draft.images[0].path(&state))?, png);
+    assert_eq!(
+        fs::read(praxis::images::blob_path(&state, &draft.images[0]))?,
+        png
+    );
     let branch: SessionHistoryResult = client
         .request(
             "session/history",
@@ -3469,6 +3472,7 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
                 session_id: Some(session.clone()),
                 caller: None,
                 origin: None,
+                include_system: None,
             },
         )
         .await?;
@@ -3545,6 +3549,7 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
                 session_id: Some(session.clone()),
                 caller: None,
                 origin: None,
+                include_system: None,
             },
         )
         .await?;
@@ -3977,6 +3982,14 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
     .await?;
     let mut sub = client.subscribe_session(&session_id, 0).await?;
 
+    let host = RpcClient::connect_agent(
+        &daemon::socket_path(&state),
+        "praxis-host",
+        "0.1.0",
+        None,
+        &session_id,
+    )
+    .await?;
     // `/auto off` followed by `/auto` with a longer time budget: the old
     // 400ms deadline thread must not cancel the still-running turn.
     control(praxis::ControlOp::StartAuto {
@@ -3989,6 +4002,10 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
     })
     .await?;
     let _ = gateway.next_request().await?;
+    // Runtime re-arms the current turn after the user accepts auto mode.
+    let _: Value = host
+        .request("session/arm_auto", json!({"session_id":session_id}))
+        .await?;
     tokio::time::sleep(Duration::from_millis(20)).await;
     control(praxis::ControlOp::StopAuto {}).await?;
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -4841,8 +4858,11 @@ async fn jobs_persist_across_turns_and_enforce_tail_bytes_and_origin() -> Result
     };
     let root = TempDir::new()?;
     let mut gateway = StubGateway::start()?;
-    let (workspace, state, config_path, _guard) =
-        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let (workspace, state, config_path, _guard) = setup_gateway_daemon_with(
+        &root.path,
+        &gateway.base_url(),
+        "[[remote]]\nchannel = 'feishu'\nuser = 'u1'\nallow = ['read']\n",
+    )?;
     let client = RpcClient::connect_unix(
         &daemon::socket_path(&state),
         "praxis-jobs-test",
@@ -4953,7 +4973,11 @@ async fn jobs_persist_across_turns_and_enforce_tail_bytes_and_origin() -> Result
     assert_eq!(log.stdout, b"ready\n");
 
     // Origin cannot call jobs/start; inactive turn_id is rejected.
-    let origin_err = client
+    // A configured bridge still cannot start jobs. Reach the method policy.
+    let bridge =
+        RpcClient::connect_unix(&daemon::socket_path(&state), "praxis-feishu", "0.1.0", None)
+            .await?;
+    let origin_err = bridge
         .request::<_, JobInfo>(
             "jobs/start",
             JobsStartParams {

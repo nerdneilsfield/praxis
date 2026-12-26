@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, X } from "lucide-react";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import type { ScheduleKind, SessionSummary } from "../../rpc/types.generated";
 import { botSchedulesApi } from "./BotSchedulesApi";
 

@@ -74,23 +74,31 @@ export class WsRpcClient {
   private rejectConnect: ((err: Error) => void) | null = null;
   private authProbeAbort: AbortController | null = null;
   private probeInFlight = false;
+  private readonly resumeEvents = new AbortController();
 
   constructor() {
     if (typeof window !== "undefined") {
+      const { signal } = this.resumeEvents;
       window.addEventListener("online", () => {
         this.handleResume();
-      });
+      }, { signal });
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible") {
           this.handleResume();
         }
-      });
+      }, { signal });
       window.addEventListener("pageshow", (ev) => {
         if (ev.persisted || document.visibilityState === "visible") {
           this.handleResume();
         }
-      });
+      }, { signal });
     }
+  }
+
+  /** Stop the client for good: the instance is being closed, not merely paused. */
+  dispose(): void {
+    this.stop();
+    this.resumeEvents.abort();
   }
 
   getState(): ConnectionState {
@@ -532,8 +540,6 @@ export class WsRpcClient {
     }
   }
 }
-
-export const rpc = new WsRpcClient();
 
 export function newClientMsgId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {

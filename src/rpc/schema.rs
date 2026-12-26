@@ -156,6 +156,14 @@ pub fn document() -> Value {
     add("control/apply", p, r);
 
     let p = generator
+        .subschema_for::<types::DecisionGetParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::DecisionGetResult>()
+        .to_value();
+    add("decision/get", p, r);
+
+    let p = generator
         .subschema_for::<types::DecisionAnswerParams>()
         .to_value();
     let r = generator
@@ -178,6 +186,36 @@ pub fn document() -> Value {
         generator
             .subschema_for::<types::SessionCreateResult>()
             .to_value(),
+    );
+    let delivery = |op: &str, fields: &[&str]| {
+        let mut properties = json!({"op": {"const": op}});
+        for name in fields {
+            properties[*name] = json!({"type": "string", "minLength": 1});
+        }
+        if op == "identity" {
+            properties["bot_id"] = json!({"type": "string", "minLength": 1});
+        }
+        let required: Vec<_> = std::iter::once("op")
+            .chain(fields.iter().copied())
+            .collect();
+        json!({"type": "object", "properties": properties, "required": required})
+    };
+    add(
+        "bot/delivery",
+        json!({"oneOf": [
+            delivery("identity", &[]), delivery("grants", &[]),
+            delivery("grant", &["source_key", "bot_id", "session_id"]),
+            delivery("revoke", &["grant_id"]),
+            delivery("bind", &["bot_id", "grant_id", "target_key", "session_id", "address"]),
+            delivery("send", &["bot_id", "grant_id", "delivery_id", "text"]),
+            delivery("get", &["bot_id", "delivery_id"]), delivery("list", &["bot_id"])
+        ]}),
+        json!({"type": "object", "properties": {
+            "public_key": {"type":"string"}, "grant_id": {"type":"string"},
+            "delivery_id": {"type":"string"}, "status": {"type":"string"},
+            "receipt": {"type":["object","null"]}, "grants": {"type":"array"},
+            "targets": {"type":"array"}, "deliveries": {"type":"array"}
+        }}),
     );
     add(
         "bot/update",
@@ -253,6 +291,10 @@ pub fn document() -> Value {
         .subschema_for::<types::SessionDiffParams>()
         .to_value();
     add("session/diff", p, json!({"type":"object"}));
+    let p = generator
+        .subschema_for::<types::SessionReviewParams>()
+        .to_value();
+    add("session/review", p, json!({"type":"object"}));
 
     let p = generator
         .subschema_for::<types::MarkReadParams>()
@@ -777,6 +819,12 @@ pub fn document() -> Value {
     add("schedule/add", p, r);
 
     let p = generator
+        .subschema_for::<types::ScheduleUpdateParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::ScheduleInfo>().to_value();
+    add("schedule/update", p, r);
+
+    let p = generator
         .subschema_for::<types::ScheduleListParams>()
         .to_value();
     let r = generator
@@ -796,6 +844,14 @@ pub fn document() -> Value {
         .to_value();
     let r = generator.subschema_for::<types::EmptyResult>().to_value();
     add("schedule/remove", p, r);
+
+    let p = generator
+        .subschema_for::<types::ScheduleCancelWaitParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ScheduleCancelWaitResult>()
+        .to_value();
+    add("schedule/cancelWait", p, r);
 
     let p = generator
         .subschema_for::<types::JobsStartParams>()

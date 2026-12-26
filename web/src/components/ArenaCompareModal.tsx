@@ -10,7 +10,8 @@ import {
   Play,
   X,
 } from "lucide-react";
-import { newClientMsgId, rpc, type ActiveSubscription } from "../rpc/client";
+import { rpc } from "../rpc/connection";
+import { newClientMsgId, type ActiveSubscription } from "../rpc/client";
 import { useAppStore } from "../stores/app";
 import { RichMarkdown } from "./RichMarkdown";
 

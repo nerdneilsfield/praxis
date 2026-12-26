@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
+import { desktopBridgeCapabilities } from "../shared/capabilities";
 import type {
   DesktopBusyState,
   DesktopOpenOptions,
@@ -14,8 +15,6 @@ interface EncodedProfileMeta {
   name: string;
   kind: DesktopProfileKind;
   sshHost?: string;
-  titleBarInset?: boolean;
-  titleBarOverlay?: boolean;
 }
 
 function decodeBase64UrlUtf8(input: string): string {
@@ -50,8 +49,6 @@ function readProfileMetaFromArgv(): EncodedProfileMeta {
         typeof parsed.sshHost === "string" && parsed.sshHost.length > 0
           ? parsed.sshHost
           : undefined,
-      titleBarInset: Boolean(parsed.titleBarInset),
-      titleBarOverlay: Boolean(parsed.titleBarOverlay),
     };
   } catch {
     return { id: "", name: "Praxis", kind: "direct" };
@@ -59,6 +56,7 @@ function readProfileMetaFromArgv(): EncodedProfileMeta {
 }
 
 const meta = readProfileMetaFromArgv();
+const capabilities = desktopBridgeCapabilities(meta.kind, process.platform);
 
 const bridge: PraxisDesktopBridge = {
   isDesktop: true,
@@ -67,10 +65,7 @@ const bridge: PraxisDesktopBridge = {
   profileName: meta.name,
   profileKind: meta.kind,
   sshHost: meta.sshHost,
-  supportsRemoteEditor: meta.kind === "local" || meta.kind === "ssh",
-  supportsNativeBrowser: true,
-  titleBarInset: Boolean(meta.titleBarInset),
-  titleBarOverlay: Boolean(meta.titleBarOverlay),
+  ...capabilities,
   openHub: () => ipcRenderer.invoke("desktop:openHub"),
   closeWindow: () => ipcRenderer.invoke("desktop:closeWindow"),
   setBadgeCount: (count: number) => {

@@ -3,6 +3,15 @@ import type { ScheduleInfo, SessionSummary } from "../../rpc/types.generated";
 
 type BotTarget = Pick<SessionSummary, "session_id" | "bot_scope">;
 type Draft = Pick<ScheduleInfo, "kind" | "spec" | "prompt">;
+type ScheduleExtras = { purpose?: string; version?: number };
+
+export function isSystemSchedule(row: Pick<ScheduleInfo, "created_by"> & ScheduleExtras) {
+  return row.purpose === "quota_park" || row.created_by === "quota-park";
+}
+
+function scheduleFields(row: ScheduleInfo & ScheduleExtras) {
+  return row.version === undefined ? {} : { version: row.version };
+}
 
 export function botSchedulesApi(client: Pick<WsRpcClient, "call">, bot: BotTarget) {
   const { session_id, bot_scope } = bot;
@@ -17,7 +26,7 @@ export function botSchedulesApi(client: Pick<WsRpcClient, "call">, bot: BotTarge
   return {
     async list() {
       const { schedules } = await client.call("schedule/list", target);
-      return schedules.map(owned);
+      return schedules.filter((row) => !isSystemSchedule(row)).map(owned);
     },
     async runs() {
       const { items } = await client.call("schedule/runs", { ...target, limit: 10 });
@@ -28,10 +37,29 @@ export function botSchedulesApi(client: Pick<WsRpcClient, "call">, bot: BotTarge
         await client.call("schedule/add", { ...target, kind, spec: spec.trim(), prompt: prompt.trim() }),
       );
     },
+    async update(row: ScheduleInfo, patch: Partial<Draft>) {
+      return owned(
+        await client.call("schedule/update", {
+          caller: session_id,
+          id: owned(row).id,
+          version: row.version,
+          ...(patch.kind === undefined ? {} : { kind: patch.kind }),
+          ...(patch.spec === undefined ? {} : { spec: patch.spec.trim() }),
+          ...(patch.prompt === undefined ? {} : { prompt: patch.prompt.trim() }),
+        }),
+      );
+    },
     async remove(row: ScheduleInfo) {
-      // remove accepts only the schedule ID and caller. Check the target even
-      // when this Bot is the creator of a different session's schedule.
-      await client.call("schedule/remove", { id: owned(row).id, caller: session_id });
+      if (isSystemSchedule(row)) {
+        throw new Error("限流恢复任务由额度恢复流程管理，不能作为普通计划移除。");
+      }
+      // remove accepts only the schedule ID, caller and expected version. Check
+      // the target even when this Bot is the creator of a different session's schedule.
+      await client.call("schedule/remove", {
+        id: owned(row).id,
+        caller: session_id,
+        ...scheduleFields(row),
+      });
     },
   };
 }

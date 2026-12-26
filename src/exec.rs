@@ -36,12 +36,8 @@ use std::{
     thread,
 };
 
-/// How a turn ended.
-pub enum Outcome {
-    Completed,
-    Failed(String),
-    Cancelled(String),
-}
+pub(crate) mod turn;
+pub use turn::Outcome;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum BatchDecision {
@@ -567,7 +563,7 @@ impl Printer {
         kind: &str,
         payload: &Value,
     ) -> Result<()> {
-        if Some(turn_id) == self.turn_id.as_deref() && seq > self.last_seq {
+        if !self.ended() && Some(turn_id) == self.turn_id.as_deref() && seq > self.last_seq {
             self.last_seq = seq;
             self.event(seq, kind, payload)?;
         }
@@ -613,20 +609,30 @@ impl Printer {
             }
             Some("result") if self.outcome.is_none() => {
                 self.text = frame["text"].as_str().map(str::to_owned);
-                self.complete(None)?;
+                self.end_turn(Outcome::Completed, None)?;
             }
             Some("failed") if self.outcome.is_none() => {
                 let reason = frame["message"].as_str().unwrap_or("turn failed");
-                if reason == "turn cancelled" {
-                    self.outcome = Some(Outcome::Cancelled(reason.to_owned()));
-                    self.emit("turn.cancelled", true, None, json!({"reason": reason}))?;
+                let outcome = if reason == "turn cancelled" {
+                    Outcome::Cancelled(reason.to_owned())
                 } else {
-                    self.outcome = Some(Outcome::Failed(reason.to_owned()));
-                    self.emit("turn.failed", true, None, json!({"reason": reason}))?;
-                }
+                    Outcome::Failed(reason.to_owned())
+                };
+                self.end_turn(outcome, None)?;
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn end_turn(&mut self, outcome: Outcome, seq: Option<i64>) -> Result<()> {
+        let (kind, reason) = match &outcome {
+            Outcome::Cancelled(reason) => ("turn.cancelled", reason),
+            Outcome::Failed(reason) => ("turn.failed", reason),
+            Outcome::Completed => return self.complete(seq),
+        };
+        self.emit(kind, true, seq, json!({"reason": reason}))?;
+        self.outcome = Some(outcome);
         Ok(())
     }
 
@@ -718,7 +724,9 @@ impl Printer {
             "execution_started" => {
                 let id = payload["call_id"].as_str().unwrap_or_default();
                 if let Some(command) = payload["command"].as_str() {
-                    let language = if payload["python"] == true {
+                    let language = if payload["acp"] == true {
+                        "acp"
+                    } else if payload["python"] == true {
                         "python"
                     } else {
                         "bash"
@@ -753,22 +761,25 @@ impl Printer {
                     .get(id)
                     .cloned()
                     .unwrap_or(("bash", String::new()));
-                let result: Value = payload["output"]
-                    .as_str()
-                    .and_then(|output| serde_json::from_str(output).ok())
-                    .unwrap_or(Value::Null);
+                let tool = turn::ToolResult::read(payload);
                 let mut item = json!({
                     "call_id": id,
                     "language": language,
                     "code": code,
-                    "exit_code": result["exitCode"],
-                    "output_id": result["outputId"],
-                    "timed_out": result["timedOut"].as_bool().unwrap_or(false),
+                    "exit_code": tool.native["exitCode"],
+                    "output_id": tool.native["outputId"],
+                    "timed_out": tool.timed_out,
                 });
-                if let Some(error) = payload.get("error").filter(|value| !value.is_null()) {
+                if let Some(source) = payload.get("replayed_from") {
+                    item["replayed_from"] = source.clone();
+                }
+                if let Some(reset) = tool.native["stateReset"].as_bool() {
+                    item["state_reset"] = json!(reset);
+                }
+                if let Some(error) = tool.error {
                     item["error"] = error.clone();
                 }
-                if let Some(unknown) = payload.get("unknown").and_then(Value::as_bool) {
+                if let Some(unknown) = tool.unknown {
                     item["unknown"] = json!(unknown);
                 }
                 if let Some(duration_ms) = payload.get("duration_ms").and_then(Value::as_u64) {
@@ -791,21 +802,14 @@ impl Printer {
                     self.cost = Some(self.cost.unwrap_or(0.0) + n);
                 }
             }
-            "turn_finished" => {
-                self.text = payload["text"].as_str().map(str::to_owned);
-                self.complete(Some(seq))?;
-            }
-            "turn_failed" | "turn_cancelled" => {
-                let reason = payload["reason"].as_str().unwrap_or(kind).to_owned();
-                if kind == "turn_failed" {
-                    self.emit("turn.failed", true, Some(seq), json!({"reason": reason}))?;
-                    self.outcome = Some(Outcome::Failed(reason));
-                } else {
-                    self.emit("turn.cancelled", true, Some(seq), json!({"reason": reason}))?;
-                    self.outcome = Some(Outcome::Cancelled(reason));
+            _ => {
+                if let Some(outcome) = Outcome::from_event(kind, payload) {
+                    if matches!(outcome, Outcome::Completed) {
+                        self.text = payload["text"].as_str().map(str::to_owned);
+                    }
+                    self.end_turn(outcome, Some(seq))?;
                 }
             }
-            _ => {}
         }
         Ok(())
     }
@@ -915,6 +919,9 @@ pub async fn run_turn_rpc(
         None => None,
     };
 
+    if interrupt.is_some_and(Interrupt::fired) {
+        return printer.end_turn(Outcome::Cancelled("turn cancelled".into()), None);
+    }
     let started: TurnStartResult = client
         .request(
             "turn/start",
@@ -1123,27 +1130,12 @@ pub async fn attach_rpc(
                     }
                     writeln!(io::stdout(), "{line}")?;
                 }
-                SessionNotification::Event {
-                    seq,
-                    cursor,
-                    turn_id,
-                    kind,
-                    payload,
-                    ..
-                } => {
+                event @ SessionNotification::Event { seq, .. } => {
                     if seq <= last_seq {
                         continue;
                     }
                     last_seq = seq;
-                    let line = json!({
-                        "type": "event",
-                        "seq": seq,
-                        "cursor": cursor,
-                        "turn_id": turn_id,
-                        "kind": kind,
-                        "payload": payload,
-                    });
-                    writeln!(io::stdout(), "{line}")?;
+                    writeln!(io::stdout(), "{}", serde_json::to_string(&event)?)?;
                     io::stdout().flush()?;
                 }
             }
@@ -1343,6 +1335,8 @@ fn progress_replay_printer() -> Result<()> {
             .starts_with("重试 2/3")
     );
     printer.apply_event(5, "t", "turn_cancelled", &json!({}))?;
+    printer.apply_event(6, "t", "turn_finished", &json!({}))?;
+    assert!(matches!(printer.outcome, Some(Outcome::Cancelled(_))));
     assert_eq!(printer.displayed, None);
     Ok(())
 }

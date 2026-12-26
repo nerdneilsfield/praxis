@@ -1,41 +1,10 @@
 use crate::Result;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use croner::Cron;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
-/// How a scheduled prompt repeats.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ScheduleKind {
-    At,
-    Every,
-    Cron,
-}
-
-impl ScheduleKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::At => "at",
-            Self::Every => "every",
-            Self::Cron => "cron",
-        }
-    }
-}
-
-impl FromStr for ScheduleKind {
-    type Err = Box<dyn std::error::Error>;
-
-    fn from_str(raw: &str) -> Result<Self> {
-        match raw {
-            "at" => Ok(Self::At),
-            "every" => Ok(Self::Every),
-            "cron" => Ok(Self::Cron),
-            other => Err(format!("unknown schedule kind {other:?}").into()),
-        }
-    }
-}
+pub use praxis_client::schedule::SchedulePurpose;
+pub use praxis_client::values::ScheduleKind;
 
 pub(crate) fn now_millis() -> i64 {
     Utc::now().timestamp_millis()

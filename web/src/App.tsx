@@ -53,7 +53,8 @@ import type {
   SessionEvent,
   SessionSummary,
 } from "./rpc/types.generated";
-import { rpc, newClientMsgId, type ActiveSubscription } from "./rpc/client";
+import { newClientMsgId, type ActiveSubscription } from "./rpc/client";
+import { useConnection } from "./rpc/connection";
 import { SessionSyncManager } from "./rpc/sync";
 import {
   createEmptyLiveSession,
@@ -296,6 +297,7 @@ const SplitSecondarySessionPane: React.FC<{
   onOpenPermissions,
 }) => {
   const queryClient = useQueryClient();
+  const conn = useConnection();
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const connectionState = useAppStore((s) => s.connectionState);
   const secWorkspaceFromStore = useAppStore((s) => s.sessionWorkspaces[sessionId]);
@@ -337,19 +339,23 @@ const SplitSecondarySessionPane: React.FC<{
   const needsSubscription = connectionState === "connected" && sessionId !== activeSessionId;
   useEffect(() => {
     if (!sessionId || !needsSubscription) return;
-    const sync = new SessionSyncManager(queryClient);
+    const sync = new SessionSyncManager({
+      client: conn.client,
+      store: conn.store,
+      queryClient: conn.queryClient,
+    });
     void sync.setActiveSession(sessionId);
     return () => sync.stop();
-  }, [sessionId, needsSubscription, queryClient]);
+  }, [sessionId, needsSubscription, conn]);
 
   const { data: secShowRaw } = useQuery({
     queryKey: ["session-show", sessionId],
-    queryFn: () => rpc.call("session/show", { session_id: sessionId }),
+    queryFn: () => conn.client.call("session/show", { session_id: sessionId }),
     enabled: connectionState === "connected" && Boolean(sessionId),
   });
   const { data: secUsageRaw } = useQuery({
     queryKey: ["session-usage", sessionId],
-    queryFn: () => rpc.call("session/usage", { session_id: sessionId }),
+    queryFn: () => conn.client.call("session/usage", { session_id: sessionId }),
     enabled: connectionState === "connected" && Boolean(sessionId),
   });
 
@@ -414,6 +420,7 @@ const SplitSecondaryPortPane: React.FC<{
   title?: string;
   onChangeTarget: (url: string, title?: string) => void;
 }> = ({ url, title, onChangeTarget }) => {
+  const conn = useConnection();
   const [urlInput, setUrlInput] = useState(url ?? "");
   const [nonce, setNonce] = useState(1);
 
@@ -425,7 +432,7 @@ const SplitSecondaryPortPane: React.FC<{
     queryKey: ["ports-list"],
     queryFn: () =>
       (
-        rpc as unknown as {
+        conn.client as unknown as {
           call: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
         }
       ).call("ports/list", {}),
@@ -485,7 +492,7 @@ const SplitSecondaryPortPane: React.FC<{
               ? `http://127.0.0.1:${trimmed}`
               : trimmed;
             if (!isAllowedPortPreviewUrl(normalized)) {
-              useAppStore
+              conn.store
                 .getState()
                 .pushToast("warn", "仅支持 http(s):// 或 /api/ports/ 预览地址");
               return;
@@ -672,6 +679,7 @@ function formatCost(cost: number | null | undefined): string {
 }
 
 export const App: React.FC = () => {
+  const conn = useConnection();
   const queryClient = useQueryClient();
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -882,7 +890,6 @@ export const App: React.FC = () => {
     }),
   );
 
-  const syncRef = useRef<SessionSyncManager | null>(null);
   const btwSubsRef = useRef<Map<string, { sub: ActiveSubscription | null; gen: number }>>(
     new Map(),
   );
@@ -910,7 +917,7 @@ export const App: React.FC = () => {
         }
       }
       setAuth(st);
-      useAppStore.getState().setGatewayMeta({
+      conn.store.getState().setGatewayMeta({
         defaultWorkspace: st.default_workspace,
         remoteHost: st.remote,
         allowDaemonStop: st.allow_daemon_stop,
@@ -933,45 +940,40 @@ export const App: React.FC = () => {
     void checkAuth();
   }, [checkAuth]);
 
-  // Connect WS & SessionSyncManager once authenticated
+  // Connect this instance once authenticated; its sync manager lives on the connection.
   useEffect(() => {
     if (!auth?.authenticated) {
-      rpc.stop();
+      conn.stop();
       return;
     }
-    const unsubState = rpc.onStateChange((st, info) => {
-      useAppStore.getState().setConnection(st, info);
+    const unsubState = conn.client.onStateChange((st, info) => {
+      conn.store.getState().setConnection(st, info);
       if (st !== "connected") {
         // Clear stale in-flight BTW spinners when the underlying WS drops.
         for (const entry of btwSubsRef.current.values()) {
           entry.gen += 1;
           entry.sub = null;
         }
-        useAppStore.getState().failAllRunningBtw("连接已断开，请重试");
+        conn.store.getState().failAllRunningBtw("连接已断开，请重试");
       }
     });
-    const unsubAuthLost = rpc.onAuthLost(() => {
+    const unsubAuthLost = conn.client.onAuthLost(() => {
       setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
     });
-    const sync = new SessionSyncManager(queryClient);
-    syncRef.current = sync;
-    sync.start();
-    rpc.start();
+    conn.start();
 
     return () => {
-      sync.stop();
-      syncRef.current = null;
+      conn.stop();
       unsubState();
       unsubAuthLost();
-      rpc.stop();
     };
-  }, [auth?.authenticated, queryClient]);
+  }, [auth?.authenticated, conn]);
 
   // Subscribe to active session whenever it changes
   useEffect(() => {
     if (!auth?.authenticated) return;
-    void syncRef.current?.setActiveSession(activeSessionId);
-  }, [auth?.authenticated, activeSessionId]);
+    void conn.sync.setActiveSession(activeSessionId);
+  }, [auth?.authenticated, activeSessionId, conn]);
 
   const {
     data: directory,
@@ -979,7 +981,7 @@ export const App: React.FC = () => {
     isSuccess: sessionsSuccess,
   } = useQuery({
     queryKey: ["sessions", "with-archived"],
-    queryFn: () => rpc.call("sessions/list", { all: true, include_archived: true }),
+    queryFn: () => conn.client.call("sessions/list", { all: true, include_archived: true }),
     enabled: Boolean(auth?.authenticated) && connectionState === "connected",
   });
 
@@ -995,7 +997,7 @@ export const App: React.FC = () => {
     : undefined;
   const botRoute = botsRoute ? activeBot?.session_id ?? null : undefined;
   React.useLayoutEffect(() => {
-    useAppStore.setState({ botRoute });
+    conn.store.setState({ botRoute });
   }, [botRoute]);
   const sessionsData = useMemo(() => directory && ({
     ...directory, sessions: directory.sessions.filter((s) => s.bot_instructions == null),
@@ -1056,7 +1058,7 @@ export const App: React.FC = () => {
     const hasGhostTab = openTabs.some((id) => !sessionsById.has(id));
     const hasGhostActive = Boolean(activeSessionId && !sessionsById.has(activeSessionId));
     if (hasGhostTab || hasGhostActive) {
-      useAppStore.getState().pruneDeletedSessions(new Set(sessionsById.keys()));
+      conn.store.getState().pruneDeletedSessions(new Set(sessionsById.keys()));
     }
     if (!activeSessionId || sessionsById.has(activeSessionId)) {
       lastAutoRefetchSidRef.current = null;
@@ -1125,15 +1127,15 @@ export const App: React.FC = () => {
         setActiveModal("search");
       } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
-        const st = useAppStore.getState();
+        const st = conn.store.getState();
         st.setSidebarOpen(!st.sidebarOpen);
       } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === "\\") {
         e.preventDefault();
-        const st = useAppStore.getState();
+        const st = conn.store.getState();
         st.setRightDrawerOpen(!st.rightDrawerOpen);
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
         e.preventDefault();
-        const st = useAppStore.getState();
+        const st = conn.store.getState();
         if (st.viewMode === "files" || st.viewMode === "git") {
           st.setViewMode("chat");
         } else {
@@ -1144,7 +1146,7 @@ export const App: React.FC = () => {
         ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "j")
       ) {
         e.preventDefault();
-        const st = useAppStore.getState();
+        const st = conn.store.getState();
         if (st.activeTerminalTabId) {
           st.setViewMode("chat");
           st.setTerminalDockOpen(true);
@@ -1161,7 +1163,7 @@ export const App: React.FC = () => {
         cycleDetailLevel();
       } else if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "g") {
         e.preventDefault();
-        setViewMode(useAppStore.getState().viewMode === "board" ? "chat" : "board");
+        setViewMode(conn.store.getState().viewMode === "board" ? "chat" : "board");
       } else if (
         e.altKey &&
         !e.ctrlKey &&
@@ -1171,7 +1173,7 @@ export const App: React.FC = () => {
       ) {
         if (!isEditableTarget(document.activeElement as HTMLElement | null)) {
           e.preventDefault();
-          const st = useAppStore.getState();
+          const st = conn.store.getState();
           st.switchMruTab(visibleTabs(st).map(tab => tab.key));
         }
       } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^Digit[1-6]$/.test(e.code)) {
@@ -1187,7 +1189,7 @@ export const App: React.FC = () => {
         if (!isEditableTarget(document.activeElement as HTMLElement | null)) {
           const digit = /^[7-9]$/.test(e.key) ? e.key : e.code.slice("Digit".length);
           const idx = Number(digit) - 1;
-          const st = useAppStore.getState();
+          const st = conn.store.getState();
           const target = visibleTabs(st)[idx];
           if (target) {
             e.preventDefault();
@@ -1208,7 +1210,7 @@ export const App: React.FC = () => {
         if (Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'))) return;
         e.preventDefault();
         setShortcutsOpen((v) => !v);
-      } else if (e.key === "Escape" && useAppStore.getState().activeModal) {
+      } else if (e.key === "Escape" && conn.store.getState().activeModal) {
         e.preventDefault();
         e.stopPropagation();
         setActiveModal(null);
@@ -1226,7 +1228,7 @@ export const App: React.FC = () => {
   const openFileTarget = useAppStore((s) => s.openFileTarget);
   const { data: activeShowRaw } = useQuery({
     queryKey: ["session-show", activeSessionId],
-    queryFn: () => rpc.call("session/show", { session_id: activeSessionId! }),
+    queryFn: () => conn.client.call("session/show", { session_id: activeSessionId! }),
     enabled: Boolean(auth?.authenticated) && connectionState === "connected" && Boolean(activeSessionId),
   });
   const activeShow = (activeShowRaw ?? EMPTY_RECORD) as Record<string, unknown>;
@@ -1272,7 +1274,7 @@ export const App: React.FC = () => {
   }, [activeSessionId]);
 
   const ensureWorkspaceVisibleForSession = useCallback((sid: string) => {
-    const st = useAppStore.getState();
+    const st = conn.store.getState();
     if (!st.selectedWorkspace) return;
     const summary = sessionsByIdRef.current.get(sid);
     const ws = summary?.workspace || st.sessionWorkspaces[sid];
@@ -1323,17 +1325,17 @@ export const App: React.FC = () => {
   // Reconcile persisted standalone terminal tabs against live daemon PTYs on connect/reconnect
   useEffect(() => {
     if (!auth?.authenticated || connectionState !== "connected") return;
-    const snapshotIds = new Set(useAppStore.getState().openTerminalTabs.map((t) => t.id));
+    const snapshotIds = new Set(conn.store.getState().openTerminalTabs.map((t) => t.id));
     if (snapshotIds.size === 0) return;
     let cancelled = false;
-    void rpc
+    void conn.client
       .call("terminal/list", {})
       .then((res) => {
         if (cancelled) return;
         const list = res.terminals ?? [];
         const byId = new Map(list.map((t) => [t.terminal_id, t]));
         pruneTerminalTabs(new Set(byId.keys()), snapshotIds);
-        for (const tab of useAppStore.getState().openTerminalTabs) {
+        for (const tab of conn.store.getState().openTerminalTabs) {
           const info = byId.get(tab.id);
           if (info) {
             const nextTitle = info.title || shortShell(info.shell);
@@ -1361,11 +1363,11 @@ export const App: React.FC = () => {
         auth?.default_workspace ||
         "";
       if (!workspace) {
-        useAppStore.getState().pushToast("warn", "没有可用工作区，无法创建终端");
+        conn.store.getState().pushToast("warn", "没有可用工作区，无法创建终端");
         return;
       }
       try {
-        const info = await rpc.call("terminal/create", {
+        const info = await conn.client.call("terminal/create", {
           workspace,
           cols: 120,
           rows: 32,
@@ -1376,7 +1378,7 @@ export const App: React.FC = () => {
           workspace: info.workspace,
         });
       } catch (err) {
-        useAppStore
+        conn.store
           .getState()
           .pushToast("error", `创建终端失败: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -1387,7 +1389,7 @@ export const App: React.FC = () => {
   const handleCloseTerminalTab = useCallback(
     (terminalId: string) => {
       closeTerminalTab(terminalId);
-      void rpc.call("terminal/close", { terminal_id: terminalId }).catch(() => {});
+      void conn.client.call("terminal/close", { terminal_id: terminalId }).catch(() => {});
     },
     [closeTerminalTab],
   );
@@ -1401,17 +1403,17 @@ export const App: React.FC = () => {
   );
   const { data: activeUsageRaw } = useQuery({
     queryKey: ["session-usage", activeSessionId],
-    queryFn: () => rpc.call("session/usage", { session_id: activeSessionId! }),
+    queryFn: () => conn.client.call("session/usage", { session_id: activeSessionId! }),
     enabled: Boolean(auth?.authenticated) && connectionState === "connected" && Boolean(activeSessionId),
   });
   const { data: activeGitInfo } = useQuery({
     queryKey: ["workspace-git", activeWorkspace],
-    queryFn: () => rpc.call("workspace/git", { workspace: activeWorkspace }),
+    queryFn: () => conn.client.call("workspace/git", { workspace: activeWorkspace }),
     enabled: Boolean(auth?.authenticated) && connectionState === "connected" && Boolean(activeWorkspace),
   });
   const { data: activeGitStatus, refetch: refetchActiveGitStatus } = useQuery({
     queryKey: ["workspace-git-status", activeWorkspace],
-    queryFn: () => rpc.call("workspace/gitStatus", { workspace: activeWorkspace }),
+    queryFn: () => conn.client.call("workspace/gitStatus", { workspace: activeWorkspace }),
     enabled: Boolean(auth?.authenticated) && connectionState === "connected" && Boolean(activeWorkspace),
   });
   const [gitMenuBusy, setGitMenuBusy] = useState(false);
@@ -1421,14 +1423,14 @@ export const App: React.FC = () => {
     if (!activeSessionId || unarchiveBusy) return;
     setUnarchiveBusy(true);
     try {
-      await rpc.call("session/archive", {
+      await conn.client.call("session/archive", {
         session_id: activeSessionId,
         archived: false,
       });
       await queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      useAppStore.getState().pushToast("ok", "已取消归档");
+      conn.store.getState().pushToast("ok", "已取消归档");
     } catch (err) {
-      useAppStore
+      conn.store
         .getState()
         .pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -1441,7 +1443,7 @@ export const App: React.FC = () => {
       if (!activeWorkspace) return;
       setGitMenuBusy(true);
       try {
-        const res = await rpc.call(
+        const res = await conn.client.call(
           "workspace/gitAction",
           kind === "pull"
             ? { workspace: activeWorkspace, action: "pull", rebase: false }
@@ -1451,11 +1453,11 @@ export const App: React.FC = () => {
                 set_upstream: !activeGitStatus?.upstream,
               },
         );
-        useAppStore.getState().pushToast("ok", res.summary || `git ${kind} 成功`);
+        conn.store.getState().pushToast("ok", res.summary || `git ${kind} 成功`);
         void refetchActiveGitStatus();
         void queryClient.invalidateQueries({ queryKey: ["workspace-diff", activeWorkspace] });
       } catch (err) {
-        useAppStore
+        conn.store
           .getState()
           .pushToast("error", `git ${kind} 失败: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
@@ -1578,7 +1580,7 @@ export const App: React.FC = () => {
     if (!desktopBridge) return;
     try {
       if (window.localStorage.getItem("praxis-notify") === null) {
-        useAppStore.getState().setNotificationsEnabled(true);
+        conn.store.getState().setNotificationsEnabled(true);
       }
     } catch {
       // ignore
@@ -1609,12 +1611,12 @@ export const App: React.FC = () => {
     try {
       const res = await desktopBridge.restartGateway();
       if (!res.ok) {
-        useAppStore.getState().pushToast("error", res.error || "重启网关失败");
+        conn.store.getState().pushToast("error", res.error || "重启网关失败");
       } else {
-        useAppStore.getState().pushToast("info", "已请求重启网关");
+        conn.store.getState().pushToast("info", "已请求重启网关");
       }
     } catch (err) {
-      useAppStore
+      conn.store
         .getState()
         .pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -1632,14 +1634,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!desktopBridge) return;
     return desktopBridge.onAction((action) => {
-      const st = useAppStore.getState();
+      const st = conn.store.getState();
       const authenticated = Boolean(authRef.current?.authenticated);
       if (action.type === "gateway-status") {
         setGatewayStatus(action.status);
         if (action.status.state === "running") {
           void checkAuth();
           if (authenticated) {
-            rpc.start();
+            conn.client.start();
             void queryClient.invalidateQueries();
           }
         }
@@ -1695,16 +1697,16 @@ export const App: React.FC = () => {
           st.pushToast("warn", "没有可用工作区");
           return;
         }
-        void rpc
+        void conn.client
           .call("session/create", { workspace: ws })
           .then((created) => {
-            useAppStore.getState().selectSession(created.session_id, {
+            conn.store.getState().selectSession(created.session_id, {
               workspace: created.workspace || ws,
             });
             void queryClient.invalidateQueries({ queryKey: ["sessions"] });
           })
           .catch((err) => {
-            useAppStore
+            conn.store
               .getState()
               .pushToast(
                 "error",
@@ -1765,26 +1767,26 @@ export const App: React.FC = () => {
     const nextGen = (entry?.gen ?? 0) + 1;
     const oldSub = entry?.sub ?? null;
     btwSubsRef.current.set(sessionId, { sub: null, gen: nextGen });
-    const reqId = useAppStore.getState().sessions[sessionId]?.btw.requestId;
+    const reqId = conn.store.getState().sessions[sessionId]?.btw.requestId;
     if (oldSub) {
       await oldSub.unsubscribe().catch(() => {});
     }
     if (reqId) {
-      await rpc
+      await conn.client
         .call("session/btwCancel", { session_id: sessionId, request_id: reqId })
         .catch(() => {});
     }
     if (clearTopic) {
-      useAppStore.getState().clearBtw(sessionId);
+      conn.store.getState().clearBtw(sessionId);
     } else {
-      useAppStore.getState().failBtwRequest(sessionId, "已取消");
+      conn.store.getState().failBtwRequest(sessionId, "已取消");
     }
   }, []);
 
   const startBtwFor = useCallback(
     async (targetSid: string, targetWorkspace: string, question: string) => {
       if (!targetSid) return;
-      const store = useAppStore.getState();
+      const store = conn.store.getState();
       const prevTurns = (store.sessions[targetSid]?.btw.turns ?? []).filter(
         (t) => t.question && t.answer,
       );
@@ -1799,7 +1801,7 @@ export const App: React.FC = () => {
       store.startBtwRequest(targetSid, question, reqId);
       let finishedEarly = false;
       try {
-        const sub = await rpc.subscribe(
+        const sub = await conn.client.subscribe(
           "session/btwSubscribe",
           {
             session_id: targetSid,
@@ -1811,7 +1813,7 @@ export const App: React.FC = () => {
           (notif) => {
             const curEntry = btwSubsRef.current.get(targetSid);
             if (!curEntry || curEntry.gen !== gen) return;
-            const st = useAppStore.getState();
+            const st = conn.store.getState();
             const finishSub = () => {
               finishedEarly = true;
               const s = curEntry.sub;
@@ -1841,7 +1843,7 @@ export const App: React.FC = () => {
       } catch (err) {
         const curEntry = btwSubsRef.current.get(targetSid);
         if (curEntry && curEntry.gen === gen) {
-          useAppStore
+          conn.store
             .getState()
             .failBtwRequest(targetSid, err instanceof Error ? err.message : String(err));
         }
@@ -1887,9 +1889,9 @@ export const App: React.FC = () => {
           }
           return Promise.all(tasks);
         },
-        onJumpToSeq: (targetSid, seq) => void syncRef.current?.jumpToSeq(targetSid, seq),
+        onJumpToSeq: (targetSid, seq) => void conn.sync.jumpToSeq(targetSid, seq),
       }).catch((err) => {
-        useAppStore
+        conn.store
           .getState()
           .pushToast("error", err instanceof Error ? err.message : String(err));
       });
@@ -1944,7 +1946,7 @@ export const App: React.FC = () => {
   const pickSecondarySessionId = useCallback(
     (preferredId?: string): string | undefined => {
       if (preferredId) return preferredId;
-      const st = useAppStore.getState();
+      const st = conn.store.getState();
       const currentActive = st.activeSessionId;
       const otherTab = st.openTabs.find((id) => id !== currentActive);
       if (otherTab) return otherTab;
@@ -2001,7 +2003,7 @@ export const App: React.FC = () => {
       const detail = (
         e as CustomEvent<{ sessionId?: string; workspace?: string } | undefined>
       ).detail;
-      const st = useAppStore.getState();
+      const st = conn.store.getState();
       const targetSid = detail?.sessionId || st.activeSessionId;
       if (!targetSid) {
         st.pushToast("warn", "请先选择一个会话再发起交接");
@@ -2027,11 +2029,11 @@ export const App: React.FC = () => {
         setSendImState({ open: true, title: detail.title, text: detail.text });
         return;
       }
-      const sid = useAppStore.getState().activeSessionId;
+      const sid = conn.store.getState().activeSessionId;
       let fallbackTitle = detail?.title;
       let fallbackText = "";
       if (sid) {
-        const events = useAppStore.getState().sessions[sid]?.events ?? [];
+        const events = conn.store.getState().sessions[sid]?.events ?? [];
         for (let i = events.length - 1; i >= 0; i -= 1) {
           const ev = events[i];
           const p = (ev.payload ?? {}) as Record<string, unknown>;
@@ -2048,7 +2050,7 @@ export const App: React.FC = () => {
       const detail = (
         e as CustomEvent<{ turnId?: string; sessionId?: string; workspace?: string } | undefined>
       ).detail;
-      const st = useAppStore.getState();
+      const st = conn.store.getState();
       const targetSessionId = detail?.sessionId || st.activeSessionId || undefined;
       if (detail?.sessionId && detail.sessionId !== st.activeSessionId) {
         const targetWorkspace =
@@ -2070,7 +2072,7 @@ export const App: React.FC = () => {
     };
     const onToggleSplit = (e: Event) => {
       const detail = (e as CustomEvent<Partial<SplitSecondaryState> | undefined>).detail;
-      const st = useAppStore.getState();
+      const st = conn.store.getState();
       if (detail?.kind) {
         const nextKind = detail.kind;
         const nextTargetId =
@@ -2115,13 +2117,13 @@ export const App: React.FC = () => {
           nonce: nextNonce,
         });
       }
-      useAppStore.getState().openRightTab("browser");
+      conn.store.getState().openRightTab("browser");
     };
     const onTriggerDigest = (e: Event) => {
       const detail = (
         e as CustomEvent<{ sessionId?: string; workspace?: string } | undefined>
       ).detail;
-      const st = useAppStore.getState();
+      const st = conn.store.getState();
       const targetSid = detail?.sessionId || st.activeSessionId;
       st.openRightTab("memory");
       if (!targetSid) {
@@ -2191,18 +2193,18 @@ export const App: React.FC = () => {
   const handleSpawnWithProfile = useCallback(
     async (profile: SavedAgentProfile) => {
       if (profile.backend === "acp" && !profile.acpProfile?.trim()) {
-        useAppStore
+        conn.store
           .getState()
           .pushToast("warn", `角色「${profile.name}」未配置 ACP Profile，请删除后重新选择`);
         return;
       }
       const ws = activeWorkspace || selectedWorkspace || auth?.default_workspace || "";
       if (!ws) {
-        useAppStore.getState().pushToast("warn", "没有可用工作区");
+        conn.store.getState().pushToast("warn", "没有可用工作区");
         return;
       }
       try {
-        const created = await rpc.call(
+        const created = await conn.client.call(
           "session/create",
           profile.backend === "acp" && profile.acpProfile
             ? {
@@ -2218,7 +2220,7 @@ export const App: React.FC = () => {
               },
         );
         if (profile.backend === "native" && profile.mode) {
-          await rpc
+          await conn.client
             .call("control/apply", {
               session_id: created.session_id,
               workspace: created.workspace || ws,
@@ -2227,7 +2229,7 @@ export const App: React.FC = () => {
             .catch(() => {});
         }
         if (profile.systemHint?.trim()) {
-          useAppStore
+          conn.store
             .getState()
             .setDraftText(created.session_id, `${profile.systemHint.trim()}\n\n`);
         }
@@ -2237,9 +2239,9 @@ export const App: React.FC = () => {
           setRightDrawerOpen(false);
         }
         void queryClient.invalidateQueries({ queryKey: ["sessions"] });
-        useAppStore.getState().pushToast("ok", `已按角色「${profile.name}」创建新会话`);
+        conn.store.getState().pushToast("ok", `已按角色「${profile.name}」创建新会话`);
       } catch (err) {
-        useAppStore
+        conn.store
           .getState()
           .pushToast("error", `创建失败: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -2260,7 +2262,7 @@ export const App: React.FC = () => {
       await logout();
       setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
     } catch (err) {
-      useAppStore
+      conn.store
         .getState()
         .pushToast("error", `退出登录失败: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -2268,7 +2270,7 @@ export const App: React.FC = () => {
 
   const { data: promptSkillsData } = useQuery({
     queryKey: ["skills-list", activeWorkspace],
-    queryFn: () => rpc.call("skills/list", { workspace: activeWorkspace || undefined }),
+    queryFn: () => conn.client.call("skills/list", { workspace: activeWorkspace || undefined }),
     enabled:
       promptAppsOpen &&
       Boolean(auth?.authenticated) &&
@@ -2292,7 +2294,7 @@ export const App: React.FC = () => {
       promptText: string,
       opts?: { model?: string; mode?: string; autoSend?: boolean },
     ) => {
-      const st = useAppStore.getState();
+      const st = conn.store.getState();
       const sid = st.activeSessionId;
       if (!sid) {
         st.pushToast("warn", "请先选择一个会话");
@@ -2309,14 +2311,14 @@ export const App: React.FC = () => {
       if (opts?.mode || opts?.model) {
         try {
           if (opts.mode) {
-            await rpc.call("control/apply", {
+            await conn.client.call("control/apply", {
               session_id: sid,
               workspace: ws,
               control: { set_mode: opts.mode as Mode },
             });
           }
           if (opts.model) {
-            await rpc.call("control/apply", {
+            await conn.client.call("control/apply", {
               session_id: sid,
               workspace: ws,
               control: { set_model: opts.model },
@@ -2337,9 +2339,9 @@ export const App: React.FC = () => {
 
       if (opts?.autoSend) {
         try {
-          const isBusy = Boolean(useAppStore.getState().sessions[sid]?.busy);
+          const isBusy = Boolean(conn.store.getState().sessions[sid]?.busy);
           if (isBusy) {
-            await rpc.call("inbox/queue", {
+            await conn.client.call("inbox/queue", {
               session_id: sid,
               workspace: ws,
               text: promptText,
@@ -2347,7 +2349,7 @@ export const App: React.FC = () => {
             });
             st.pushToast("ok", "已加入当前会话发送队列");
           } else {
-            await rpc.call("turn/start", {
+            await conn.client.call("turn/start", {
               workspace: ws,
               session_id: sid,
               turn: { message: promptText },
@@ -2367,7 +2369,7 @@ export const App: React.FC = () => {
   const visibleChatId = useAppStore(selectVisibleChatId);
   useEffect(() => {
     if (!visibleChatId || connectionState !== "connected") return;
-    const markRead = () => syncRef.current?.markVisibleRead(visibleChatId);
+    const markRead = () => conn.sync.markVisibleRead(visibleChatId);
     markRead();
     document.addEventListener("visibilitychange", markRead);
     return () => document.removeEventListener("visibilitychange", markRead);
@@ -2572,7 +2574,7 @@ export const App: React.FC = () => {
         {desktopTitleBar}
         <BotsView
           chats={sessionsData?.sessions ?? []}
-          onJump={(sid, seq) => void syncRef.current?.jumpWithinSession(sid, seq)}
+          onJump={(sid, seq) => void conn.sync.jumpWithinSession(sid, seq)}
           bots={bots}
           active={active}
           workspace={activeWorkspace}
@@ -2583,11 +2585,11 @@ export const App: React.FC = () => {
               sessionId={active.session_id}
               fallbackWorkspace={active.workspace}
               summary={active}
-              onLoadOlder={(sid) => void syncRef.current?.loadOlderPage(sid)}
-              onReloadLatest={(sid) => void syncRef.current?.reloadLatestPage(sid)}
+              onLoadOlder={(sid) => void conn.sync.loadOlderPage(sid)}
+              onReloadLatest={(sid) => void conn.sync.reloadLatestPage(sid)}
               onStartBtw={(sid, ws, q) => void startBtwFor(sid, ws, q)}
               onCancelBtw={(sid, clear) => void cancelBtwFor(sid, clear)}
-              onJumpToSeq={(sid, seq) => void syncRef.current?.jumpWithinSession(sid, seq)}
+              onJumpToSeq={(sid, seq) => void conn.sync.jumpWithinSession(sid, seq)}
             />
           )}
         </BotsView>
@@ -2927,7 +2929,7 @@ export const App: React.FC = () => {
                         workspace: info.workspace,
                       });
                       if (!replaced) {
-                        void rpc.call("terminal/close", { terminal_id: info.terminal_id }).catch(() => {});
+                        void conn.client.call("terminal/close", { terminal_id: info.terminal_id }).catch(() => {});
                       }
                     }}
                   />
@@ -3522,8 +3524,8 @@ export const App: React.FC = () => {
                       isPrimary
                       isAcp={isActiveAcp}
                       onStartBtw={(q) => void startBtw(q)}
-                      onLoadOlder={() => void syncRef.current?.loadOlderPage(activeSessionId)}
-                      onReloadLatest={() => void syncRef.current?.reloadLatestPage(activeSessionId)}
+                      onLoadOlder={() => void conn.sync.loadOlderPage(activeSessionId)}
+                      onReloadLatest={() => void conn.sync.reloadLatestPage(activeSessionId)}
                     />
                     <BtwDrawer
                       key={`btw-${activeSessionId}`}
@@ -3545,7 +3547,7 @@ export const App: React.FC = () => {
                       activeShow={activeShow as Record<string, unknown> | null}
                       activeUsage={activeUsage as Record<string, unknown> | null}
                       onStartBtw={(q) => void startBtw(q)}
-                      onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
+                      onJumpToSeq={(sid, seq) => void conn.sync.jumpToSeq(sid, seq)}
                       onRefreshSession={() =>
                         Promise.all([
                           queryClient.invalidateQueries({ queryKey: ["sessions"] }),
@@ -3617,11 +3619,11 @@ export const App: React.FC = () => {
                       sessionId={secSid}
                       fallbackWorkspace={activeWorkspace}
                       summary={sessionsById.get(secSid)}
-                      onLoadOlder={(sid) => void syncRef.current?.loadOlderPage(sid)}
-                      onReloadLatest={(sid) => void syncRef.current?.reloadLatestPage(sid)}
+                      onLoadOlder={(sid) => void conn.sync.loadOlderPage(sid)}
+                      onReloadLatest={(sid) => void conn.sync.reloadLatestPage(sid)}
                       onStartBtw={(sid, ws, q) => void startBtwFor(sid, ws, q)}
                       onCancelBtw={(sid, clear) => void cancelBtwFor(sid, clear)}
-                      onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
+                      onJumpToSeq={(sid, seq) => void conn.sync.jumpToSeq(sid, seq)}
                     />
                   );
                 })()}
@@ -4054,7 +4056,7 @@ export const App: React.FC = () => {
                       onDigestTriggered={() => setDigestTriggerSeq(0)}
                       onOpenFile={(path) => {
                         if (memoryWorkspace) {
-                          useAppStore.getState().openWorkspaceFile({
+                          conn.store.getState().openWorkspaceFile({
                             workspace: memoryWorkspace,
                             path,
                             mode: "preview",
@@ -4114,7 +4116,7 @@ export const App: React.FC = () => {
                     <TraceDrawerHost
                       sessionId={activeSessionId}
                       usage={activeUsage}
-                      onJumpToSeq={(seq) => void syncRef.current?.jumpToSeq(activeSessionId, seq)}
+                      onJumpToSeq={(seq) => void conn.sync.jumpToSeq(activeSessionId, seq)}
                     />
                   ) : (
                     <WebHandoffPanel
@@ -4134,7 +4136,7 @@ export const App: React.FC = () => {
       {activeModal !== null && (
         <Suspense fallback={null}>
           <Modals
-            onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
+            onJumpToSeq={(sid, seq) => void conn.sync.jumpToSeq(sid, seq)}
             onRunSlashCommand={runSlashFromPalette}
           />
         </Suspense>
@@ -4148,7 +4150,7 @@ export const App: React.FC = () => {
             availableSkills={availablePromptSkills}
             onRun={(promptText, opts) => void handleRunPromptApp(promptText, opts)}
             onInsert={(promptText) => {
-              const st = useAppStore.getState();
+              const st = conn.store.getState();
               if (!st.activeSessionId) {
                 st.pushToast("warn", "请先选择一个会话");
                 return;
@@ -4220,7 +4222,7 @@ export const App: React.FC = () => {
             initialMode={advisorState.mode}
             initialPrompt={advisorState.prompt}
             onInsertToDraft={(text) => {
-              const st = useAppStore.getState();
+              const st = conn.store.getState();
               if (!st.activeSessionId) {
                 st.pushToast("warn", "请先选择一个会话");
                 return;
@@ -4331,12 +4333,12 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => {
-                      useAppStore.getState().pinApp({
+                      conn.store.getState().pinApp({
                         title: portPreview.label || portPreview.url,
                         kind: "port",
                         url: portPreview.url,
                       });
-                      useAppStore.getState().pushToast("ok", "已固定到微应用");
+                      conn.store.getState().pushToast("ok", "已固定到微应用");
                     }}
                     className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
                     style={{ borderColor: "var(--border-default)" }}

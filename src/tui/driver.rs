@@ -22,17 +22,18 @@ use crate::{
             AgentProfileInfo, AgentsProfilesParams, AgentsProfilesResult, ArtifactReadResult,
             ArtifactsReadParams, AuthStatusParams, AuthStatusResult, ConfigShowParams,
             ControlApplyParams, ControlApplyResult, DaemonStatusResult, DecisionAnswerParams,
-            DecisionAnswerResult, DoctorRunParams, ExternalImportResult, ExternalListResult,
-            ExternalMessage, ExternalReadResult, ForumFavoriteParams, ForumFavoriteResult,
-            ForumGetParams, ForumGetResult, ForumListParams, ForumListResult, ForwardedPortInfo,
-            GoalBlockInfo, HandoffFormat, HandoffResult, ImageInput, InboxDismissParams,
-            InboxDismissResult, InboxQueueParams, InboxQueueResult, InboxRedirectParams,
-            InboxRedirectResult, InboxSteerParams, InboxSteerResult, JobsGetParams, JobsListParams,
-            JobsListResult, JobsStopParams, MemoryCreateParams, MemoryDeleteResult,
-            MemoryDigestParams, MemoryDigestResult, MemoryIdParams, MemoryInfo, MemoryListParams,
-            MemoryListResult, MemorySearchParams, MemorySearchResult, MemorySetSettingsParams,
-            MemorySettingsInfo, MemoryUpdateParams, ModelsListParams, PortsForwardParams,
-            PortsIdParams, PortsListParams, PortsListResult, QuotaSnapshot, ScheduleAddParams,
+            DecisionAnswerResult, DecisionGetParams, DecisionGetResult, DoctorRunParams,
+            ExternalImportResult, ExternalListResult, ExternalMessage, ExternalReadResult,
+            ForumFavoriteParams, ForumFavoriteResult, ForumGetParams, ForumGetResult,
+            ForumListParams, ForumListResult, ForwardedPortInfo, GoalBlockInfo, HandoffFormat,
+            HandoffResult, ImageInput, InboxDismissParams, InboxDismissResult, InboxQueueParams,
+            InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
+            InboxSteerResult, JobsGetParams, JobsListParams, JobsListResult, JobsStopParams,
+            MemoryCreateParams, MemoryDeleteResult, MemoryDigestParams, MemoryDigestResult,
+            MemoryIdParams, MemoryInfo, MemoryListParams, MemoryListResult, MemorySearchParams,
+            MemorySearchResult, MemorySetSettingsParams, MemorySettingsInfo, MemoryUpdateParams,
+            ModelsListParams, PortsForwardParams, PortsIdParams, PortsListParams, PortsListResult,
+            QuotaSnapshot, ScheduleAddParams, ScheduleCancelWaitParams, ScheduleCancelWaitResult,
             ScheduleInfo, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
             ScheduleRunsParams, ScheduleRunsResult, SessionArchiveParams, SessionArchiveResult,
             SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwNotification,
@@ -41,16 +42,17 @@ use crate::{
             SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
             SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
             SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
-            SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
-            SessionsListParams, SessionsListResult, TerminalCloseParams, TerminalCreateParams,
-            TerminalInfo, TerminalListParams, TerminalListResult, TerminalOutputNotification,
-            TerminalResizeParams, TerminalSubscribeParams, TerminalWriteParams, TrustStatusKind,
-            TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
-            WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
-            WorkspaceConfigParams, WorkspaceCreateParams, WorkspaceCreateResult,
-            WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
-            WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
-            WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            SessionReviewParams, SessionRunState, SessionSummary, SessionWatchesParams,
+            SessionWatchesResult, SessionsListParams, SessionsListResult, TerminalCloseParams,
+            TerminalCreateParams, TerminalInfo, TerminalListParams, TerminalListResult,
+            TerminalOutputNotification, TerminalResizeParams, TerminalSubscribeParams,
+            TerminalWriteParams, TrustStatusKind, TurnCancelParams, TurnCancelResult,
+            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
+            WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceCreateParams,
+            WorkspaceCreateResult, WorkspaceDiffParams, WorkspaceDiffResult,
+            WorkspaceFileReadParams, WorkspaceFileReadResult, WorkspaceFileWriteParams,
+            WorkspaceFileWriteResult, WorkspaceGitResult, WorkspaceTrustParams,
+            WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -140,6 +142,14 @@ enum DeltaKind {
     ToolCall,
 }
 
+/// What the answer worker learned from `decision/answer` and `decision/get`.
+enum AnswerOutcome {
+    Answered,
+    Moot,
+    Reconciled { session: String, payload: Value },
+    Unconfirmed,
+}
+
 enum Msg {
     /// An image file of the full-screen timeline; empty when it could not be had.
     Image(String, Option<image::DynamicImage>),
@@ -181,6 +191,10 @@ enum Msg {
         std::result::Result<(String, bool, Option<Vec<SessionSummary>>), String>,
     ),
     Moot(String),
+    Reconciled {
+        session: String,
+        payload: Value,
+    },
     Reply(u64, Reply, std::result::Result<Value, String>),
     Dismissed {
         tab: u64,
@@ -276,6 +290,11 @@ enum Msg {
     ),
     ScheduleAdded(u64, std::result::Result<String, String>, Option<String>),
     ScheduleRemoved(u64, String, std::result::Result<(), String>),
+    ScheduleWaitCancelled(
+        u64,
+        String,
+        std::result::Result<ScheduleCancelWaitResult, String>,
+    ),
     #[cfg(feature = "local")]
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
     ForkDone {
@@ -1727,6 +1746,10 @@ impl Driver {
                 self.app.moot(&decision);
                 Vec::new()
             }
+            Msg::Reconciled { session, payload } => {
+                self.app.reconciled(&session, &payload);
+                Vec::new()
+            }
             Msg::Ended(tab, generation, error, restore) => {
                 self.app.ended(tab, generation, error, restore);
                 Vec::new()
@@ -2296,6 +2319,14 @@ impl Driver {
                 if let Some(tab) = self.app.find(tab) {
                     match result {
                         Ok((plans, runs)) if plans.is_empty() && runs.items.is_empty() => {
+                            let stale = matches!(
+                                tab.popups.last(),
+                                Some(Popup::Picker(picker))
+                                    if picker.kind == PickerKind::Schedules
+                            );
+                            if stale {
+                                tab.popups.pop();
+                            }
                             tab.notice("无定时任务")
                         }
                         Ok((plans, runs)) => {
@@ -2311,7 +2342,9 @@ impl Driver {
                                         &row.prompt,
                                     );
                                     item.group = Some(
-                                        if row.created_by.as_deref() == Some("quota-park") {
+                                        if row.purpose
+                                            == crate::schedule::SchedulePurpose::QuotaPark
+                                        {
                                             "限流恢复"
                                         } else {
                                             "下次触发"
@@ -2340,6 +2373,15 @@ impl Driver {
                     tab.schedule_removed(&id, result);
                 }
                 Vec::new()
+            }
+            Msg::ScheduleWaitCancelled(tab_id, id, result) => {
+                let mut effects = Vec::new();
+                if let Some(tab) = self.app.find(tab_id)
+                    && let Some(session) = tab.schedule_wait_cancelled(&id, result)
+                {
+                    effects.push((tab_id, Effect::Schedules(session)));
+                }
+                effects
             }
             #[cfg(feature = "local")]
             Msg::ProvidersDone(result) => {
@@ -3344,11 +3386,12 @@ impl Driver {
                 tokio::spawn(async move {
                     let res = async {
                         let client = rpc_connect(&target, client).await?;
-                        match client
+                        let mut missing = false;
+                        let answer = client
                             .request::<_, DecisionAnswerResult>(
                                 "decision/answer",
                                 DecisionAnswerParams {
-                                    session_id: session,
+                                    session_id: session.clone(),
                                     decision_id: decision.clone(),
                                     accepted,
                                     remember,
@@ -3356,25 +3399,66 @@ impl Driver {
                                     origin: None,
                                 },
                             )
-                            .await
-                        {
-                            Ok(r) => Ok(r.resolved),
+                            .await;
+                        match answer {
+                            Ok(r) if r.resolved => return Ok(AnswerOutcome::Answered),
+                            Ok(_) => {}
                             Err(RpcClientError::Call(obj))
-                                if obj.data().is_some_and(|d| {
-                                    let raw = d.get();
-                                    raw.contains("already_resolved") || raw.contains("not_found")
-                                }) =>
+                                if obj
+                                    .data()
+                                    .is_some_and(|d| d.get().contains("already_resolved")) => {}
+                            Err(RpcClientError::Call(obj))
+                                if obj.data().is_some_and(|d| d.get().contains("not_found")) =>
                             {
-                                Ok(false)
+                                missing = true;
                             }
-                            Err(err) => Err(rpc_error(err).to_string()),
+                            Err(err) => return Err(rpc_error(err).to_string()),
                         }
+                        // The answer may have been committed before this reply was
+                        // lost, or another terminal may have answered first. Ask the
+                        // host what it recorded; never resend `decision/answer`.
+                        let record = client
+                            .request::<_, DecisionGetResult>(
+                                "decision/get",
+                                DecisionGetParams {
+                                    session_id: session.clone(),
+                                    decision_id: decision.clone(),
+                                    origin: None,
+                                },
+                            )
+                            .await;
+                        let payload = match record {
+                            Ok(result) => result.resolution,
+                            Err(_) if missing => return Ok(AnswerOutcome::Moot),
+                            Err(err) => return Err(rpc_error(err).to_string()),
+                        };
+                        let Some(payload) = payload.filter(|value| {
+                            value.get("accepted").and_then(Value::as_bool).is_some()
+                                && value.get("decision_id").and_then(Value::as_str)
+                                    == Some(decision.as_str())
+                        }) else {
+                            return Ok(if missing {
+                                AnswerOutcome::Moot
+                            } else {
+                                AnswerOutcome::Unconfirmed
+                            });
+                        };
+                        Ok(AnswerOutcome::Reconciled { session, payload })
                     }
                     .await;
                     match res {
-                        Ok(true) => {}
-                        Ok(false) => {
+                        Ok(AnswerOutcome::Answered) => {}
+                        Ok(AnswerOutcome::Moot) => {
                             let _ = tx.send(Msg::Moot(decision));
+                        }
+                        Ok(AnswerOutcome::Reconciled { session, payload }) => {
+                            let _ = tx.send(Msg::Reconciled { session, payload });
+                        }
+                        Ok(AnswerOutcome::Unconfirmed) => {
+                            let _ = tx.send(Msg::AnswerFailed(
+                                decision,
+                                "回复未确认，请连接原主机核对决定记录".into(),
+                            ));
                         }
                         Err(error) => {
                             let _ = tx.send(Msg::AnswerFailed(decision, error));
@@ -3526,6 +3610,16 @@ impl Driver {
                     }
                 });
             }
+            Effect::Review {
+                session,
+                turn,
+                note,
+            } => {
+                tokio::spawn(async move {
+                    let result = run_review(&target, client, &cfg, &session, &turn, &note).await;
+                    let _ = tx.send(Msg::QueryDone(tab, result));
+                });
+            }
             Effect::Schedules(session) => {
                 tokio::spawn(async move {
                     let result = async {
@@ -3537,6 +3631,7 @@ impl Driver {
                                     session_id: Some(session.clone()),
                                     caller: None,
                                     origin: None,
+                                    include_system: Some(true),
                                 },
                             )
                             .await
@@ -3577,6 +3672,7 @@ impl Driver {
                                     spec,
                                     caller: None,
                                     origin: None,
+                                    client_msg_id: None,
                                 },
                             )
                             .await
@@ -3601,6 +3697,7 @@ impl Driver {
                                 "schedule/remove",
                                 ScheduleRemoveParams {
                                     id: id_sent,
+                                    version: None,
                                     caller: None,
                                     origin: None,
                                 },
@@ -3611,6 +3708,26 @@ impl Driver {
                     }
                     .await;
                     let _ = tx.send(Msg::ScheduleRemoved(tab, id, res));
+                });
+            }
+            Effect::ScheduleCancelWait { session, id } => {
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = rpc_connect(&target, client).await?;
+                        client
+                            .request::<_, ScheduleCancelWaitResult>(
+                                "schedule/cancelWait",
+                                ScheduleCancelWaitParams {
+                                    session_id: session,
+                                    caller: None,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())
+                    }
+                    .await;
+                    let _ = tx.send(Msg::ScheduleWaitCancelled(tab, id, res));
                 });
             }
             Effect::Sessions => {
@@ -5713,6 +5830,61 @@ async fn apply_control(
     Ok((op, res.report, created))
 }
 
+async fn run_review(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
+    cfg: &WorkerConfig,
+    session: &str,
+    turn: &str,
+    note: &str,
+) -> std::result::Result<String, String> {
+    use crate::rpc::types::{SessionDiffParams, TurnRange};
+    let client = rpc_connect(target, existing).await?;
+    let ws = cfg.workspace.to_string_lossy().into_owned();
+    let cfg_file = cfg_path(cfg);
+    let diff: Value = client
+        .request(
+            "session/diff",
+            SessionDiffParams {
+                scope: SessionIdParams {
+                    session_id: session.to_owned(),
+                    workspace: Some(ws),
+                    config: cfg_file,
+                    origin: None,
+                },
+                range: TurnRange {
+                    from_turn: turn.to_owned(),
+                    to_turn: None,
+                    path: None,
+                },
+            },
+        )
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+    if diff["complete"] != true {
+        return Err("回合差异证据不完整，无法记录审阅".into());
+    }
+    let version = diff["review_version"]
+        .as_i64()
+        .ok_or("该回合没有可审阅的工作区改动")?;
+    let result: Value = client
+        .request(
+            "session/review",
+            SessionReviewParams {
+                session_id: session.to_owned(),
+                turn_id: turn.to_owned(),
+                version,
+                note: note.trim().to_owned(),
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+    let seq = result["seq"].as_i64().unwrap_or_default();
+    let short: String = turn.chars().take(10).collect();
+    Ok(format!("已记录回合审阅 · {short} · #{seq}"))
+}
+
 async fn run_query(
     target: &RpcTarget,
     existing: Option<Arc<RpcClient>>,
@@ -5871,6 +6043,15 @@ async fn run_query(
                     f["diff"].as_str().unwrap_or("二进制或差异过长")
                 ));
             }
+            if let Some(version) = v["review_version"].as_i64() {
+                out.push_str(&format!("审阅版本 {version}\n"));
+            }
+            for review in v["reviews"].as_array().into_iter().flatten() {
+                let note = review["note"].as_str().unwrap_or_default();
+                if !note.is_empty() {
+                    out.push_str(&format!("审阅: {note}\n"));
+                }
+            }
             Ok(out)
         }
         Query::Recap(_) | Query::Compactions => {
@@ -5947,6 +6128,9 @@ async fn run_query(
                 )
                 .await
                 .map_err(|e| rpc_error(e).to_string())?;
+            if let Some(error) = val["error"].as_str().filter(|error| !error.is_empty()) {
+                return Err(error.to_owned());
+            }
             Ok(rpc_format::config_summary(&val))
         }
         Query::Skills => {

@@ -1,5 +1,5 @@
 [workspace]
-members = ["relay"]
+members = ["relay", "crates/praxis-client"]
 resolver = "3"
 
 [package]
@@ -52,6 +52,7 @@ local = [
 ]
 
 [dependencies]
+praxis-client = { path = "crates/praxis-client", features = ["clap"] }
 serde_json = "1"
 tower = { version = "0.5", features = ["util"], optional = true }
 tracing = "0.1"
@@ -140,6 +141,9 @@ signal-hook = "0.4"
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = { version = "0.4.8", optional = true }
 seccompiler = { version = "0.5.0", optional = true }
+
+[build-dependencies]
+sha2 = "0.11.3"
 
 [dev-dependencies]
 agent-client-protocol = { version = "5.10.0", features = ["process"] }

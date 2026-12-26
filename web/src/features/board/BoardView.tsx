@@ -12,7 +12,8 @@ import {
   Square,
   Tag,
 } from "lucide-react";
-import { rpc, newClientMsgId } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
+import { newClientMsgId } from "../../rpc/client";
 import type { SessionSummary } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 

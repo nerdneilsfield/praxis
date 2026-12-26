@@ -1,10 +1,17 @@
-import { rpc, type RpcSocket } from "../rpc/client";
+import type { RpcSocket } from "../rpc/client";
+import { openConnection, prefixedStorage } from "../rpc/connection";
 import { AccessDenied, HostAuthenticationError, connect, type Host } from "./transport";
+import { RelayHttp } from "./http";
 
-const pending = new Map<string, MessagePort>();
-
-export function relaySocket(host: Host, invite: string | undefined, denied: (message: string) => void): RpcSocket {
+export function relaySocket(
+  host: Host,
+  invite: string | undefined,
+  denied: (message: string) => void,
+  onHttp?: (http: RelayHttp) => void,
+): RpcSocket {
   const controller = new AbortController();
+  const http = new RelayHttp(close);
+  onHttp?.(http);
   let send: (frame: string) => void;
   const socket: RpcSocket = {
     readyState: WebSocket.CONNECTING,
@@ -15,8 +22,7 @@ export function relaySocket(host: Host, invite: string | undefined, denied: (mes
     close() { controller.abort(); },
   };
   controller.signal.addEventListener("abort", () => {
-    for (const port of pending.values()) port.postMessage({ error: "主机已断开" });
-    pending.clear();
+    http.disconnect();
   });
   function close(reason: Error) {
     switch (controller.signal.aborted) {
@@ -35,8 +41,7 @@ export function relaySocket(host: Host, invite: string | undefined, denied: (mes
     const frame = JSON.parse(data);
     switch (typeof frame.http) {
       case "string":
-        pending.get(frame.http)?.postMessage(frame);
-        (frame.done || frame.error) && pending.delete(frame.http);
+        http.receive(frame);
         break;
       default: socket.onmessage?.({ data });
     }
@@ -52,26 +57,32 @@ export function relaySocket(host: Host, invite: string | undefined, denied: (mes
 }
 
 export async function openWorkspace(host: Host, denied: (message: string) => void) {
+  let http: RelayHttp;
   const prefix = `praxis:${host.alias}:`;
   const storage = window.localStorage;
+  const { client } = openConnection({
+    key: host.alias,
+    storage: prefixedStorage(storage, prefix),
+    socketFactory: () => relaySocket(host, undefined, (message) => {
+      client.stop();
+      denied(message);
+    }, (connection) => { http = connection; }),
+  });
   Object.defineProperty(window, "localStorage", { value: {
     getItem: (key: string) => storage.getItem(prefix + key),
     setItem: (key: string, value: string) => storage.setItem(prefix + key, value),
     removeItem: (key: string) => storage.removeItem(prefix + key),
   }});
-  rpc.socketFactory = () => relaySocket(host, undefined, (message) => {
-    rpc.stop();
-    denied(message);
-  });
   navigator.serviceWorker.addEventListener("message", async ({ data, ports }) => {
     const [port] = ports;
     try {
-      await rpc.ensureConnected();
-      pending.set(data.id, port);
-      rpc.sendHttp(data);
+      // An active worker can outlive a page upgrade and never answer ready.
+      if ("body" in data) throw new Error("中继已更新，请关闭所有中继标签页后重新打开。");
+      await client.ensureConnected();
+      http.start(data, port, (frame) => client.sendHttp(frame));
     } catch (error) {
-      pending.delete(data.id);
       port.postMessage({ error: String(error) });
+      port.close();
     }
   });
   await navigator.serviceWorker.register("/relay-worker.js", { scope: "/" });
@@ -80,5 +91,5 @@ export async function openWorkspace(host: Host, denied: (message: string) => voi
     navigator.serviceWorker.controller ? resolve() :
       navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), { once: true });
   });
-  await rpc.ensureConnected();
+  await client.ensureConnected();
 }

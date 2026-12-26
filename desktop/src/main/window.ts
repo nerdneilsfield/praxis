@@ -20,6 +20,7 @@ import type {
   HubConnectResult,
   HubErrorBanner,
 } from "../shared/types";
+import { desktopPlatformChrome } from "../shared/capabilities";
 import { resolveBinary } from "./binary";
 import { EmbeddedBrowserController } from "./browserView";
 import type { ParsedDeepLink } from "./deeplink";
@@ -324,7 +325,7 @@ function isTruthyQueryFlag(raw: string | null): boolean {
 }
 
 function isOverlayPlatform(): boolean {
-  return process.platform === "win32" || process.platform === "linux";
+  return desktopPlatformChrome(process.platform).titleBarOverlay;
 }
 
 function resolveWindowThemeColors(): {
@@ -390,8 +391,6 @@ function encodeProfileMeta(profile: ConnectionProfile): string {
       name: profile.name,
       kind: profile.kind,
       sshHost: profile.sshHost,
-      titleBarInset: process.platform === "darwin",
-      titleBarOverlay: isOverlayPlatform(),
     }),
     "utf8",
   ).toString("base64url");

@@ -45,7 +45,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import type {
   McpTool,
   ForumPostSummary,
@@ -69,7 +69,7 @@ import {
 import { collectBusyOrWaitingSessionIds, workspaceDotColor } from "../../components/TabBar";
 import { SLASH_COMMANDS } from "../chat/slashCommands";
 import { copyText } from "@/utils/clipboard";
-import { DaemonStatusView, TimeoutSettings } from "./DaemonStatusView";
+import { ConfigSettings, DaemonStatusView, TimeoutSettings } from "./DaemonStatusView";
 
 type AuthActionRpc = {
   call: (
@@ -2287,6 +2287,7 @@ export const Modals: React.FC<{
 
           {statusTab === "config" && (
             <div className="max-h-[58dvh] overflow-auto">
+              <ConfigSettings config={configData} />
               <TimeoutSettings config={configData} />
               <pre
                 className="mono m-0 whitespace-pre-wrap rounded border p-3 text-[11px] leading-relaxed"

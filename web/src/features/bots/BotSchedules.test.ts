@@ -61,3 +61,43 @@ test("全局 Bot 也拒绝混入的其他会话任务，即使是创建者也不
   await expect(api.remove(other)).rejects.toThrow("归属");
   expect(call).toHaveBeenCalledTimes(3);
 });
+
+test("系统 quota-park 不进入普通计划列表，也不能经普通移除删除", async () => {
+  const park = {
+    ...task,
+    id: "park-a",
+    purpose: "quota_park",
+    created_by: "quota-park",
+    version: 3,
+  };
+  const call = mock(async (method: string): Promise<any> => {
+    if (method === "schedule/list") return { schedules: [task, park] };
+    throw new Error("unexpected RPC");
+  });
+  const api = botSchedulesApi({ call }, bot)!;
+  const rows = await api.list();
+  expect(rows.map((row) => row.id)).toEqual(["task-a"]);
+  await expect(api.remove(park as unknown as ScheduleInfo)).rejects.toThrow("限流恢复");
+  expect(call).toHaveBeenCalledTimes(1);
+});
+
+test("更新与移除携带版本号，过期版本由服务端冲突校验", async () => {
+  const row = { ...task, version: 7 } as ScheduleInfo;
+  const call = mock(async (method: string): Promise<any> =>
+    method === "schedule/update" ? { ...row, version: 8, prompt: "新指令" } : {},
+  );
+  const api = botSchedulesApi({ call }, bot)!;
+  await api.update(row, { prompt: " 新指令 " });
+  expect(call).toHaveBeenLastCalledWith("schedule/update", {
+    caller: "bot-a",
+    id: "task-a",
+    version: 7,
+    prompt: "新指令",
+  });
+  await api.remove(row);
+  expect(call).toHaveBeenLastCalledWith("schedule/remove", {
+    id: "task-a",
+    caller: "bot-a",
+    version: 7,
+  });
+});

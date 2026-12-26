@@ -5,7 +5,6 @@ use crate::{Result, rpc::types::ImageInput};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use fast_image_resize::{FilterType as FirFilterType, ResizeAlg, ResizeOptions, Resizer};
 use image::{DynamicImage, ImageFormat, ImageReader};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, io::Cursor, path::Path};
 
@@ -16,34 +15,11 @@ const MAX_EDGE: u32 = 2048;
 #[cfg(feature = "local")]
 pub(crate) const IMAGE_TOKENS: usize = 1_500;
 
-/// An image a `user_message` event refers to. The bytes are in
-/// `<state_dir>/blobs/<sha256>.<ext>`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ImageRef {
-    pub sha256: String,
-    pub mime: String,
-    pub width: u32,
-    pub height: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
+pub use praxis_client::values::ImageRef;
 
-impl ImageRef {
-    /// The line that stands for the image where it cannot be drawn.
-    pub fn label(&self, number: usize) -> String {
-        let mut label = format!("[image #{number} · {}×{}", self.width, self.height);
-        if let Some(name) = &self.name {
-            label.push_str(" · ");
-            label.push_str(name);
-        }
-        label.push(']');
-        label
-    }
-
-    pub fn path(&self, state: &Path) -> std::path::PathBuf {
-        let ext = extension(&self.mime);
-        state.join("blobs").join(format!("{}.{ext}", self.sha256))
-    }
+pub fn blob_path(state: &Path, image: &ImageRef) -> std::path::PathBuf {
+    let ext = extension(&image.mime);
+    state.join("blobs").join(format!("{}.{ext}", image.sha256))
 }
 
 fn format_of(mime: &str) -> Option<ImageFormat> {
@@ -211,7 +187,7 @@ pub fn store(state: &Path, input: &ImageInput) -> Result<ImageRef> {
         height,
         name: input.name.clone(),
     };
-    let path = image.path(state);
+    let path = blob_path(state, &image);
     if !path.exists() {
         fs::create_dir_all(state.join("blobs"))?;
         fs::write(&path, &bytes)?;
@@ -221,7 +197,7 @@ pub fn store(state: &Path, input: &ImageInput) -> Result<ImageRef> {
 
 /// The stored file as base64.
 pub fn load(state: &Path, image: &ImageRef) -> Result<String> {
-    Ok(STANDARD.encode(fs::read(image.path(state))?))
+    Ok(STANDARD.encode(fs::read(blob_path(state, image))?))
 }
 
 /// Replace the `images` of a user message by `{mime, data}` the provider can

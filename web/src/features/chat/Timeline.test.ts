@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { DETAIL_PRESETS } from "../../stores/app";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import { buildTimelineItems, readTimelineArtifact, TimelineMedia } from "./Timeline";
 
 function event(seq: number, kind: string, payload: unknown) {

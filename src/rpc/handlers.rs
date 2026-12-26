@@ -27,9 +27,10 @@ use super::{
         MemorySetSettingsParams, MemorySettingsInfo, MemorySettingsParams, MemoryUpdateParams,
         ModelsListParams, NotifySendParams, NotifySendResult, Origin, PortsForwardParams,
         PortsIdParams, PortsListParams, PortsListResult, PortsTunnelCloseParams, PrCheckInfo,
-        PrDetails, PrReviewComment, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo,
-        ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams,
-        ScheduleRunsResult, SessionArchiveParams, SessionArchiveResult, SessionAskUserParams,
+        PrDetails, PrReviewComment, RpcErrorCode, RpcErrorData, ScheduleAddParams,
+        ScheduleCancelWaitParams, ScheduleCancelWaitResult, ScheduleInfo, ScheduleListParams,
+        ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
+        ScheduleUpdateParams, SessionArchiveParams, SessionArchiveResult, SessionAskUserParams,
         SessionAskUserResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
         SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
         SessionDiscardResult, SessionEnqueueParams, SessionEvent, SessionExportParams,
@@ -216,13 +217,13 @@ fn authorize_session(
 /// channel redelivers a message after the bridge has bound it to a session.
 fn claim_id(
     svc: &Service,
-    origin: Option<&Origin>,
+    principal: &crate::platform::identity::Principal,
     client_msg_id: Option<&str>,
 ) -> std::result::Result<(Option<daemon::Claim>, Option<Value>), ErrorObjectOwned> {
     let Some(id) = client_msg_id else {
         return Ok((None, None));
     };
-    let scope = origin_json(origin).map_or_else(String::new, |origin| origin.to_string());
+    let scope = principal.message_scope();
     match history::claim_message(&svc.state, &scope, id) {
         Ok(None) => Ok((
             Some(daemon::Claim::new(svc.state.clone(), scope, id.to_owned())),
@@ -306,7 +307,7 @@ pub(super) fn daemon_logs(
             rotation: active.rotation,
             ..Default::default()
         },
-        None => config::Log::load(svc.settings.config.as_deref()).unwrap_or_default(),
+        None => svc.config_publication().log,
     };
     let (display_path, files) = crate::logging::resolve_target_files(
         &svc.state,
@@ -348,6 +349,7 @@ pub(super) fn turn_start(
     svc: &Service,
     params: TurnStartParams,
     surface: Option<ClientSurfaceInfo>,
+    principal: &crate::platform::identity::Principal,
 ) -> std::result::Result<TurnStartResult, ErrorObjectOwned> {
     let needed = if matches!(
         params.turn,
@@ -360,7 +362,7 @@ pub(super) fn turn_start(
     let ws = expand_path(&params.workspace);
     check_origin(svc, params.origin.as_ref(), needed, Some(&ws))?;
 
-    let (claim, cached) = claim_id(svc, params.origin.as_ref(), params.client_msg_id.as_deref())?;
+    let (claim, cached) = claim_id(svc, principal, params.client_msg_id.as_deref())?;
     if let Some(cached) = cached {
         return decode_cached(cached);
     }
@@ -419,6 +421,7 @@ pub(super) fn inbox_queue(
     svc: &Service,
     params: InboxQueueParams,
     surface: Option<ClientSurfaceInfo>,
+    principal: &crate::platform::identity::Principal,
 ) -> std::result::Result<InboxQueueResult, ErrorObjectOwned> {
     let ws = authorize_session(
         svc,
@@ -428,7 +431,7 @@ pub(super) fn inbox_queue(
         params.workspace.as_deref(),
     )?;
 
-    let (claim, cached) = claim_id(svc, params.origin.as_ref(), params.client_msg_id.as_deref())?;
+    let (claim, cached) = claim_id(svc, principal, params.client_msg_id.as_deref())?;
     if let Some(cached) = cached {
         return decode_cached(cached);
     }
@@ -470,6 +473,8 @@ pub(super) fn inbox_queue(
 pub(super) fn inbox_inject(
     svc: &Service,
     params: InboxQueueParams,
+    _surface: Option<ClientSurfaceInfo>,
+    principal: &crate::platform::identity::Principal,
 ) -> std::result::Result<InboxQueueResult, ErrorObjectOwned> {
     authorize_session(
         svc,
@@ -479,7 +484,7 @@ pub(super) fn inbox_inject(
         params.workspace.as_deref(),
     )?;
 
-    let (claim, cached) = claim_id(svc, params.origin.as_ref(), params.client_msg_id.as_deref())?;
+    let (claim, cached) = claim_id(svc, principal, params.client_msg_id.as_deref())?;
     if let Some(cached) = cached {
         return decode_cached(cached);
     }
@@ -506,6 +511,8 @@ pub(super) fn inbox_inject(
 pub(super) fn inbox_steer(
     svc: &Service,
     params: InboxSteerParams,
+    _surface: Option<ClientSurfaceInfo>,
+    principal: &crate::platform::identity::Principal,
 ) -> std::result::Result<InboxSteerResult, ErrorObjectOwned> {
     authorize_session(
         svc,
@@ -515,7 +522,7 @@ pub(super) fn inbox_steer(
         None,
     )?;
 
-    let (claim, cached) = claim_id(svc, params.origin.as_ref(), params.client_msg_id.as_deref())?;
+    let (claim, cached) = claim_id(svc, principal, params.client_msg_id.as_deref())?;
     if let Some(cached) = cached {
         return decode_cached(cached);
     }
@@ -550,6 +557,7 @@ pub(super) fn inbox_redirect(
     svc: &Service,
     params: InboxRedirectParams,
     surface: Option<ClientSurfaceInfo>,
+    principal: &crate::platform::identity::Principal,
 ) -> std::result::Result<InboxRedirectResult, ErrorObjectOwned> {
     authorize_session(
         svc,
@@ -559,7 +567,7 @@ pub(super) fn inbox_redirect(
         None,
     )?;
 
-    let (claim, cached) = claim_id(svc, params.origin.as_ref(), params.client_msg_id.as_deref())?;
+    let (claim, cached) = claim_id(svc, principal, params.client_msg_id.as_deref())?;
     if let Some(cached) = cached {
         return decode_cached(cached);
     }
@@ -707,6 +715,22 @@ pub(super) fn control_apply(
     Ok(ControlApplyResult { report })
 }
 
+pub(super) fn decision_get(
+    svc: &Service,
+    params: super::types::DecisionGetParams,
+) -> std::result::Result<super::types::DecisionGetResult, ErrorObjectOwned> {
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Decide,
+        &params.session_id,
+        None,
+    )?;
+    let resolution = history::decision_result(&svc.state, &params.session_id, &params.decision_id)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(super::types::DecisionGetResult { resolution })
+}
+
 pub(super) fn decision_answer(
     svc: &Service,
     params: DecisionAnswerParams,
@@ -718,6 +742,9 @@ pub(super) fn decision_answer(
         &params.session_id,
         None,
     )?;
+    if params.remember {
+        reject_remote(params.origin.as_ref(), "decision/answer remember")?;
+    }
     daemon::answer_decision_op(
         svc,
         &params.session_id,
@@ -746,6 +773,24 @@ pub(super) fn session_ask_user(
         daemon::ask_user_op(svc, &params.session_id, params.questions, disconnected)
             .map_err(map_op_err)?;
     Ok(SessionAskUserResult { accepted, answers })
+}
+
+pub(super) fn bot_delivery(
+    svc: &Service,
+    params: Value,
+    _surface: Option<ClientSurfaceInfo>,
+    principal: &crate::platform::identity::Principal,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    if !matches!(
+        principal,
+        crate::platform::identity::Principal::Owner { .. }
+    ) {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            "delivery management requires owner",
+        ));
+    }
+    daemon::delivery::manage(svc, params).map_err(|e| map_op_err(OpError::classify(e)))
 }
 
 fn bot_name(name: &str) -> std::result::Result<&str, ErrorObjectOwned> {
@@ -1410,7 +1455,7 @@ pub(super) fn sessions_list(
         workspace_path.as_deref(),
         &svc.state,
         all,
-        svc.settings.agents.max_unattended_wakes,
+        svc.agents().max_unattended_wakes,
         admitted_filter,
         params.include_archived.unwrap_or(false),
     )
@@ -1623,6 +1668,25 @@ pub(super) fn session_diff(
     open_read_only(svc, &params.scope)?
         .diff(&params.range)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+}
+
+pub(super) fn session_review(
+    svc: &Service,
+    params: super::types::SessionReviewParams,
+    _: Option<ClientSurfaceInfo>,
+    principal: &crate::platform::identity::Principal,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Message,
+        &params.session_id,
+        None,
+    )?;
+    if params.note.trim().is_empty() {
+        return Err(rpc_error(RpcErrorCode::Invalid, "empty review"));
+    }
+    daemon::add_review(svc, &params, principal).map_err(map_op_err)
 }
 
 pub(super) fn session_recap(
@@ -4678,12 +4742,98 @@ pub(super) fn config_show(
             "a remote origin may not override env or state_dir_cli",
         ));
     }
-    let config = Config::load_for_env(options, None, env_override.as_ref())
-        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    Ok(json!({
-        "fields": config.show_json(),
-        "report": config.show(params.sources.unwrap_or(false)),
-    }))
+    let sources = params.sources.unwrap_or(false);
+    let publication = svc.config_publication();
+    let view_key = config_view_key(&options, env_override.as_ref());
+    let queried_path =
+        crate::config::query_config_path(options.config.as_deref(), env_override.as_ref()).ok();
+    let queried_is_published =
+        queried_path.is_some() && publication.path.as_ref() == queried_path.as_ref();
+    match Config::load_for_env(options, None, env_override.as_ref()) {
+        Ok(config) => {
+            let mut view = config.view();
+            let same_file = publication.path.as_deref() == Some(config.config_path.as_path());
+            if same_file {
+                publication.apply_runtime(&mut view, crate::logging::active_config());
+            }
+            // The daemon validates some sections (bridges) that a plain config
+            // load does not; a published snapshot that rejected this file keeps
+            // the previous values and the response reports it as stale.
+            let degraded = same_file && publication.error.is_some();
+            let error = if same_file {
+                publication.error.clone()
+            } else {
+                None
+            };
+            if !degraded {
+                svc.remember_config_view(view_key, view.clone());
+            }
+            let (version, stale) = if degraded {
+                (publication.version.clone(), true)
+            } else {
+                (view.version.clone(), false)
+            };
+            Ok(json!({
+                "fields": view.fields_json(),
+                "report": view.report(sources),
+                "version": version,
+                "error": error,
+                "stale": stale,
+            }))
+        }
+        Err(error) => {
+            let message = error.to_string();
+            let same_file = queried_is_published;
+            // Only the daemon's own file answers with the published error;
+            // another queried file reports the error of this query.
+            let error = if same_file {
+                publication.error.clone().unwrap_or(message)
+            } else {
+                message
+            };
+            let active_log = crate::logging::active_config();
+            // A broken file answers with the last valid snapshot and the
+            // error, so the settings display can still show what is in effect.
+            let cached = svc.config_view(&view_key);
+            let stale = cached.is_some() || same_file;
+            let view = match cached {
+                Some(mut view) => {
+                    if same_file {
+                        publication.apply_runtime(&mut view, active_log);
+                        view.version = publication.version.clone();
+                    }
+                    view
+                }
+                None if same_file => crate::config::ConfigView {
+                    fields: publication.fields(active_log),
+                    version: publication.version.clone(),
+                },
+                None => crate::config::ConfigView {
+                    fields: Vec::new(),
+                    version: String::new(),
+                },
+            };
+            Ok(json!({
+                "fields": view.fields_json(),
+                "report": view.report(sources),
+                "version": view.version,
+                "error": error,
+                "stale": stale,
+            }))
+        }
+    }
+}
+
+fn config_view_key(options: &Options, env_override: Option<&crate::config::ConfigEnv>) -> String {
+    format!(
+        "ws={:?};config={:?};state={:?};model={:?};effort={:?};base={:?};env={env_override:?}",
+        options.workspace,
+        options.config,
+        options.state_dir,
+        options.model,
+        options.effort,
+        options.base_url,
+    )
 }
 
 pub(super) fn skills_list(
@@ -5733,14 +5883,19 @@ fn schedule_info(row: history::ScheduleRow) -> ScheduleInfo {
         kind: row.kind,
         spec: row.spec,
         next_at: row.next_at,
+        version: row.version,
+        purpose: row.purpose,
         created_by: row.created_by,
         created_at: row.created_at,
+        duplicate: None,
     }
 }
 
 pub(super) fn schedule_add(
     svc: &Service,
     params: ScheduleAddParams,
+    _surface: Option<ClientSurfaceInfo>,
+    principal: &crate::platform::identity::Principal,
 ) -> std::result::Result<ScheduleInfo, ErrorObjectOwned> {
     reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
     check_origin(svc, params.origin.as_ref(), Permission::Control, None)?;
@@ -5756,6 +5911,10 @@ pub(super) fn schedule_add(
         let ws = session_workspace(svc, &target, None)?;
         check_origin(svc, params.origin.as_ref(), Permission::Control, Some(&ws))?;
     }
+    let (claim, cached) = claim_id(svc, principal, params.client_msg_id.as_deref())?;
+    if let Some(cached) = cached {
+        return decode_cached(cached);
+    }
     let row = daemon::schedule_add_op(
         svc,
         caller,
@@ -5765,7 +5924,46 @@ pub(super) fn schedule_add(
         &params.spec,
     )
     .map_err(map_op_err)?;
-    Ok(schedule_info(row))
+    let info = schedule_info(row);
+    daemon::answered(claim, &serde_json::to_value(&info).unwrap_or(Value::Null))
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(info)
+}
+
+pub(super) fn schedule_update(
+    svc: &Service,
+    params: ScheduleUpdateParams,
+    _surface: Option<ClientSurfaceInfo>,
+    principal: &crate::platform::identity::Principal,
+) -> std::result::Result<ScheduleInfo, ErrorObjectOwned> {
+    reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Control, None)?;
+    let caller = params.caller.as_deref().unwrap_or("");
+    if let Some(origin) = params.origin.as_ref()
+        && let Some(row) = history::get_schedule(&svc.state, &params.id)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+    {
+        let ws = session_workspace(svc, &row.session_id, None)?;
+        check_origin(svc, Some(origin), Permission::Control, Some(&ws))?;
+    }
+    let (claim, cached) = claim_id(svc, principal, params.client_msg_id.as_deref())?;
+    if let Some(cached) = cached {
+        return decode_cached(cached);
+    }
+    let row = daemon::schedule_update_op(
+        svc,
+        caller,
+        &params.id,
+        params.version,
+        params.prompt.as_deref(),
+        params.kind,
+        params.spec.as_deref(),
+    )
+    .map_err(map_op_err)?;
+    let info = schedule_info(row);
+    daemon::answered(claim, &serde_json::to_value(&info).unwrap_or(Value::Null))
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(info)
 }
 
 pub(super) fn schedule_runs(
@@ -5795,8 +5993,13 @@ pub(super) fn schedule_list(
         let ws = session_workspace(svc, target, None)?;
         check_origin(svc, Some(origin), Permission::Read, Some(&ws))?;
     }
-    let mut rows =
-        daemon::schedule_list_op(svc, caller, session_filter.as_deref()).map_err(map_op_err)?;
+    let mut rows = daemon::schedule_list_op(
+        svc,
+        caller,
+        session_filter.as_deref(),
+        params.include_system.unwrap_or(false),
+    )
+    .map_err(map_op_err)?;
     if let Some(origin) = params.origin.as_ref()
         && session_filter.is_none()
     {
@@ -5829,9 +6032,33 @@ pub(super) fn schedule_remove(
         let ws = session_workspace(svc, &row.session_id, None)?;
         check_origin(svc, Some(origin), Permission::Control, Some(&ws))?;
     }
-    daemon::schedule_remove_op(svc, params.caller.as_deref().unwrap_or(""), &params.id)
-        .map_err(map_op_err)?;
+    daemon::schedule_remove_op(
+        svc,
+        params.caller.as_deref().unwrap_or(""),
+        &params.id,
+        params.version,
+    )
+    .map_err(map_op_err)?;
     Ok(EmptyResult {})
+}
+
+pub(super) fn schedule_cancel_wait(
+    svc: &Service,
+    params: ScheduleCancelWaitParams,
+) -> std::result::Result<ScheduleCancelWaitResult, ErrorObjectOwned> {
+    reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Control, None)?;
+    let caller = params.caller.as_deref().unwrap_or("");
+    if let Some(origin) = params.origin.as_ref() {
+        let ws = session_workspace(svc, &params.session_id, None)?;
+        check_origin(svc, Some(origin), Permission::Control, Some(&ws))?;
+    }
+    let removed =
+        daemon::schedule_cancel_wait_op(svc, caller, &params.session_id).map_err(map_op_err)?;
+    Ok(ScheduleCancelWaitResult {
+        cancelled: removed.is_some(),
+        schedule_id: removed,
+    })
 }
 
 fn job_info(row: history::JobRow) -> JobInfo {
@@ -8914,5 +9141,61 @@ mod tests {
         .unwrap();
         assert!(!second.created);
         assert!(!second.git_initialized);
+    }
+
+    #[test]
+    fn config_show_keeps_last_published_version_and_reports_the_queried_file_error() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let ws = root.path().join("ws");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let cfg = root.path().join("config.toml");
+        let other = root.path().join("other.toml");
+        std::fs::write(&cfg, "[agents]\nmax_running = 2\n").unwrap();
+        let svc = crate::daemon::test_service(&state, Some(cfg.clone()));
+        let show = |path: &std::path::Path| {
+            super::config_show(
+                &svc,
+                crate::rpc::types::ConfigShowParams {
+                    workspace: Some(ws.display().to_string()),
+                    config: Some(path.display().to_string()),
+                    sources: Some(true),
+                    state_dir_cli: None,
+                    env: None,
+                    origin: None,
+                },
+            )
+            .unwrap()
+        };
+        let first = show(&cfg);
+        let first_version = first["version"].as_str().unwrap().to_owned();
+        assert_eq!(first["fields"]["agents.max_running"]["value"], "2");
+        assert_eq!(first["stale"], false);
+        assert!(first["error"].is_null());
+
+        // A valid edit reaches the publisher; older cached views are dropped.
+        std::fs::write(&cfg, "[agents]\nmax_running = 90\n").unwrap();
+        assert_eq!(svc.agents().max_running, Some(90));
+        std::fs::write(&cfg, "not valid toml = [").unwrap();
+        let broken = show(&cfg);
+        let publication = svc.config_publication();
+        assert_eq!(broken["stale"], true);
+        assert_eq!(broken["error"].as_str(), publication.error.as_deref());
+        assert_eq!(
+            broken["version"].as_str(),
+            Some(publication.version.as_str())
+        );
+        assert_ne!(broken["version"].as_str(), Some(first_version.as_str()));
+        assert_eq!(broken["fields"]["agents.max_running"]["value"], "90");
+
+        // A different file reports its own error, not the daemon file's.
+        std::fs::write(&other, "other invalid = [").unwrap();
+        let other_shown = show(&other);
+        let error = other_shown["error"].as_str().unwrap();
+        assert!(error.contains("other.toml"), "{error}");
+        assert!(!error.contains("config.toml"), "{error}");
+        assert_eq!(other_shown["stale"], false);
+        assert!(other_shown["fields"].as_object().unwrap().is_empty());
     }
 }

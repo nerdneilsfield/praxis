@@ -1,5 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { rpc, RpcError, type ActiveSubscription } from "./client";
+import type { StoreApi } from "zustand";
+import { getActiveConnection } from "./active";
+import { RpcError, type ActiveSubscription, type WsRpcClient } from "./client";
 import type {
   SessionEvent,
   SessionNotification,
@@ -7,8 +9,8 @@ import type {
   WatchNotification,
 } from "./types.generated";
 import { toast } from "sonner";
-import { selectVisibleChatId, useAppStore } from "../stores/app";
-import { installAudioUnlock, playSound } from "../utils/sound";
+import { selectVisibleChatId, type AppStore } from "../stores/app";
+import { installAudioUnlock, playSound, type SoundKind } from "../utils/sound";
 
 function showBrowserNotification(
   title: string,
@@ -61,23 +63,35 @@ function isDesktopNotifyAllowed(notificationsEnabled: boolean): boolean {
   }
 }
 
-function dispatchExternalNotification(
-  title: string,
-  body: string,
-  sessionId: string,
-  notificationsEnabled: boolean,
-  onBrowserClick: () => void,
-): void {
-  if (typeof window !== "undefined" && window.praxisDesktop) {
-    if (isDesktopNotifyAllowed(notificationsEnabled) && isDesktopUnfocused()) {
-      window.praxisDesktop.notify({ title, body, sessionId });
-    }
-    return;
-  }
-  if (notificationsEnabled && document.visibilityState !== "visible") {
-    showBrowserNotification(title, { body }, onBrowserClick);
-  }
+/** Host effects of one sync manager: sounds, toasts and notifications come from the platform. */
+export interface SyncPlatform {
+  unlockAudio(): void;
+  play(name: SoundKind, volume: number): void;
+  toastError(text: string, retry?: () => void): void;
+  notify(title: string, body: string, sessionId: string, enabled: boolean, onClick: () => void): void;
+  isVisible(): boolean;
+  focus(): void;
 }
+
+export const browserSyncPlatform: SyncPlatform = {
+  unlockAudio: installAudioUnlock,
+  play: (name, volume) => playSound(name, { volume }),
+  toastError: (text, retry) =>
+    toast.error(text, retry ? { action: { label: "重试", onClick: retry } } : undefined),
+  notify: (title, body, sessionId, enabled, onClick) => {
+    if (typeof window !== "undefined" && window.praxisDesktop) {
+      if (isDesktopNotifyAllowed(enabled) && isDesktopUnfocused()) {
+        window.praxisDesktop.notify({ title, body, sessionId });
+      }
+      return;
+    }
+    if (enabled && document.visibilityState !== "visible") {
+      showBrowserNotification(title, { body }, onClick);
+    }
+  },
+  isVisible: () => typeof document !== "undefined" && document.visibilityState === "visible",
+  focus: () => window.focus(),
+};
 
 const FORUM_POLL_INTERVAL_MS = 25_000;
 const MAX_SEEN_NOTIFICATIONS = 200;
@@ -98,10 +112,18 @@ interface DynamicRpcCaller {
   call: (method: string, params: Record<string, unknown>) => Promise<ForumListResponseLike>;
 }
 
-let activeSyncManager: SessionSyncManager | null = null;
-
+/** Marks a forum post as read on the connection instance in front of the user. */
 export function ackForumPost(postId: string, replyCount: number, createdAt?: number): void {
-  activeSyncManager?.ackForumPost(postId, replyCount, createdAt);
+  getActiveConnection()?.ackForumPost(postId, replyCount, createdAt);
+}
+
+export interface SyncDeps {
+  client: WsRpcClient;
+  store: StoreApi<AppStore>;
+  queryClient: QueryClient;
+  platform?: SyncPlatform;
+  /** Bring this instance to the front before a notification opens one of its sessions. */
+  activate?: () => void;
 }
 
 /**
@@ -109,7 +131,13 @@ export function ackForumPost(postId: string, replyCount: number, createdAt?: num
  * across reconnects, batching high-frequency token deltas via requestAnimationFrame.
  */
 export class SessionSyncManager {
+  private client: WsRpcClient;
+  private store: StoreApi<AppStore>;
   private queryClient: QueryClient;
+  private platform: SyncPlatform;
+  private activate?: () => void;
+  private running = false;
+  private watchGen = 0;
   private watchSub: ActiveSubscription | null = null;
   private watchCaughtUp = false;
   private sessionSub: { sessionId: string; sub: ActiveSubscription } | null = null;
@@ -128,29 +156,32 @@ export class SessionSyncManager {
   private forumBaselineMaxCreatedAt = 0;
   private forumSeenPosts = new Map<string, number>();
 
-  constructor(queryClient: QueryClient) {
+  constructor({ client, store, queryClient, platform, activate }: SyncDeps) {
+    this.client = client;
+    this.store = store;
     this.queryClient = queryClient;
+    this.platform = platform ?? browserSyncPlatform;
+    this.activate = activate;
   }
 
   start(): void {
-    activeSyncManager = this;
-    installAudioUnlock();
-    this.unsubConnected = rpc.onConnected(() => {
+    this.running = true;
+    this.platform.unlockAudio();
+    this.unsubConnected = this.client.onConnected(() => {
       this.resubscribeAll();
     });
-    if (rpc.getState() === "connected") {
+    if (this.client.getState() === "connected") {
       this.resubscribeAll();
     }
     this.startForumPolling();
   }
 
   stop(): void {
+    this.running = false;
     this.flushDeltasNow();
     this.attachGen++;
+    this.watchGen++;
     this.desiredSessionId = null;
-    if (activeSyncManager === this) {
-      activeSyncManager = null;
-    }
     this.unsubConnected?.();
     this.unsubConnected = null;
     if (this.rafId !== null) {
@@ -182,47 +213,47 @@ export class SessionSyncManager {
       void old.sub.unsubscribe();
     }
     if (!sessionId) return;
-    if (rpc.getState() !== "connected") return;
+    if (this.client.getState() !== "connected") return;
     await this.attachSession(sessionId, gen);
   }
 
   async loadOlderPage(sessionId: string): Promise<void> {
-    const store = useAppStore.getState();
+    const store = this.store.getState();
     const cur = store.sessions[sessionId];
     if (!cur || cur.loadingMore || !cur.hasMore) return;
     const earliestSeq = cur.events.length > 0 ? cur.events[0].seq : undefined;
     if (earliestSeq === undefined || earliestSeq <= 1) return;
     store.setLoadingMore(sessionId, true);
     try {
-      const page = await rpc.call("session/historyPage", {
+      const page = await this.client.call("session/historyPage", {
         timeline: true,
         session_id: sessionId,
         before: earliestSeq,
         limit: 80,
       });
-      useAppStore.getState().prependHistoryPage(sessionId, page.events, page.has_more);
+      this.store.getState().prependHistoryPage(sessionId, page.events, page.has_more);
     } catch (err) {
-      useAppStore.getState().setLoadingMore(sessionId, false);
-      useAppStore
+      this.store.getState().setLoadingMore(sessionId, false);
+      this.store
         .getState()
         .pushToast("error", `加载历史失败: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
   async jumpToSeq(sessionId: string, seq: number): Promise<void> {
-    useAppStore.getState().selectSession(sessionId);
+    this.store.getState().selectSession(sessionId);
     return this.jumpWithinSession(sessionId, seq);
   }
 
   async jumpWithinSession(sessionId: string, seq: number): Promise<void> {
     try {
-      const around = await rpc.call("session/historyAround", {
+      const around = await this.client.call("session/historyAround", {
         session_id: sessionId,
         seq,
         before: 30,
         after: 30,
       });
-      useAppStore
+      this.store
         .getState()
         .applyHistoryWindow(
           sessionId,
@@ -230,9 +261,9 @@ export class SessionSyncManager {
           around.before_truncated,
           around.after_truncated,
         );
-      useAppStore.getState().setHighlightSeq(sessionId, seq);
+      this.store.getState().setHighlightSeq(sessionId, seq);
     } catch (err) {
-      useAppStore
+      this.store
         .getState()
         .pushToast("error", `定位事件失败: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -240,14 +271,14 @@ export class SessionSyncManager {
 
   async reloadLatestPage(sessionId: string): Promise<void> {
     try {
-      const page = await rpc.call("session/historyPage", {
+      const page = await this.client.call("session/historyPage", {
         timeline: true,
         session_id: sessionId,
         limit: 120,
       });
-      useAppStore.getState().replaceWithLatestPage(sessionId, page.events, page.has_more);
+      this.store.getState().replaceWithLatestPage(sessionId, page.events, page.has_more);
     } catch (err) {
-      useAppStore
+      this.store
         .getState()
         .pushToast("error", `加载最新记录失败: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -269,6 +300,7 @@ export class SessionSyncManager {
       this.rafId = null;
     }
     this.deltaQueue.clear();
+    this.watchGen++;
     this.watchSub = null;
     this.sessionSub = null;
     const gen = ++this.attachGen;
@@ -290,37 +322,44 @@ export class SessionSyncManager {
   }
 
   private async startWatch(): Promise<void> {
-    const after = useAppStore.getState().lastGlobalCursor;
+    const gen = ++this.watchGen;
+    const after = this.store.getState().lastGlobalCursor;
     this.watchCaughtUp = after > 0;
     try {
-      this.watchSub = await rpc.subscribe(
+      const sub = await this.client.subscribe(
         "events/watch",
         { after },
         (notif) => this.handleWatchNotification(notif),
       );
+      if (gen !== this.watchGen) {
+        await sub.unsubscribe();
+        return;
+      }
+      this.watchSub = sub;
     } catch (err) {
-      if (activeSyncManager !== this || rpc.getState() !== "connected") return;
-      toast.error(`全局事件订阅失败: ${err instanceof Error ? err.message : String(err)}`, {
-        action: { label: "重试", onClick: () => {
-          if (activeSyncManager === this && !this.watchSub && rpc.getState() === "connected") {
+      if (!this.running || gen !== this.watchGen || this.client.getState() !== "connected") return;
+      this.platform.toastError(
+        `全局事件订阅失败: ${err instanceof Error ? err.message : String(err)}`,
+        () => {
+          if (this.running && !this.watchSub && this.client.getState() === "connected") {
             void this.startWatch();
           }
-        } },
-      });
+        },
+      );
     }
   }
 
   private async attachSession(sessionId: string, gen: number): Promise<void> {
     if (this.sessionSub?.sessionId === sessionId) return;
-    const store = useAppStore.getState();
+    const store = this.store.getState();
     store.ensureSession(sessionId);
-    const cur = useAppStore.getState().sessions[sessionId];
+    const cur = this.store.getState().sessions[sessionId];
 
     // First open: load recent page via historyPage so huge sessions never dump all events into memory.
     let pageLastSeq = 0;
     if (!cur.loaded) {
       try {
-        const page = await rpc.call("session/historyPage", {
+        const page = await this.client.call("session/historyPage", {
           timeline: true,
           session_id: sessionId,
           limit: 120,
@@ -329,8 +368,8 @@ export class SessionSyncManager {
         if (page.events.length > 0) {
           pageLastSeq = page.events[page.events.length - 1].seq;
         }
-        if (!useAppStore.getState().sessions[sessionId]?.detachedWindow) {
-          useAppStore.getState().prependHistoryPage(sessionId, page.events, page.has_more);
+        if (!this.store.getState().sessions[sessionId]?.detachedWindow) {
+          this.store.getState().prependHistoryPage(sessionId, page.events, page.has_more);
         }
       } catch (err) {
         if (gen !== this.attachGen) return;
@@ -340,7 +379,7 @@ export class SessionSyncManager {
           /unknown session|not found/i.test(err instanceof Error ? err.message : String(err));
         if (isUnknownSession) {
           const msg = err instanceof Error ? err.message : String(err);
-          useAppStore.getState().setSessionLoadError(sessionId, msg || "会话不存在或已删除");
+          this.store.getState().setSessionLoadError(sessionId, msg || "会话不存在或已删除");
           void this.queryClient.invalidateQueries({ queryKey: ["sessions"] });
           return;
         }
@@ -351,7 +390,7 @@ export class SessionSyncManager {
       return;
     }
 
-    const latest = useAppStore.getState().sessions[sessionId];
+    const latest = this.store.getState().sessions[sessionId];
     const afterSeq = Math.max(latest?.lastSeq ?? 0, pageLastSeq);
     const subscribeParams =
       latest?.detachedWindow && pageLastSeq === 0
@@ -359,24 +398,24 @@ export class SessionSyncManager {
         : { session_id: sessionId, after: afterSeq };
 
     // Fetch pending inbox + ui panels in parallel with subscription.
-    void rpc
+    void this.client
       .call("session/pending", { session_id: sessionId })
       .then((res) => {
         if (gen !== this.attachGen) return;
-        useAppStore.getState().setPendingQueue(sessionId, res.pending, res.paused);
+        this.store.getState().setPendingQueue(sessionId, res.pending, res.paused);
       })
       .catch(() => {});
 
-    void rpc
+    void this.client
       .call("ui/panels", { session_id: sessionId })
       .then((res) => {
         if (gen !== this.attachGen) return;
-        useAppStore.getState().setPanels(sessionId, res.panels);
+        this.store.getState().setPanels(sessionId, res.panels);
       })
       .catch(() => {});
 
     try {
-      const sub = await rpc.subscribe(
+      const sub = await this.client.subscribe(
         "session/subscribe",
         subscribeParams,
         (notif) => {
@@ -390,12 +429,13 @@ export class SessionSyncManager {
       this.sessionSub = { sessionId, sub };
     } catch (err) {
       if (gen !== this.attachGen) return;
-      if (rpc.getState() !== "connected") return;
-      toast.error(`订阅会话失败: ${err instanceof Error ? err.message : String(err)}`, {
-        action: { label: "重试", onClick: () => {
+      if (this.client.getState() !== "connected") return;
+      this.platform.toastError(
+        `订阅会话失败: ${err instanceof Error ? err.message : String(err)}`,
+        () => {
           if (gen === this.attachGen) void this.setActiveSession(sessionId);
-        } },
-      });
+        },
+      );
     }
   }
 
@@ -408,7 +448,7 @@ export class SessionSyncManager {
       return;
     }
 
-    const store = useAppStore.getState();
+    const store = this.store.getState();
     if (notif.cursor <= store.lastGlobalCursor) return;
     store.setLastGlobalCursor(notif.cursor);
     const watchWs = typeof notif.workspace === "string" ? notif.workspace.trim() : "";
@@ -423,6 +463,7 @@ export class SessionSyncManager {
         store.upsertDecision({
           decision_id: id,
           session_id: notif.session_id,
+          turn_id: notif.turn_id,
           workspace: notif.workspace,
           kind: String(payload.kind ?? "write"),
           summary: String(payload.summary ?? ""),
@@ -443,7 +484,7 @@ export class SessionSyncManager {
           const label = this.resolveSessionLabel(notif.session_id);
           const summary = String(payload.summary ?? payload.kind ?? "decision");
           if (store.soundEnabled) {
-            playSound("decision", { volume: store.soundVolume });
+            this.platform.play("decision", store.soundVolume);
           }
           store.pushAppNotification({
             kind: "decision",
@@ -452,14 +493,15 @@ export class SessionSyncManager {
             sessionId: notif.session_id,
           });
           store.pushToast("warn", `${label} · 有新的待决定事项 (${String(payload.kind ?? "decision")})`);
-          dispatchExternalNotification(
+          this.platform.notify(
             `${label} · 待审批`,
             summary,
             notif.session_id,
             store.notificationsEnabled,
             () => {
-              window.focus();
-              const s = useAppStore.getState();
+              this.platform.focus();
+              this.activate?.();
+              const s = this.store.getState();
               s.selectSession(notif.session_id);
               s.setViewMode("chat");
               s.openRightTab("decisions");
@@ -469,21 +511,21 @@ export class SessionSyncManager {
       }
     } else if (notif.kind === "decision_resolved") {
       const id = String(payload.decision_id ?? "");
-      if (id) store.removeDecision(id);
+      if (id) store.removeDecision(notif.session_id, id);
     } else if (notif.kind === "turn_finished") {
       if (this.watchCaughtUp) {
         this.clearBackgroundBusy(store, notif.session_id, notif.turn_id);
       }
       if (this.watchCaughtUp && this.markNotificationSeen(notif.session_id, notif.seq, notif.kind)) {
         if (store.soundEnabled) {
-          playSound("done", { volume: store.soundVolume });
+          this.platform.play("done", store.soundVolume);
         }
         const label = this.resolveSessionLabel(notif.session_id);
         const rawText = typeof payload.text === "string" ? payload.text.trim() : "";
         const excerpt = rawText.length > 100 ? `${rawText.slice(0, 100)}…` : rawText;
         const body = excerpt || "已完成当前回合";
         const isBackgroundOrOther =
-          document.visibilityState !== "visible" || notif.session_id !== selectVisibleChatId(store);
+          !this.platform.isVisible() || notif.session_id !== selectVisibleChatId(store);
         if (isBackgroundOrOther) {
           store.pushAppNotification({
             kind: "done",
@@ -492,14 +534,15 @@ export class SessionSyncManager {
             sessionId: notif.session_id,
           });
         }
-        dispatchExternalNotification(
+        this.platform.notify(
           `${label} · 回复完成`,
           body,
           notif.session_id,
           store.notificationsEnabled,
           () => {
-            window.focus();
-            const s = useAppStore.getState();
+            this.platform.focus();
+              this.activate?.();
+            const s = this.store.getState();
             s.selectSession(notif.session_id);
             s.setViewMode("chat");
           },
@@ -513,7 +556,7 @@ export class SessionSyncManager {
         const label = this.resolveSessionLabel(notif.session_id);
         const errMsg = String(payload.message ?? payload.error ?? payload.reason ?? "回合执行失败");
         if (store.soundEnabled) {
-          playSound("error", { volume: store.soundVolume });
+          this.platform.play("error", store.soundVolume);
         }
         store.pushAppNotification({
           kind: "error",
@@ -521,14 +564,15 @@ export class SessionSyncManager {
           body: errMsg,
           sessionId: notif.session_id,
         });
-        dispatchExternalNotification(
+        this.platform.notify(
           `${label} · 执行失败`,
           errMsg,
           notif.session_id,
           store.notificationsEnabled,
           () => {
-            window.focus();
-            const s = useAppStore.getState();
+            this.platform.focus();
+              this.activate?.();
+            const s = this.store.getState();
             s.selectSession(notif.session_id);
             s.setViewMode("chat");
           },
@@ -546,7 +590,7 @@ export class SessionSyncManager {
       if (this.watchCaughtUp && this.markNotificationSeen(notif.session_id, notif.seq, notif.kind)) {
         const label = this.resolveSessionLabel(notif.session_id);
         if (store.soundEnabled) {
-          playSound("error", { volume: store.soundVolume });
+          this.platform.play("error", store.soundVolume);
         }
         store.pushAppNotification({
           kind: "error",
@@ -555,14 +599,15 @@ export class SessionSyncManager {
           sessionId: notif.session_id,
         });
         store.pushToast("warn", `目标已阻塞: ${reason}`);
-        dispatchExternalNotification(
+        this.platform.notify(
           `${label} · 目标已阻塞`,
           reason,
           notif.session_id,
           store.notificationsEnabled,
           () => {
-            window.focus();
-            const s = useAppStore.getState();
+            this.platform.focus();
+              this.activate?.();
+            const s = this.store.getState();
             s.selectSession(notif.session_id);
             s.setViewMode("chat");
           },
@@ -610,7 +655,7 @@ export class SessionSyncManager {
   }
 
   private handleSessionNotification(sessionId: string, notif: SessionNotification): void {
-    const store = useAppStore.getState();
+    const store = this.store.getState();
     if (notif.type === "event") {
       this.flushDeltasNow();
       const ev: SessionEvent = {
@@ -647,10 +692,10 @@ export class SessionSyncManager {
         ev.kind === "user_message"
       ) {
         const gen = this.attachGen;
-        void rpc
+        void this.client
           .call("session/pending", { session_id: sessionId })
           .then((res) => {
-            if (gen === this.attachGen) useAppStore.getState().setPendingQueue(sessionId, res.pending, res.paused);
+            if (gen === this.attachGen) this.store.getState().setPendingQueue(sessionId, res.pending, res.paused);
           })
           .catch(() => {});
       }
@@ -705,17 +750,17 @@ export class SessionSyncManager {
   }
 
   markVisibleRead(sessionId: string): void {
-    const store = useAppStore.getState();
+    const store = this.store.getState();
     const session = store.sessions[sessionId];
-    if (selectVisibleChatId(store) !== sessionId || document.visibilityState !== "visible" ||
+    if (selectVisibleChatId(store) !== sessionId || !this.platform.isVisible() ||
         !session?.lastSeq || session.detachedWindow) return;
-    void rpc.call("session/markRead", { session_id: sessionId, through_seq: session.lastSeq })
+    void this.client.call("session/markRead", { session_id: sessionId, through_seq: session.lastSeq })
       .then(() => { if (store.botRoute === sessionId) this.scheduleInvalidate(["sessions"]); })
       .catch(() => {});
   }
 
   private clearBackgroundBusy(
-    store: ReturnType<typeof useAppStore.getState>,
+    store: AppStore,
     sessionId: string,
     turnId?: string | null,
   ): void {
@@ -726,7 +771,7 @@ export class SessionSyncManager {
     if (existing.loaded) {
       store.applySessionState(sessionId, { busy: false, turn_id: null });
     } else {
-      useAppStore.setState((s) => {
+      this.store.setState((s) => {
         const cur = s.sessions[sessionId];
         if (!cur || !cur.busy) return s;
         if (turnId && cur.turnId && cur.turnId !== turnId) return s;
@@ -755,7 +800,7 @@ export class SessionSyncManager {
 
   private flushDeltasNow(): void {
     if (this.deltaQueue.size === 0) return;
-    const store = useAppStore.getState();
+    const store = this.store.getState();
     for (const [sid, buf] of this.deltaQueue) {
       store.appendStreamDelta(sid, buf.text, buf.reasoning);
     }
@@ -787,19 +832,19 @@ export class SessionSyncManager {
   private startForumPolling(): void {
     if (this.forumPollDisabled || this.forumTimer) return;
     this.forumTimer = setInterval(() => {
-      if (rpc.getState() === "connected" && !this.forumPollDisabled) {
+      if (this.client.getState() === "connected" && !this.forumPollDisabled) {
         void this.pollForum();
       }
     }, FORUM_POLL_INTERVAL_MS);
   }
 
   private async pollForum(): Promise<void> {
-    if (this.forumPollDisabled || this.forumPollInFlight || rpc.getState() !== "connected") {
+    if (this.forumPollDisabled || this.forumPollInFlight || this.client.getState() !== "connected") {
       return;
     }
     this.forumPollInFlight = true;
     try {
-      const res = await (rpc as unknown as DynamicRpcCaller).call("forum/list", { limit: 100 });
+      const res = await (this.client as unknown as DynamicRpcCaller).call("forum/list", { limit: 100 });
       const posts = Array.isArray(res?.posts)
         ? res.posts
         : Array.isArray(res)
@@ -857,16 +902,16 @@ export class SessionSyncManager {
 
       if (updates.length > 0) {
         void this.queryClient.invalidateQueries({ queryKey: ["forum"] });
-        const store = useAppStore.getState();
+        const store = this.store.getState();
         const viewingForum =
           store.viewMode === "forum" &&
           typeof document !== "undefined" &&
-          document.visibilityState === "visible";
+          this.platform.isVisible();
 
         if (!viewingForum) {
           store.setForumUnreadCount(store.forumUnreadCount + updates.length);
           if (store.soundEnabled) {
-            playSound("forum", { volume: store.soundVolume });
+            this.platform.play("forum", store.soundVolume);
           }
           for (const u of updates.slice(0, 3)) {
             store.pushAppNotification({

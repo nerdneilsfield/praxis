@@ -293,6 +293,12 @@ pub enum Effect {
         /// The answers to a question.
         answers: Option<Vec<QuestionAnswer>>,
     },
+    /// `/turn-review <备注>`: leave a review note on the latest turn.
+    Review {
+        session: String,
+        turn: String,
+        note: String,
+    },
     Attach {
         session: String,
         after: i64,
@@ -325,6 +331,11 @@ pub enum Effect {
     },
     /// `d` in `/schedule` picker
     ScheduleRemove(String),
+    /// `d` on a system quota-recovery row in `/schedule`
+    ScheduleCancelWait {
+        session: String,
+        id: String,
+    },
     Sessions,
     AgentProfiles,
     CreateAcpSession(String),
@@ -673,6 +684,8 @@ pub struct Tab {
     palette_draft: Option<EditorSnapshot>,
     /// The questions of the session that nobody has answered yet, oldest first.
     pub questions: Vec<Question>,
+    /// Decisions this terminal submitted and is waiting to see confirmed.
+    decisions_submitted: HashSet<String>,
     /// The session's todo list from `todo_updated` events.
     pub todo: Vec<TodoItem>,
     /// Phases the user opened or collapsed in the todo panel. A phase not
@@ -834,6 +847,7 @@ impl Tab {
             queue_edit: None,
             palette_draft: None,
             questions: Vec::new(),
+            decisions_submitted: HashSet::new(),
             todo: Vec::new(),
             todo_open: HashMap::new(),
             exec_open: HashSet::new(),
@@ -991,6 +1005,7 @@ impl Tab {
         self.traces.clear();
         self.trace_index.clear();
         self.questions.clear();
+        self.decisions_submitted.clear();
         self.todo.clear();
         self.jobs.clear();
         self.inbox.clear();
@@ -2583,9 +2598,43 @@ impl Tab {
         });
     }
 
+    /// Claim a decision before its answer leaves this terminal; a second
+    /// submit for the same id is ignored until the outcome is known.
+    pub fn claim_decision(&mut self, decision: &str) -> bool {
+        self.decisions_submitted.insert(decision.to_owned())
+    }
+
+    /// Allow retrying a decision after the answer failed or was unconfirmed.
+    pub fn release_decision(&mut self, decision: &str) {
+        self.decisions_submitted.remove(decision);
+    }
+
+    /// Whether this tab still holds a pending question or popup for `decision`.
+    pub fn decision_pending(&self, decision: &str) -> bool {
+        self.questions.iter().any(|q| q.id == decision)
+            || self.popups.iter().any(|popup| match popup {
+                Popup::Confirm(confirm) => confirm.question.id == decision,
+                Popup::Ask(ask) => ask.question.id == decision,
+                _ => false,
+            })
+    }
+
+    /// The latest committed turn a review note can attach to. A running turn
+    /// has no complete diff snapshot yet, so it is skipped.
+    pub fn latest_turn_id(&self) -> Option<String> {
+        let running = self.turn_id.as_deref();
+        self.traces
+            .iter()
+            .rev()
+            .filter(|turn| turn.status != "进行中")
+            .find(|turn| Some(turn.turn_id.as_str()) != running)
+            .map(|turn| turn.turn_id.clone())
+    }
+
     /// The question has an answer, from this terminal or from another.
-    fn resolved(&mut self, payload: &Value) {
+    pub fn resolved(&mut self, payload: &Value) {
         let id = payload["decision_id"].as_str().unwrap_or_default();
+        self.decisions_submitted.remove(id);
         self.questions.retain(|question| question.id != id);
         let before = self.popups.len();
         self.popups.retain(|popup| match popup {
@@ -2609,6 +2658,7 @@ impl Tab {
 
     /// The daemon no longer knows the question, so nothing will resolve it.
     pub fn moot(&mut self, decision: &str) {
+        self.decisions_submitted.remove(decision);
         self.questions.retain(|question| question.id != decision);
         let before = self.popups.len();
         self.popups.retain(|popup| match popup {
@@ -3231,6 +3281,11 @@ impl Tab {
         let Some(Popup::Ask(ask)) = self.popups.pop() else {
             unreachable!()
         };
+        let decision = ask.question.id;
+        if !self.claim_decision(&decision) {
+            self.hint = Some("已提交，等待主机确认".into());
+            return Vec::new();
+        }
         self.hint = Some(if answers.is_some() {
             "已回答".into()
         } else {
@@ -3238,7 +3293,7 @@ impl Tab {
         });
         vec![Effect::Answer {
             session: self.session.clone().unwrap_or_default(),
-            decision: ask.question.id,
+            decision,
             accepted: answers.is_some(),
             remember: false,
             answers,
@@ -4355,13 +4410,19 @@ impl Tab {
                 };
                 let decision = confirm.question.id.clone();
                 let path = confirm.question.path.clone();
-                self.popups.pop();
-                self.hint = Some(match (accepted, write) {
+                let hint = match (accepted, write) {
                     (true, true) => format!("已接受 {path}"),
                     (false, true) => format!("已拒绝 {path}"),
                     (true, false) => "已接受撤销".into(),
                     (false, false) => "已拒绝撤销".into(),
-                });
+                };
+                if !self.claim_decision(&decision) {
+                    self.popups.pop();
+                    self.hint = Some("已提交，等待主机确认".into());
+                    return Vec::new();
+                }
+                self.popups.pop();
+                self.hint = Some(hint);
                 let session = self.session.clone().unwrap_or_default();
                 let mut effects = vec![Effect::Answer {
                     session,
@@ -4610,14 +4671,23 @@ impl Tab {
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
-                    let Some(id) = picker.current().map(|row| row.id.clone()) else {
+                    let Some((id, group)) = picker
+                        .current()
+                        .map(|row| (row.id.clone(), row.group.clone()))
+                    else {
                         return Vec::new();
                     };
                     if id.starts_with('#') {
                         return Vec::new();
                     }
-                    self.hint = Some("正在删除定时任务…".into());
-                    vec![Effect::ScheduleRemove(id)]
+                    if group.as_deref() == Some("限流恢复") {
+                        let session = self.session.clone().unwrap_or_default();
+                        self.hint = Some("正在取消限流恢复等待…".into());
+                        vec![Effect::ScheduleCancelWait { session, id }]
+                    } else {
+                        self.hint = Some("正在删除定时任务…".into());
+                        vec![Effect::ScheduleRemove(id)]
+                    }
                 }
                 KeyCode::Char('r' | 'b') | KeyCode::Enter if key.modifiers.is_empty() => {
                     let Some(run) = picker
@@ -5944,6 +6014,16 @@ impl Tab {
                 }
             }
             Command::Query(query) => vec![Effect::Query(query)],
+            Command::Review(note) => {
+                let session = self.session.clone().ok_or("没有活动会话")?;
+                let turn = self.latest_turn_id().ok_or("没有可审阅的回合")?;
+                self.hint = Some("正在提交回合审阅…".into());
+                vec![Effect::Review {
+                    session,
+                    turn,
+                    note,
+                }]
+            }
             Command::Trust(set) => vec![Effect::Trust(set)],
             Command::Name(name) => {
                 let session = self.session.clone().ok_or("没有活动会话")?;
@@ -6644,6 +6724,46 @@ impl Tab {
             }
             Err(error) => {
                 self.hint = Some(format!("删除失败: {error}"));
+            }
+        }
+    }
+
+    /// Handle completion of `schedule/cancelWait`: only remove a row and clear
+    /// the quota-park countdown when the daemon actually cancelled a wait.
+    /// Returns the session to refresh the schedule list when it did not.
+    pub fn schedule_wait_cancelled(
+        &mut self,
+        selected_id: &str,
+        result: Result<crate::rpc::types::ScheduleCancelWaitResult, String>,
+    ) -> Option<String> {
+        match result {
+            Ok(result) if result.cancelled => {
+                let id = result.schedule_id.as_deref().unwrap_or(selected_id);
+                self.parked_until = None;
+                self.park_schedule_id = None;
+                let mut emptied = false;
+                if let Some(Popup::Picker(picker)) = self.popups.last_mut()
+                    && picker.kind == PickerKind::Schedules
+                {
+                    picker.rows.retain(|row| row.id != id);
+                    picker.selected = picker.selected.min(picker.rows.len().saturating_sub(1));
+                    emptied = picker.rows.is_empty();
+                }
+                if emptied {
+                    self.popups.pop();
+                    self.hint = Some("已取消限流恢复等待（当前无定时任务）".into());
+                } else {
+                    self.hint = Some("已取消限流恢复等待".into());
+                }
+                None
+            }
+            Ok(_) => {
+                self.hint = Some("当前没有可取消的限流恢复等待".into());
+                self.session.clone()
+            }
+            Err(error) => {
+                self.hint = Some(format!("取消限流恢复等待失败: {error}"));
+                None
             }
         }
     }

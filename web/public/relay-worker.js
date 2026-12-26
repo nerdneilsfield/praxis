@@ -8,41 +8,77 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
+// Keep a single encoded part in flight. The next read needs host credit.
+const PART = 1536 * 1024;
+
 async function forward(event, url) {
   const client = await self.clients.get(event.clientId);
-  const { port1, port2 } = new MessageChannel();
   const request = event.request;
-  const body = new Uint8Array(await request.arrayBuffer());
-  let binary = "";
-  for (let i = 0; i < body.length; i += 32768) {
-    binary += String.fromCharCode(...body.subarray(i, i + 32768));
-  }
-  const id = crypto.randomUUID();
+  const { signal } = request;
+  signal.throwIfAborted();
+  const reader = request.body?.getReader();
+  const { port1, port2 } = new MessageChannel();
   const headers = {};
   for (const name of ["content-type", "range", "accept"]) {
     request.headers.has(name) && (headers[name] = request.headers.get(name));
   }
-  client.postMessage({ id, method: request.method, path: url.pathname + url.search, headers, body: btoa(binary) }, [port2]);
+  const id = crypto.randomUUID();
+  client.postMessage({ id, method: request.method, path: url.pathname + url.search, headers }, [port2]);
   return new Promise((resolve, reject) => {
     let stream;
-    port1.onmessage = ({ data }) => {
-      switch (true) {
-        case Boolean(data.error):
-          stream ? stream.error(new Error(data.error)) : reject(new Error(data.error));
-          port1.close();
-          break;
-        case Boolean(data.status): {
-          const contents = [204, 205, 304].includes(data.status) || request.method.startsWith("HEAD") ? null :
-            new ReadableStream({ start(controller) { stream = controller; } });
-          resolve(new Response(contents, { status: data.status, headers: data.headers }));
-          break;
+    let closed = false;
+    let rest = new Uint8Array();
+    function finish(cancel = false) {
+      if (closed) return;
+      closed = true;
+      signal.removeEventListener("abort", abort);
+      if (cancel) port1.postMessage({ cancel: true });
+      port1.close();
+      void reader?.cancel().catch(() => {});
+    }
+    function fail(error, cancel) {
+      if (closed) return;
+      finish(cancel);
+      if (stream) stream.error(error);
+      else reject(error);
+    }
+    function abort() {
+      fail(signal.reason, true);
+    }
+    async function next() {
+      let binary = "";
+      while (reader && binary.length < PART) {
+        if (!rest.length) {
+          const chunk = await reader.read();
+          if (closed) return;
+          if (chunk.done) break;
+          rest = chunk.value;
         }
-        case Boolean(data.done):
-          stream?.close();
-          port1.close();
-          break;
-        default:
-          stream.enqueue(Uint8Array.from(atob(data.chunk), (c) => c.charCodeAt(0)));
+        const count = Math.min(rest.length, PART - binary.length, 32768);
+        binary += String.fromCharCode(...rest.subarray(0, count));
+        rest = rest.subarray(count);
+      }
+      port1.postMessage({ body: btoa(binary), more: binary.length === PART });
+    }
+    signal.addEventListener("abort", abort, { once: true });
+    port1.onmessage = ({ data }) => {
+      if (closed) return;
+      if (data.ready || data.ack !== undefined) {
+        void next().catch(error => fail(error, true));
+      } else if (data.error) {
+        fail(new Error(data.error), false);
+      } else if (data.status) {
+        const contents = [204, 205, 304].includes(data.status) || request.method === "HEAD" ? null :
+          new ReadableStream({
+            start(controller) { stream = controller; },
+            cancel() { finish(true); },
+          });
+        resolve(new Response(contents, { status: data.status, headers: data.headers }));
+      } else if (data.done) {
+        stream?.close();
+        finish();
+      } else {
+        stream.enqueue(Uint8Array.from(atob(data.chunk), (c) => c.charCodeAt(0)));
       }
     };
   });

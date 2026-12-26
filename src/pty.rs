@@ -8,8 +8,8 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -18,6 +18,8 @@ use std::{
 use tokio::sync::broadcast;
 
 pub const MAX_TERMINALS: usize = 16;
+/// Exited terminals stay listable, but the registry keeps only the newest few.
+const MAX_EXITED_TERMINALS: usize = 16;
 pub const SCROLLBACK_CAP: usize = 256 * 1024;
 pub const MAX_WRITE_BYTES: usize = 64 * 1024;
 const BROADCAST_CAP: usize = 256;
@@ -82,6 +84,8 @@ struct PtySession {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    registry: Weak<Mutex<PtyRegistry>>,
+    slot_released: AtomicBool,
 }
 
 impl PtySession {
@@ -121,18 +125,126 @@ impl PtySession {
         if let Ok(mut master) = self.master.lock() {
             *master = None;
         }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.alive {
-            state.alive = false;
-            let _ = self.tx.send(PtyChunk::Exit(state.exit_code));
+        let (emit_exit, exit_code) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let emit = state.alive;
+            if emit {
+                state.alive = false;
+            }
+            (emit, state.exit_code)
+        };
+        self.release_slot();
+        if emit_exit {
+            let _ = self.tx.send(PtyChunk::Exit(exit_code));
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.alive
+    }
+
+    fn release_slot(&self) {
+        if self.slot_released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+        registry.active = registry.active.saturating_sub(1);
+        evict_exited(&mut registry);
+    }
+}
+
+fn evict_exited(registry: &mut PtyRegistry) {
+    while registry
+        .sessions
+        .values()
+        .filter(|session| !session.is_alive())
+        .count()
+        > registry.max_exited
+    {
+        let Some(oldest) = registry
+            .sessions
+            .iter()
+            .filter(|(_, session)| !session.is_alive())
+            .min_by_key(|(_, session)| session.created_seq)
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
+        registry.sessions.remove(&oldest);
+    }
+}
+
+struct PtyRegistry {
+    sessions: HashMap<String, Arc<PtySession>>,
+    creating: usize,
+    active: usize,
+    max_exited: usize,
+    #[cfg(test)]
+    peak_occupied: usize,
+    #[cfg(test)]
+    spawn_attempts: usize,
+}
+
+/// Reserves a terminal slot before any PTY or shell is created. Dropping an
+/// uncommitted reservation releases the slot; committing transfers it to the
+/// registered session, which releases it exactly once on close or exit.
+struct SlotReservation<'a> {
+    manager: &'a PtyManager,
+    held: bool,
+}
+
+impl<'a> SlotReservation<'a> {
+    fn acquire(manager: &'a PtyManager) -> PtyResult<Self> {
+        let mut registry = manager.lock_registry();
+        let occupied = registry.creating + registry.active;
+        if occupied >= manager.limit {
+            return Err(PtyError::Limit(format!(
+                "maximum concurrent terminals reached ({})",
+                manager.limit
+            )));
+        }
+        registry.creating += 1;
+        #[cfg(test)]
+        {
+            let occupied = registry.creating + registry.active;
+            if occupied > registry.peak_occupied {
+                registry.peak_occupied = occupied;
+            }
+        }
+        Ok(Self {
+            manager,
+            held: true,
+        })
+    }
+
+    fn commit(mut self, id: String, session: Arc<PtySession>) {
+        let mut registry = self.manager.lock_registry();
+        self.held = false;
+        registry.creating = registry.creating.saturating_sub(1);
+        registry.active += 1;
+        registry.sessions.insert(id, session);
+        evict_exited(&mut registry);
+    }
+}
+
+impl Drop for SlotReservation<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            let mut registry = self.manager.lock_registry();
+            registry.creating = registry.creating.saturating_sub(1);
         }
     }
 }
 
 /// Thread-safe registry of interactive PTY terminals owned by the daemon.
 pub struct PtyManager {
-    sessions: Mutex<HashMap<String, Arc<PtySession>>>,
+    registry: Arc<Mutex<PtyRegistry>>,
     next_seq: AtomicU64,
+    limit: usize,
 }
 
 impl Default for PtyManager {
@@ -143,10 +255,33 @@ impl Default for PtyManager {
 
 impl PtyManager {
     pub fn new() -> Self {
+        Self::with_limits(MAX_TERMINALS, MAX_EXITED_TERMINALS)
+    }
+
+    #[cfg(test)]
+    fn with_limit(limit: usize) -> Self {
+        Self::with_limits(limit, MAX_EXITED_TERMINALS)
+    }
+
+    fn with_limits(limit: usize, max_exited: usize) -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
+            registry: Arc::new(Mutex::new(PtyRegistry {
+                sessions: HashMap::new(),
+                creating: 0,
+                active: 0,
+                max_exited,
+                #[cfg(test)]
+                peak_occupied: 0,
+                #[cfg(test)]
+                spawn_attempts: 0,
+            })),
             next_seq: AtomicU64::new(1),
+            limit,
         }
+    }
+
+    fn lock_registry(&self) -> MutexGuard<'_, PtyRegistry> {
+        self.registry.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn create(
@@ -167,14 +302,7 @@ impl PtyManager {
         title: Option<String>,
         session_id: Option<String>,
     ) -> PtyResult<TerminalInfo> {
-        {
-            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if map.len() >= MAX_TERMINALS {
-                return Err(PtyError::Limit(format!(
-                    "maximum concurrent terminals reached ({MAX_TERMINALS})"
-                )));
-            }
-        }
+        let reservation = SlotReservation::acquire(self)?;
 
         let workspace = workspace
             .canonicalize()
@@ -229,7 +357,11 @@ impl PtyManager {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
 
-        let mut child = pair.slave.spawn_command(cmd).map_err(|e| {
+        #[cfg(test)]
+        {
+            self.lock_registry().spawn_attempts += 1;
+        }
+        let child = pair.slave.spawn_command(cmd).map_err(|e| {
             tracing::warn!(
                 session_id = ?session_id,
                 shell = %shell,
@@ -266,20 +398,10 @@ impl PtyManager {
             master: Mutex::new(Some(pair.master)),
             writer: Mutex::new(Some(writer)),
             killer: Mutex::new(killer),
+            registry: Arc::downgrade(&self.registry),
+            slot_released: AtomicBool::new(false),
         });
-
-        {
-            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if map.len() >= MAX_TERMINALS {
-                drop(map);
-                session.terminate();
-                let _ = child.wait();
-                return Err(PtyError::Limit(format!(
-                    "maximum concurrent terminals reached ({MAX_TERMINALS})"
-                )));
-            }
-            map.insert(id.clone(), Arc::clone(&session));
-        }
+        reservation.commit(id.clone(), Arc::clone(&session));
 
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(COALESCE_CHANNEL_CAP);
         let child_slot: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>> =
@@ -305,27 +427,32 @@ impl PtyManager {
                     .take()
                     .and_then(|mut child| child.wait().ok())
                     .map(|status| status.exit_code() as i32);
-                let mut state = flush_session
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if state.alive {
-                    state.alive = false;
-                    state.exit_code = exit_code;
-                    tracing::info!(
-                        terminal_id = %flush_session.id,
-                        session_id = ?flush_session.session_id,
-                        exit_code = ?exit_code,
-                        "PTY terminal exited"
-                    );
+                let emit_exit = {
+                    let mut state = flush_session
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if state.alive {
+                        state.alive = false;
+                        state.exit_code = exit_code;
+                        tracing::info!(
+                            terminal_id = %flush_session.id,
+                            session_id = ?flush_session.session_id,
+                            exit_code = ?exit_code,
+                            "PTY terminal exited"
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                };
+                flush_session.release_slot();
+                if emit_exit {
                     let _ = flush_session.tx.send(PtyChunk::Exit(exit_code));
                 }
             })
             .map_err(|e| {
-                self.sessions
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .remove(&id);
+                self.lock_registry().sessions.remove(&id);
                 session.terminate();
                 if let Some(mut child) = child_slot
                     .lock()
@@ -371,10 +498,7 @@ impl PtyManager {
                 drop(chunk_tx);
             })
             .map_err(|e| {
-                self.sessions
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .remove(&id);
+                self.lock_registry().sessions.remove(&id);
                 session.terminate();
                 if let Some(mut child) = child_slot
                     .lock()
@@ -403,8 +527,8 @@ impl PtyManager {
     pub fn list(&self, workspace_filter: Option<&Path>) -> Vec<TerminalInfo> {
         let filter = workspace_filter.map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
         let mut sessions: Vec<Arc<PtySession>> = {
-            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            map.values().cloned().collect()
+            let registry = self.lock_registry();
+            registry.sessions.values().cloned().collect()
         };
         sessions.sort_by_key(|s| s.created_seq);
         sessions
@@ -474,8 +598,8 @@ impl PtyManager {
 
     pub fn close(&self, terminal_id: &str) -> PtyResult<()> {
         let session = {
-            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            map.remove(terminal_id)
+            let mut registry = self.lock_registry();
+            registry.sessions.remove(terminal_id)
         }
         .ok_or_else(|| PtyError::NotFound(format!("unknown terminal {terminal_id}")))?;
         tracing::debug!(
@@ -518,8 +642,8 @@ impl PtyManager {
 
     pub fn shutdown_all(&self) {
         let sessions: Vec<Arc<PtySession>> = {
-            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            map.drain().map(|(_, s)| s).collect()
+            let mut registry = self.lock_registry();
+            registry.sessions.drain().map(|(_, s)| s).collect()
         };
         if !sessions.is_empty() {
             tracing::info!(count = sessions.len(), "shutting down PTY terminals");
@@ -530,10 +654,23 @@ impl PtyManager {
     }
 
     fn get(&self, terminal_id: &str) -> PtyResult<Arc<PtySession>> {
-        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(terminal_id)
+        let registry = self.lock_registry();
+        registry
+            .sessions
+            .get(terminal_id)
             .cloned()
             .ok_or_else(|| PtyError::NotFound(format!("unknown terminal {terminal_id}")))
+    }
+
+    #[cfg(test)]
+    fn counts(&self) -> (usize, usize, usize, usize) {
+        let registry = self.lock_registry();
+        (
+            registry.peak_occupied,
+            registry.spawn_attempts,
+            registry.active,
+            registry.creating,
+        )
     }
 }
 
@@ -653,10 +790,10 @@ fn build_shell_command(shell: &str) -> CommandBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{COALESCE_MAX_BYTES, PtyChunk, PtyManager, coalesce_loop};
+    use super::{COALESCE_MAX_BYTES, MAX_TERMINALS, PtyChunk, PtyError, PtyManager, coalesce_loop};
     use std::{
         path::PathBuf,
-        sync::mpsc,
+        sync::{Arc, Barrier, mpsc},
         thread,
         time::{Duration, Instant},
     };
@@ -810,6 +947,178 @@ mod tests {
         );
         let actual: Vec<u8> = frames.into_iter().flatten().collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn failed_and_closed_creates_release_their_reserved_slot() {
+        let mgr = PtyManager::with_limit(1);
+        let missing = PathBuf::from("/definitely/missing/praxis-pty-workspace");
+        for _ in 0..3 {
+            assert!(matches!(
+                mgr.create(missing.clone(), 80, 24, None),
+                Err(PtyError::Invalid(_))
+            ));
+        }
+        let (_, _, active, creating) = mgr.counts();
+        assert_eq!((active, creating), (0, 0));
+
+        let info = mgr
+            .create(PathBuf::from("/tmp"), 80, 24, None)
+            .expect("create");
+        assert!(matches!(
+            mgr.create(PathBuf::from("/tmp"), 80, 24, None),
+            Err(PtyError::Limit(_))
+        ));
+        mgr.close(&info.terminal_id).expect("close");
+        let (_, _, active, creating) = mgr.counts();
+        assert_eq!((active, creating), (0, 0));
+
+        let again = mgr
+            .create(PathBuf::from("/tmp"), 80, 24, None)
+            .expect("create after close");
+        mgr.close(&again.terminal_id).expect("close");
+    }
+
+    #[test]
+    fn concurrent_creates_reserve_before_spawn_and_cap_launches() {
+        const REQUESTS: usize = 20;
+        let mgr = Arc::new(PtyManager::new());
+        let barrier = Arc::new(Barrier::new(REQUESTS));
+        let handles: Vec<_> = (0..REQUESTS)
+            .map(|_| {
+                let mgr = Arc::clone(&mgr);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    barrier.wait();
+                    mgr.create(PathBuf::from("/tmp"), 80, 24, Some("race".into()))
+                        .map(|info| info.terminal_id)
+                })
+            })
+            .collect();
+        let mut admitted = Vec::new();
+        let mut limited = 0;
+        let mut other = 0;
+        for handle in handles {
+            match handle.join().expect("join create worker") {
+                Ok(id) => admitted.push(id),
+                Err(PtyError::Limit(_)) => limited += 1,
+                Err(_) => other += 1,
+            }
+        }
+        assert_eq!(admitted.len(), MAX_TERMINALS);
+        assert_eq!(limited, REQUESTS - MAX_TERMINALS);
+        assert_eq!(other, 0);
+        let (peak, spawns, active, creating) = mgr.counts();
+        assert_eq!(
+            peak, MAX_TERMINALS,
+            "peak occupancy includes reserved creators"
+        );
+        assert_eq!(
+            spawns, MAX_TERMINALS,
+            "rejected requests must not launch a shell"
+        );
+        assert_eq!((active, creating), (MAX_TERMINALS, 0));
+
+        for id in admitted {
+            mgr.close(&id).expect("close admitted terminal");
+        }
+        let (_, _, active, creating) = mgr.counts();
+        assert_eq!((active, creating), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn process_exit_releases_the_slot_once() {
+        let mgr = PtyManager::with_limit(1);
+        let info = mgr
+            .create(PathBuf::from("/tmp"), 80, 24, Some("exit-release".into()))
+            .expect("create pty");
+        let (_replay, alive, _exit_code, mut rx) =
+            mgr.subscribe(&info.terminal_id).expect("subscribe");
+        assert!(alive);
+        mgr.write(&info.terminal_id, b"exit 0\n").expect("write");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for PTY exit");
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(PtyChunk::Exit(_))) => break,
+                Ok(Ok(PtyChunk::Output(_)))
+                | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Err(_) => panic!("timed out waiting for PTY exit"),
+            }
+        }
+
+        let (_, _, active, creating) = mgr.counts();
+        assert_eq!(
+            (active, creating),
+            (0, 0),
+            "exit returns the concurrency slot"
+        );
+        let next = mgr
+            .create(PathBuf::from("/tmp"), 80, 24, Some("next".into()))
+            .expect("create after exit");
+        assert_eq!(mgr.list(None).len(), 2, "exited terminal stays listable");
+        mgr.close(&info.terminal_id).expect("close exited");
+        mgr.close(&next.terminal_id).expect("close next");
+        let (_, _, active, creating) = mgr.counts();
+        assert_eq!((active, creating), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn exited_terminal_retention_is_capped() {
+        let mgr = PtyManager::with_limits(1, 1);
+        let first = mgr
+            .create(PathBuf::from("/tmp"), 80, 24, Some("first".into()))
+            .expect("create first");
+        let (_replay, alive, _exit_code, mut rx) =
+            mgr.subscribe(&first.terminal_id).expect("subscribe first");
+        assert!(alive);
+        mgr.write(&first.terminal_id, b"exit 0\n")
+            .expect("write first");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for first exit");
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(PtyChunk::Exit(_))) => break,
+                Ok(Ok(PtyChunk::Output(_)))
+                | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Err(_) => panic!("timed out waiting for first exit"),
+            }
+        }
+        assert_eq!(mgr.list(None).len(), 1);
+
+        let second = mgr
+            .create(PathBuf::from("/tmp"), 80, 24, Some("second".into()))
+            .expect("create second");
+        let (_replay, alive, _exit_code, mut rx) = mgr
+            .subscribe(&second.terminal_id)
+            .expect("subscribe second");
+        assert!(alive);
+        mgr.write(&second.terminal_id, b"exit 0\n")
+            .expect("write second");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for second exit");
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(PtyChunk::Exit(_))) => break,
+                Ok(Ok(PtyChunk::Output(_)))
+                | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Err(_) => panic!("timed out waiting for second exit"),
+            }
+        }
+
+        let listed = mgr.list(None);
+        assert_eq!(listed.len(), 1, "oldest exited terminal is evicted");
+        assert_eq!(listed[0].terminal_id, second.terminal_id);
+        assert!(mgr.snapshot_state(&first.terminal_id).is_none());
+        assert!(mgr.snapshot_state(&second.terminal_id).is_some());
+        mgr.close(&second.terminal_id).expect("close second");
     }
 
     #[test]

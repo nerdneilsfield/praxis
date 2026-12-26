@@ -12,7 +12,7 @@ import {
   Webhook,
   X,
 } from "lucide-react";
-import { rpc } from "../rpc/client";
+import { rpc } from "../rpc/connection";
 import { useAppStore } from "../stores/app";
 
 const IM_TARGETS_STORAGE_KEY = "praxis-im-targets-v1";

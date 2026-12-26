@@ -15,7 +15,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import { useAppStore } from "../../stores/app";
 
 export type MemoryScope = "project" | "global";

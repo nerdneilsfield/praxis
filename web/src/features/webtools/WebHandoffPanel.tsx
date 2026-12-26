@@ -12,7 +12,7 @@ import {
   Map as MapIcon,
   Share2,
 } from "lucide-react";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import type {
   HandoffResult,
   WebCrawlResult,

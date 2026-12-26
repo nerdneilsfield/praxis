@@ -350,7 +350,11 @@ pub async fn bind_local_handler(
                             return;
                         }
                     };
-                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut upstream).await;
+                let mut shutdown = conn_state.shutdown.clone();
+                tokio::select! {
+                    _ = shutdown.changed() => {}
+                    _ = tokio::io::copy_bidirectional(&mut tcp, &mut upstream) => {}
+                }
             });
         }
     });
@@ -439,6 +443,12 @@ pub async fn proxy_handler(
         return (StatusCode::BAD_REQUEST, "invalid forwarded port path").into_response();
     };
 
+    let is_ws = is_websocket_upgrade(req.method(), req.headers());
+    let session = if is_ws {
+        state.auth.browser_session(req.headers())
+    } else {
+        None
+    };
     if !state.auth.is_authenticated(req.headers(), peer.ip()) {
         tracing::warn!(
             peer = %peer.ip(),
@@ -448,7 +458,6 @@ pub async fn proxy_handler(
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
 
-    let is_ws = is_websocket_upgrade(req.method(), req.headers());
     if (is_ws || !is_safe_method(req.method()))
         && let Err(msg) = state.auth.verify_origin(req.headers(), peer.ip())
     {
@@ -493,7 +502,7 @@ pub async fn proxy_handler(
     };
 
     if is_ws {
-        handle_websocket_proxy(state, info, upstream_target, req).await
+        handle_websocket_proxy(state, info, upstream_target, req, session).await
     } else {
         handle_http_proxy(state, info, upstream_target, req).await
     }
@@ -1239,6 +1248,7 @@ async fn handle_websocket_proxy(
     info: ForwardedPortInfo,
     upstream_target: String,
     req: Request,
+    session: Option<super::auth::BrowserSession>,
 ) -> Response {
     let (mut parts, _body) = req.into_parts();
     let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
@@ -1328,7 +1338,7 @@ async fn handle_websocket_proxy(
 
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| bridge_websocket(socket, upstream, remainder))
+        .on_upgrade(move |socket| bridge_websocket(socket, upstream, remainder, session))
 }
 
 fn build_ws_upgrade_request(
@@ -1407,12 +1417,13 @@ async fn bridge_websocket(
     browser_ws: WebSocket,
     upstream: Box<dyn AsyncReadWrite>,
     remainder: Vec<u8>,
+    session: Option<super::auth::BrowserSession>,
 ) {
     let (mut ws_tx, mut ws_rx) = browser_ws.split();
     let (up_read, mut up_write) = tokio::io::split(upstream);
     let mut reader = UpstreamStreamReader::new(up_read, remainder);
 
-    let mut up_to_browser = tokio::spawn(async move {
+    let up_to_browser = async move {
         let mut frag_opcode: Option<u8> = None;
         let mut frag_buf: Vec<u8> = Vec::new();
 
@@ -1487,9 +1498,9 @@ async fn bridge_websocket(
             }
         }
         let _ = ws_tx.close().await;
-    });
+    };
 
-    let mut browser_to_up = tokio::spawn(async move {
+    let browser_to_up = async move {
         while let Some(Ok(msg)) = ws_rx.next().await {
             let (opcode, data, is_close) = match msg {
                 Message::Text(text) => (0x1u8, text.as_bytes().to_vec(), false),
@@ -1509,17 +1520,15 @@ async fn bridge_websocket(
             }
         }
         let _ = up_write.shutdown().await;
-    });
+    };
 
+    // Both forwarding futures own their socket halves. Dropping the losing
+    // futures closes both directions, including writes blocked on backpressure.
     tokio::select! {
-        _ = &mut up_to_browser => {
-            browser_to_up.abort();
-            let _ = browser_to_up.await;
-        }
-        _ = &mut browser_to_up => {
-            up_to_browser.abort();
-            let _ = up_to_browser.await;
-        }
+        biased;
+        _ = super::auth::BrowserSession::ended(session) => {}
+        _ = up_to_browser => {}
+        _ = browser_to_up => {}
     }
 }
 

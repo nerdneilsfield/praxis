@@ -4,6 +4,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src/lib.rs src/main.rs ./src/
 COPY benches/session_resume.rs ./benches/
+COPY crates/praxis-client/ ./crates/praxis-client/
 COPY third_party/ ./third_party/
 COPY relay/Cargo.toml ./relay/
 COPY relay/src/ ./relay/src/

@@ -4933,6 +4933,15 @@ impl App {
         }
     }
 
+    /// Claim a pending decision on the tab or peek showing `session`.
+    fn claim_decision(&mut self, session: &str, decision: &str) -> bool {
+        self.tabs
+            .iter_mut()
+            .chain(self.peeks.iter_mut())
+            .find(|tab| tab.session.as_deref() == Some(session))
+            .is_some_and(|tab| tab.claim_decision(decision))
+    }
+
     fn board_key(&mut self, key: KeyEvent) -> Effects {
         if matches!(
             key.code,
@@ -4987,16 +4996,24 @@ impl App {
                 })
                 .map(|question| question.id.clone());
             return match (decision, accepted) {
-                (Some(decision), Some(accepted)) => vec![(
-                    id,
-                    Effect::Answer {
-                        session,
-                        decision,
-                        accepted,
-                        remember: false,
-                        answers: None,
-                    },
-                )],
+                (Some(decision), Some(accepted)) => {
+                    if !self.claim_decision(&session, &decision) {
+                        if let Some(board) = self.board.as_mut() {
+                            board.hint = Some("已提交，等待主机确认".into());
+                        }
+                        return Vec::new();
+                    }
+                    vec![(
+                        id,
+                        Effect::Answer {
+                            session,
+                            decision,
+                            accepted,
+                            remember: false,
+                            answers: None,
+                        },
+                    )]
+                }
                 _ => Vec::new(),
             };
         }
@@ -5663,9 +5680,39 @@ impl App {
             if tab.questions.iter().any(|question| question.id == decision) {
                 tab.moot(decision);
                 if let Some(session) = &tab.session {
-                    self.waiting.retain(|(id, _)| id != session);
+                    self.waiting.retain(|(id, _)| id.as_str() != session);
                 }
             }
+        }
+    }
+
+    /// A committed decision record fetched with `decision/get` after an
+    /// unconfirmed answer; settle the tab without resending `decision/answer`.
+    pub fn reconciled(&mut self, session: &str, payload: &Value) {
+        let id = payload["decision_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let hint = match payload["accepted"] == true {
+            true => "主机记录为已接受".to_owned(),
+            false => "主机记录为未接受".to_owned(),
+        };
+        let mut found = false;
+        for tab in self.tabs.iter_mut().chain(self.peeks.iter_mut()) {
+            if tab.decision_pending(&id) {
+                tab.resolved(payload);
+                tab.hint = Some(hint.clone());
+                found = true;
+            }
+        }
+        self.waiting.retain(|(id, _)| id != session);
+        if !found
+            && let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.session.as_deref() == Some(session))
+        {
+            tab.hint = Some(hint);
         }
     }
 
@@ -5681,6 +5728,7 @@ impl App {
                 .cloned()
             {
                 tab.hint = Some(hint.clone());
+                tab.release_decision(decision);
                 tab.ask(question);
                 found = true;
             }

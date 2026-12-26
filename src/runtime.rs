@@ -1,51 +1,51 @@
+mod host_rpc;
+mod kernel;
 use crate::{
     ControlOp, Result, TurnOp,
     agent::{Delegation, Execute, LocalAgents},
-    cancel::{Cancellation, ProcessGroup, set_pdeathsig},
-    config::{Execution, ModelCatalog, Sandbox, SandboxMode, SessionConfig},
-    daemon,
+    cancel::Cancellation,
+    config::{ModelCatalog, SessionConfig},
     history::{self, History, TurnWatch, text_of},
     host::{self, Request},
     mcp::Mcp,
     mode::Mode,
-    rpc::{
-        client::{RpcClient, RpcClientError},
-        types::{
-            AgentCallerParams, AgentListResult, AgentSendParams, AgentSendResult, AgentSpawnParams,
-            AgentSpawnResult, AgentStatusResult, AgentTargetParams, AgentWaitNotification,
-            AgentWaitParams, CallOutputParams, ControlApplyResult, EmptyResult, GroupAddParams,
-            GroupCancelResult, GroupGetResult, GroupMembersResult, GroupNameParams,
-            GroupSendParams, GroupSendResult, GroupWaitNotification, GroupWaitParams, OutputPage,
-            PeerEventsParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-            ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
-            SessionAskNotification, SessionAskParams, SessionEnqueueParams, SessionForkParams,
-            SessionForkResult, SessionIdParams, SessionNotification, SessionPeerControlParams,
-            SessionPeerStatusResult, SessionPeersResult, SessionQuestionReplyParams,
-            SessionUnwatchParams, SessionWatchParams, SessionWatchResult, SessionWatchesParams,
-            SessionWatchesResult,
-        },
+    rpc::types::{
+        AgentCallerParams, AgentListResult, AgentSendParams, AgentSendResult, AgentSpawnParams,
+        AgentSpawnResult, AgentStatusResult, AgentTargetParams, CallOutputParams,
+        ControlApplyResult, EmptyResult, GroupAddParams, GroupCancelResult, GroupGetResult,
+        GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult, OutputPage,
+        ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
+        ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionEnqueueParams,
+        SessionForkParams, SessionForkResult, SessionIdParams, SessionPeerControlParams,
+        SessionPeerStatusResult, SessionPeersResult, SessionQuestionReplyParams,
+        SessionUnwatchParams, SessionWatchParams, SessionWatchResult, SessionWatchesParams,
+        SessionWatchesResult,
     },
     schedule::ScheduleKind,
     skills::Skills,
     undo,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use host_rpc::{
+    daemon_call, stream_daemon_ask, stream_daemon_events, stream_daemon_group_wait,
+    stream_daemon_sleep, stream_daemon_wait,
+};
+use kernel::{Files, KernelEnd};
+pub(crate) use kernel::{Kernels, spawn_daemon_child};
+
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    env,
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::{
-        fs::DirBuilderExt,
         io::AsRawFd,
         net::{UnixDatagram, UnixStream},
-        process::{CommandExt, ExitStatusExt},
+        process::ExitStatusExt,
     },
-    path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    path::Path,
+    process::ExitStatus,
     sync::{
-        Arc, LazyLock, OnceLock,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -76,6 +76,8 @@ pub(crate) fn exit_code(status: ExitStatus) -> i32 {
         .or_else(|| status.signal().map(|s| 128 + s))
         .unwrap_or(-1)
 }
+
+const MAX_SLEEP_MS: u64 = 12 * 60 * 60 * 1000;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -165,61 +167,6 @@ fn run_goal_check(
     Ok(GoalCheck { exit_code, output })
 }
 
-#[derive(Default)]
-pub(crate) struct Kernels {
-    bash: Option<Kernel>,
-    python: Option<Kernel>,
-    excluded: Vec<String>,
-    shell: String,
-    patterns: Vec<String>,
-    sandbox: Sandbox,
-}
-
-struct Kernel {
-    child: Option<std::process::Child>,
-    group: Option<ProcessGroup>,
-    /// The host's end of the channel the interpreter's programs send their
-    /// requests over.
-    channel: UnixDatagram,
-    /// Captured stderr from the sandbox launcher and interpreter itself.
-    stderr: File,
-}
-
-impl Kernel {
-    fn stderr_pos(&mut self) -> u64 {
-        self.stderr.seek(SeekFrom::End(0)).unwrap_or(0)
-    }
-
-    fn read_stderr(&mut self, offset: u64) -> String {
-        read_stderr_from(&mut self.stderr, offset)
-    }
-}
-
-fn read_stderr_from(file: &mut File, offset: u64) -> String {
-    const LIMIT: u64 = 4096;
-    let Ok(end) = file.seek(SeekFrom::End(0)) else {
-        return String::new();
-    };
-    if end <= offset {
-        return String::new();
-    }
-    let start = offset.max(end.saturating_sub(LIMIT));
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return String::new();
-    }
-    let mut bytes = Vec::new();
-    let _ = Read::by_ref(file).take(LIMIT).read_to_end(&mut bytes);
-    let text = String::from_utf8_lossy(&bytes).trim().to_owned();
-    if text.is_empty() {
-        return String::new();
-    }
-    if start > offset {
-        format!("[truncated]\n{text}")
-    } else {
-        text
-    }
-}
-
 fn snippet_bytes(text: &str, max_bytes: usize) -> &str {
     let trimmed = text.trim();
     if trimmed.len() <= max_bytes {
@@ -264,243 +211,6 @@ where
     });
 }
 
-impl Drop for Kernel {
-    fn drop(&mut self) {
-        if let (Some(group), Some(child)) = (self.group.take(), self.child.take()) {
-            let _ = group.stop(child);
-        }
-    }
-}
-
-const BASH: &str = r#"
-exec 3<&0 </dev/null
-while IFS=' ' read -r _prx_status PRAXIS_HOST PRAXIS_CALL_TOKEN <&3; do
-    export PRAXIS_HOST PRAXIS_CALL_TOKEN
-    # The program and the log are under the name of the status directory.
-    _prx_dir="$PRAXIS_EXEC_DIR/${_prx_status##*/}"
-    if [ -f "$_prx_dir/web_url" ]; then
-        IFS= read -r PRAXIS_WEB_URL <"$_prx_dir/web_url"
-        export PRAXIS_WEB_URL
-    else
-        unset PRAXIS_WEB_URL
-    fi
-    . "$_prx_dir/input" 3<&- >|"$_prx_dir/log" 2>&1
-    _prx_rc=$?
-    unset PRAXIS_HOST PRAXIS_CALL_TOKEN PRAXIS_WEB_URL
-    builtin printf '%s\n%s\n' "$_prx_rc" "$PWD" >"$_prx_status/status"
-done
-"#;
-
-const PYTHON: &str = r#"
-import os, sys, traceback, ast, asyncio, inspect
-_root = os.environ.get("PRAXIS_PYTHON")
-if _root:
-    sys.path.insert(0, _root)
-import praxis
-control = os.fdopen(os.dup(0))
-os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
-null = os.dup(1)
-ns = {"__name__": "__main__", "praxis": praxis}
-loop = asyncio.new_event_loop()
-asyncio.set_event_loop(loop)
-for line in control:
-    # The program and the log are under the name of the status directory.
-    report, host, token = line.split()
-    root = os.path.join(os.environ["PRAXIS_EXEC_DIR"], os.path.basename(report))
-    os.environ.update(PRAXIS_HOST=host, PRAXIS_CALL_TOKEN=token)
-    _web_url_path = os.path.join(root, "web_url")
-    if os.path.isfile(_web_url_path):
-        with open(_web_url_path) as _wf:
-            _web_url = _wf.read().strip()
-        if _web_url:
-            os.environ["PRAXIS_WEB_URL"] = _web_url
-        else:
-            os.environ.pop("PRAXIS_WEB_URL", None)
-    else:
-        os.environ.pop("PRAXIS_WEB_URL", None)
-    with open(root+"/log", "wb") as log:
-        os.dup2(log.fileno(), 1)
-        os.dup2(log.fileno(), 2)
-    status = 0
-    try:
-        with open(root+"/input") as f:
-            code = compile(f.read(), "<praxis>", "exec", ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
-        result = eval(code, ns)
-        if inspect.isawaitable(result):
-            loop.run_until_complete(result)
-    except SystemExit as exc:
-        if isinstance(exc.code, int):
-            code = int(exc.code)
-            status = code if -2147483648 <= code <= 2147483647 else 1
-        else:
-            status = int(exc.code is not None)
-        if isinstance(exc.code, str):
-            print(exc.code, file=sys.stderr)
-    except BaseException:
-        traceback.print_exc()
-        status = 1
-    finally:
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os.dup2(null, 1)
-        os.dup2(null, 2)
-        os.environ.pop("PRAXIS_HOST", None)
-        os.environ.pop("PRAXIS_CALL_TOKEN", None)
-        os.environ.pop("PRAXIS_WEB_URL", None)
-    with open(report+"/status","w") as f:
-        print(status, os.getcwd(), sep=chr(10), file=f)
-"#;
-
-fn install_praxis(history: &History) -> Result<std::path::PathBuf> {
-    const SOURCE: &str = include_str!("python/praxis/__init__.py");
-    static HASH: LazyLock<String> = LazyLock::new(|| crate::sha256_hex(SOURCE.as_bytes()));
-    let dir = history.state.join(HASH.as_str());
-    let file = dir.join("praxis").join("__init__.py");
-    if !file.is_file() {
-        let parent = file.parent().unwrap();
-        std::fs::create_dir_all(parent)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(SOURCE.as_bytes())?;
-        if let Err(err) = temp.persist_noclobber(&file)
-            && err.error.kind() != io::ErrorKind::AlreadyExists
-        {
-            return Err(err.error.into());
-        }
-    }
-    Ok(dir)
-}
-
-/// Spawn persistent kernels on a process-lifetime thread so `PR_SET_PDEATHSIG`
-/// tracks daemon termination instead of per-turn `drive` threads returning.
-pub(crate) fn spawn_daemon_child(command: Command) -> io::Result<Child> {
-    type SpawnReq = (Command, mpsc::Sender<io::Result<Child>>);
-    static SPAWNER: OnceLock<mpsc::Sender<SpawnReq>> = OnceLock::new();
-    let tx = SPAWNER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<SpawnReq>();
-        thread::spawn(move || {
-            while let Ok((mut cmd, reply)) = rx.recv() {
-                set_pdeathsig(&mut cmd);
-                let _ = reply.send(cmd.spawn());
-            }
-        });
-        tx
-    });
-    let (reply_tx, reply_rx) = mpsc::channel();
-    tx.send((command, reply_tx))
-        .map_err(|_| io::Error::other("kernel spawner exited"))?;
-    reply_rx
-        .recv()
-        .map_err(|_| io::Error::other("kernel spawner closed"))?
-}
-
-impl Kernel {
-    /// Start an interpreter under `sandbox`. It runs one program for each
-    /// line `dir channel token` it reads, until its input closes.
-    fn start(
-        python: bool,
-        history: &History,
-        options: &Execution,
-        env_references: &[String],
-        sandbox: &Sandbox,
-    ) -> Result<Self> {
-        let exe = env::current_exe()?;
-        let mut paths = vec![exe.parent().unwrap().to_owned()];
-        paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
-        let artifacts = history.state.join("artifacts");
-        let mut command = if python {
-            let mut cmd =
-                crate::sandbox::command(sandbox, &history.workspace, &artifacts, "python3")?;
-            cmd.args(["-u", "-c", PYTHON]);
-            cmd
-        } else {
-            let mut cmd =
-                crate::sandbox::command(sandbox, &history.workspace, &artifacts, &options.shell)?;
-            cmd.args(["-c", BASH]);
-            cmd
-        };
-        let (channel, inherited) = UnixDatagram::pair()?;
-        channel.set_nonblocking(true)?;
-        let fd = inherited.as_raw_fd();
-        // Only async-signal-safe calls between fork and exec.
-        unsafe {
-            command.pre_exec(move || {
-                let done = if fd == host::CHANNEL_FD {
-                    libc::fcntl(fd, libc::F_SETFD, 0)
-                } else {
-                    libc::dup2(fd, host::CHANNEL_FD)
-                };
-                if done == -1 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-        options.filter_env(&mut command, env_references);
-        command.env_remove("PRAXIS_WEB_URL");
-        if python {
-            command.env("PRAXIS_PYTHON", install_praxis(history)?);
-            command.env("PRAXIS_SELF", &history.session);
-            match history::identity(&history.state, &history.session)? {
-                Some((Some(parent), _)) => {
-                    command.env("PRAXIS_PARENT", parent);
-                }
-                _ => {
-                    command.env_remove("PRAXIS_PARENT");
-                }
-            }
-        }
-        let stderr = tempfile::tempfile()?;
-        command
-            .process_group(0)
-            .env("PATH", env::join_paths(paths)?)
-            .env("PRAXIS_EXEC_DIR", history.state.join("exec"))
-            .current_dir(&history.workspace)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr.try_clone()?));
-        let child = spawn_daemon_child(command)?;
-        drop(inherited);
-        let group = ProcessGroup::new(&crate::cancel::Cancellation::new(), child.id() as i32)?;
-        Ok(Self {
-            child: Some(child),
-            group: Some(group),
-            channel,
-            stderr,
-        })
-    }
-}
-/// The files of one execution. The program and its log are kept under the
-/// state directory, where no confined program can write: one of another
-/// session could otherwise replace what an approved escalation runs. The
-/// exit status is the interpreter's to write, so it stays in a temporary
-/// directory. The pid of this process is in both names, so a later daemon
-/// removes them when this one ends without dropping them.
-struct Files {
-    program: PathBuf,
-    status: tempfile::TempDir,
-}
-
-impl Files {
-    fn new(state: &Path) -> Result<Self> {
-        let status = tempfile::Builder::new()
-            .prefix(&format!("prx-{}-", std::process::id()))
-            .tempdir_in("/tmp")?;
-        let program = state.join("exec").join(status.path().file_name().unwrap());
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&program)?;
-        Ok(Self { program, status })
-    }
-}
-
-impl Drop for Files {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.program);
-    }
-}
-
 fn progress_snapshot<'a>(
     log: &mut (impl Read + Seek),
     previous: &'a mut String,
@@ -528,19 +238,6 @@ fn progress_snapshot<'a>(
 }
 
 impl Kernels {
-    pub(crate) fn clear(&mut self) {
-        self.bash = None;
-        self.python = None;
-    }
-
-    pub(crate) fn active(&self) -> &'static str {
-        match (self.bash.is_some(), self.python.is_some()) {
-            (true, true) => "bash, python",
-            (true, false) => "bash",
-            (false, true) => "python",
-            (false, false) => "none",
-        }
-    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute(
         &mut self,
@@ -581,91 +278,14 @@ impl Kernels {
             std::fs::write(files.program.join("web_url"), url)?;
         }
         std::os::unix::fs::symlink(path.canonicalize()?, files.program.join("log"))?;
-        // Interpreters keep the options they started with, so new options
-        // replace them, and the program learns its state is gone.
-        let mut rebuilt = false;
-        if self.excluded != env_references
-            || self.shell != options.shell
-            || self.patterns != options.env_exclude
-            || self.sandbox != config.sandbox
-        {
-            rebuilt = if program.python {
-                self.python.is_some()
-            } else {
-                self.bash.is_some()
-            };
-            *self = Self {
-                excluded: env_references.to_vec(),
-                shell: options.shell.clone(),
-                patterns: options.env_exclude.clone(),
-                sandbox: config.sandbox.clone(),
-                ..Default::default()
-            };
-        }
-        let slot = if program.python {
-            &mut self.python
-        } else {
-            &mut self.bash
-        };
-        // An approved escalation runs in an interpreter of its own, outside
-        // the sandbox, that ends after this one program.
-        let unconfined = Sandbox {
-            mode: SandboxMode::Off,
-            ..Sandbox::default()
-        };
-        let sandbox = if program.escalate {
-            &unconfined
-        } else {
-            &config.sandbox
-        };
         let interpreter = if program.python { "python" } else { "bash" };
-        let mut kernel = if program.escalate {
-            Kernel::start(program.python, history, options, env_references, sandbox)?
-        } else {
-            match slot.take() {
-                Some(kernel)
-                    if !program.reset
-                        && kernel
-                            .group
-                            .as_ref()
-                            .unwrap()
-                            .observe_exit(kernel.child.as_ref().unwrap())?
-                            .is_none() =>
-                {
-                    kernel
-                }
-                Some(mut old) => {
-                    if !program.reset
-                        && let Some(code) = old
-                            .group
-                            .as_ref()
-                            .unwrap()
-                            .observe_exit(old.child.as_ref().unwrap())?
-                    {
-                        let cause = format_exit_cause(code as i32);
-                        let stderr = old.read_stderr(0);
-                        let stderr_snippet = snippet_bytes(&stderr, 512);
-                        tracing::warn!(
-                            interpreter,
-                            cause = %cause,
-                            stderr = %stderr_snippet,
-                            "previous kernel exited before execution; restarting"
-                        );
-                    }
-                    Kernel::start(program.python, history, options, env_references, sandbox)?
-                }
-                None => Kernel::start(program.python, history, options, env_references, sandbox)?,
-            }
-        };
+        let (mut kernel, rebuilt) = self.acquire(history, program, config, env_references)?;
         let mut log = File::open(&path)?;
         let stderr_offset = kernel.stderr_pos();
-        if let Err(err) = writeln!(
-            kernel.child.as_mut().unwrap().stdin.as_mut().unwrap(),
-            "{} fd:{} {}",
-            files.status.path().display(),
-            host::CHANNEL_FD,
-            token
-        ) {
+        // A deadline reached during startup follows the same cleanup path as a running call.
+        if let Err(err) = kernel.dispatch(files.status.path(), &token, &cancel)
+            && !cancel.is_cancelled()
+        {
             let stderr = kernel.read_stderr(stderr_offset);
             tracing::warn!(
                 interpreter,
@@ -675,7 +295,7 @@ impl Kernels {
                 "kernel stdin write failed"
             );
             return Err(if stderr.is_empty() {
-                err.into()
+                err
             } else {
                 format!("{err}\n{stderr}").into()
             });
@@ -728,29 +348,10 @@ impl Kernels {
                 cancel: &cancel,
             };
             loop {
-                if cancel.is_cancelled() {
-                    cancel.cancel();
-                    kernel
-                        .group
-                        .take()
-                        .unwrap()
-                        .stop(kernel.child.take().unwrap())?;
-                    break Ok((130, true, true, None));
-                }
-                if let Ok(text) = std::fs::read_to_string(&status_path)
-                    && let Some((code, cwd)) =
-                        text.strip_suffix('\n').and_then(|v| v.split_once('\n'))
-                    && let Ok(code) = code.parse::<i32>()
+                if let Some(end) =
+                    kernel.poll(&status_path, &cancel, history.cancellation(), deadline)?
                 {
-                    break Ok((code, false, false, Some(cwd.to_owned())));
-                }
-                if let Some(code) = kernel
-                    .group
-                    .as_ref()
-                    .unwrap()
-                    .observe_exit(kernel.child.as_ref().unwrap())?
-                {
-                    break Ok((code as i32, false, true, None));
+                    break Ok(end);
                 }
                 if let Some(id) = &execution_id
                     && preview_limit > 0
@@ -1077,7 +678,7 @@ impl Kernels {
                             } else {
                                 stored_session(history).and_then(|stored| {
                                     daemon_call::<_, SessionForkResult>(
-                                        &history.state,
+                                        history,
                                         "session/fork",
                                         SessionForkParams {
                                             expected_seq: None,
@@ -1361,12 +962,21 @@ impl Kernels {
                         req => {
                             let result = (|| -> Result<Value> {
                                 Ok(match req {
+                                    Request::BotDelivery { action, grant_id, delivery_id, text } => {
+                                        if !hosted {
+                                            return Err(host::failure("denied", "requires a daemon bot session"));
+                                        }
+                                        crate::daemon::delivery::bot_op(history, &json!({
+                                            "op": action, "grant_id": grant_id,
+                                            "delivery_id": delivery_id, "text": text,
+                                        }))?
+                                    }
                                     Request::BotWorkspaces | Request::BotCreateChat { .. } => {
                                         if !hosted || history.prompt_key()?.1.is_none() {
                                             return Err(host::failure("denied", "requires a daemon bot session"));
                                         }
                                         let mut list = daemon_call::<_, crate::rpc::types::WorkspaceListResult>(
-                                            &history.state, "workspace/list", crate::rpc::types::WorkspaceListParams::default(),
+                                            history, "workspace/list", crate::rpc::types::WorkspaceListParams::default(),
                                         )?;
                                         if let Some(ws) = history::bot_workspace(&history.state, &history.session)? {
                                             list.workspaces.retain(|path| path == &ws);
@@ -1375,7 +985,7 @@ impl Kernels {
                                             if !list.workspaces.contains(&workspace) {
                                                 return Err(host::failure("denied", "choose a registered workspace from praxis.workspaces()"));
                                             }
-                                            daemon_call::<_, Value>(&history.state, "session/create", json!({
+                                            daemon_call::<_, Value>(history, "session/create", json!({
                                                 "workspace": workspace,
                                                 "config": stored_session(history)?.config_path,
                                             }))?
@@ -1403,7 +1013,7 @@ impl Kernels {
                                                         &params.query,
                                                     );
                                             }
-                                            daemon_call::<_, Value>(&history.state, "session/search", params)?
+                                            daemon_call::<_, Value>(history, "session/search", params)?
                                         } else {
                                             let id = resolved
                                                 .session_id
@@ -1436,7 +1046,7 @@ impl Kernels {
                                                 history::resolve_session(&history.state, &id)?;
                                             history::check_bot_target(&history.state, &history.session, &resolved)?;
                                             daemon_call::<_, Value>(
-                                                &history.state,
+                                                history,
                                                 "session/historyAround",
                                                 crate::rpc::types::SessionHistoryAroundParams {
                                                     session_id: resolved,
@@ -2007,14 +1617,16 @@ impl Kernels {
                 }
             }
         });
-        let (status, timed_out, reset, cwd) = outcome?;
-        let cancelled = history.cancellation().is_cancelled();
-        let kernel_stderr = if timed_out || cancelled || cwd.is_none() {
+        let outcome = outcome?;
+        let cancelled = matches!(outcome, KernelEnd::Cancelled);
+        let timed_out = matches!(outcome, KernelEnd::TimedOut);
+        let reset = !matches!(outcome, KernelEnd::Reported { .. });
+        let kernel_stderr = if reset {
             kernel.read_stderr(stderr_offset)
         } else {
             String::new()
         };
-        if cancelled || timed_out {
+        if timed_out || cancelled {
             let cause = if cancelled { "cancelled" } else { "timeout" };
             let snippet = snippet_bytes(&kernel_stderr, 512);
             if snippet.is_empty() {
@@ -2035,18 +1647,15 @@ impl Kernels {
             }
         }
         if !reset && !program.escalate {
-            *slot = Some(kernel);
+            self.recycle(program.python, kernel);
         }
         let reset = (reset && !program.escalate) || rebuilt;
         if reset {
-            let cause = if rebuilt {
-                "config_changed".to_owned()
-            } else if cancelled {
-                "cancelled".to_owned()
-            } else if timed_out {
-                "timeout".to_owned()
-            } else {
-                format_exit_cause(status)
+            let cause = match &outcome {
+                KernelEnd::Cancelled => "cancelled".to_owned(),
+                KernelEnd::TimedOut => "timeout".to_owned(),
+                KernelEnd::Exited(status) => format_exit_cause(*status),
+                KernelEnd::Reported { .. } => "interpreter_replaced".to_owned(),
             };
             let snippet = snippet_bytes(&kernel_stderr, 512);
             if snippet.is_empty() {
@@ -2063,14 +1672,20 @@ impl Kernels {
         let file = File::open(path)?;
         let size = file.metadata()?.len();
         history.update_artifact_size(&output_id, size)?;
-        if cancelled {
-            return Ok(json!({"error":"turn cancelled","stateReset":reset,"outputId":output_id}));
-        }
-        if timed_out {
-            return Ok(
-                json!({"timedOut":true,"stateReset":reset,"elapsedMs":started.elapsed().as_millis(),"outputId":output_id}),
-            );
-        }
+        let (status, cwd) = match outcome {
+            KernelEnd::Cancelled => {
+                return Ok(
+                    json!({"error":"turn cancelled","stateReset":reset,"outputId":output_id}),
+                );
+            }
+            KernelEnd::TimedOut => {
+                return Ok(
+                    json!({"timedOut":true,"stateReset":reset,"elapsedMs":started.elapsed().as_millis(),"outputId":output_id}),
+                );
+            }
+            KernelEnd::Reported { code, cwd } => (code, Some(cwd)),
+            KernelEnd::Exited(code) => (code, None),
+        };
         let mut bytes = Vec::new();
         file.take(options.result_bytes as u64)
             .read_to_end(&mut bytes)?;
@@ -3517,7 +3132,7 @@ fn start_auto(
     }
     history.event_in("auto", "auto_started", &payload)?;
     daemon_call::<_, EmptyResult>(
-        &history.state,
+        history,
         "session/arm_auto",
         SessionIdParams {
             session_id: history.session.clone(),
@@ -3574,7 +3189,7 @@ fn enqueue_turn(history: &History, hosted: bool, op: TurnOp) -> Result<Value> {
     }
     let kind = op.kind();
     daemon_call::<_, EmptyResult>(
-        &history.state,
+        history,
         "session/enqueue",
         SessionEnqueueParams {
             session_id: history.session.clone(),
@@ -3626,7 +3241,7 @@ fn serve_agent(
         } => {
             if hosted {
                 let result = daemon_call::<_, AgentSpawnResult>(
-                    &history.state,
+                    history,
                     "agent/spawn",
                     AgentSpawnParams {
                         acp_connect_ms,
@@ -3687,7 +3302,7 @@ fn serve_agent(
                 );
             } else {
                 let result = daemon_call::<_, AgentSpawnResult>(
-                    &history.state,
+                    history,
                     "agent/reuse",
                     crate::rpc::types::AgentReuseParams {
                         session_id: history.session.clone(),
@@ -3705,7 +3320,7 @@ fn serve_agent(
         Request::AgentList => {
             let result = if hosted {
                 daemon_call::<_, AgentListResult>(
-                    &history.state,
+                    history,
                     "agent/list",
                     AgentCallerParams {
                         session_id: history.session.clone(),
@@ -3720,7 +3335,7 @@ fn serve_agent(
         Request::AgentStatus { session_id } => {
             let result = if hosted {
                 daemon_call::<_, AgentStatusResult>(
-                    &history.state,
+                    history,
                     "agent/status",
                     AgentTargetParams {
                         session_id: history.session.clone(),
@@ -3755,7 +3370,7 @@ fn serve_agent(
                 host::respond(stream, retain_for_owner(history, &text, &how));
             } else if hosted {
                 let result = daemon_call::<_, AgentSendResult>(
-                    &history.state,
+                    history,
                     "agent/send",
                     AgentSendParams {
                         turn_id,
@@ -3780,7 +3395,7 @@ fn serve_agent(
         } => {
             let result = if hosted {
                 daemon_call::<_, EmptyResult>(
-                    &history.state,
+                    history,
                     "agent/cancel",
                     crate::rpc::types::AgentCancelParams {
                         turn_id,
@@ -3867,7 +3482,7 @@ fn serve_handoff(stream: UnixStream, req: Request, history: &History, hosted: bo
                 format,
                 note,
             } => daemon_call::<_, crate::rpc::types::HandoffResult>(
-                &history.state,
+                history,
                 "session/handoff",
                 crate::rpc::types::SessionHandoffParams {
                     session_id: history.session.clone(),
@@ -3885,7 +3500,7 @@ fn serve_handoff(stream: UnixStream, req: Request, history: &History, hosted: bo
                 handoff_id,
                 session_id,
             } => daemon_call::<_, crate::rpc::types::HandoffResult>(
-                &history.state,
+                history,
                 "session/handoffRead",
                 crate::rpc::types::SessionHandoffReadParams {
                     handoff_id,
@@ -3938,7 +3553,7 @@ fn serve_schedule(stream: UnixStream, req: Request, history: &History, hosted: b
             parsed.and_then(|(kind, spec)| {
                 let target = session.unwrap_or_else(|| history.session.clone());
                 daemon_call::<_, ScheduleInfo>(
-                    &history.state,
+                    history,
                     "schedule/add",
                     ScheduleAddParams {
                         session_id: target,
@@ -3947,6 +3562,7 @@ fn serve_schedule(stream: UnixStream, req: Request, history: &History, hosted: b
                         spec,
                         caller: Some(history.session.clone()),
                         origin: None,
+                        client_msg_id: None,
                     },
                 )
                 .and_then(|info| Ok(serde_json::to_value(info)?))
@@ -3957,7 +3573,7 @@ fn serve_schedule(stream: UnixStream, req: Request, history: &History, hosted: b
             before,
             limit,
         } => daemon_call::<_, ScheduleRunsResult>(
-            &history.state,
+            history,
             "schedule/runs",
             ScheduleRunsParams {
                 schedule_id: Some(schedule_id),
@@ -3969,22 +3585,24 @@ fn serve_schedule(stream: UnixStream, req: Request, history: &History, hosted: b
         )
         .and_then(|res| Ok(serde_json::to_value(res)?)),
         Request::ScheduleList => daemon_call::<_, ScheduleListResult>(
-            &history.state,
+            history,
             "schedule/list",
             ScheduleListParams {
                 session_id: None,
                 caller: Some(history.session.clone()),
                 origin: None,
+                include_system: None,
             },
         )
         .and_then(|res| Ok(serde_json::to_value(res.schedules)?)),
         Request::ScheduleRemove { id } => daemon_call::<_, EmptyResult>(
-            &history.state,
+            history,
             "schedule/remove",
             ScheduleRemoveParams {
                 id,
                 caller: Some(history.session.clone()),
                 origin: None,
+                version: None,
             },
         )
         .map(|_| json!({})),
@@ -4008,7 +3626,7 @@ fn serve_jobs(stream: UnixStream, req: Request, history: &History, hosted: bool)
             name,
             wake,
         } => daemon_call::<_, crate::rpc::types::JobInfo>(
-            &history.state,
+            history,
             "jobs/start",
             crate::rpc::types::JobsStartParams {
                 session_id: history.session.clone(),
@@ -4023,7 +3641,7 @@ fn serve_jobs(stream: UnixStream, req: Request, history: &History, hosted: bool)
         .and_then(|info| Ok(serde_json::to_value(info)?)),
         Request::JobsList { session, state } => {
             daemon_call::<_, crate::rpc::types::JobsListResult>(
-                &history.state,
+                history,
                 "jobs/list",
                 crate::rpc::types::JobsListParams {
                     session_id: session,
@@ -4035,7 +3653,7 @@ fn serve_jobs(stream: UnixStream, req: Request, history: &History, hosted: bool)
             .and_then(|res| Ok(serde_json::to_value(res.jobs)?))
         }
         Request::JobsGet { id, session } => daemon_call::<_, crate::rpc::types::JobInfo>(
-            &history.state,
+            history,
             "jobs/get",
             crate::rpc::types::JobsGetParams {
                 job_id: id,
@@ -4051,7 +3669,7 @@ fn serve_jobs(stream: UnixStream, req: Request, history: &History, hosted: bool)
             limit,
             tail_bytes,
         } => daemon_call::<_, crate::rpc::types::JobsReadResult>(
-            &history.state,
+            history,
             "jobs/read",
             crate::rpc::types::JobsReadParams {
                 job_id: id,
@@ -4064,7 +3682,7 @@ fn serve_jobs(stream: UnixStream, req: Request, history: &History, hosted: bool)
         )
         .and_then(|res| Ok(serde_json::to_value(res)?)),
         Request::JobsStop { id } => daemon_call::<_, crate::rpc::types::JobInfo>(
-            &history.state,
+            history,
             "jobs/stop",
             crate::rpc::types::JobsStopParams {
                 job_id: id,
@@ -4091,7 +3709,7 @@ fn serve_ports(stream: UnixStream, req: Request, history: &History, hosted: bool
     let workspace = history.workspace.to_string_lossy().into_owned();
     let result = match req {
         Request::PortsForward { port, label } => daemon_call::<_, Value>(
-            &history.state,
+            history,
             "ports/forward",
             json!({
                 "port": port,
@@ -4101,14 +3719,14 @@ fn serve_ports(stream: UnixStream, req: Request, history: &History, hosted: bool
             }),
         ),
         Request::PortsList => daemon_call::<_, Value>(
-            &history.state,
+            history,
             "ports/list",
             json!({
                 "session_id": history.session,
             }),
         ),
         Request::PortsClose { id } => {
-            daemon_call::<_, Value>(&history.state, "ports/close", json!({ "id": id }))
+            daemon_call::<_, Value>(history, "ports/close", json!({ "id": id }))
         }
         _ => Err(host::failure("invalid", "not a ports request")),
     };
@@ -4140,7 +3758,7 @@ fn serve_memory(stream: UnixStream, req: Request, history: &History, hosted: boo
             query,
             limit,
         } => daemon_call::<_, Value>(
-            &history.state,
+            history,
             "memory/list",
             json!({
                 "scope": scope,
@@ -4156,7 +3774,7 @@ fn serve_memory(stream: UnixStream, req: Request, history: &History, hosted: boo
             kind,
             limit,
         } => daemon_call::<_, Value>(
-            &history.state,
+            history,
             "memory/search",
             json!({
                 "query": query,
@@ -4176,7 +3794,7 @@ fn serve_memory(stream: UnixStream, req: Request, history: &History, hosted: boo
             pinned,
             auto_inject,
         } => daemon_call::<_, Value>(
-            &history.state,
+            history,
             "memory/create",
             json!({
                 "scope": scope,
@@ -4201,7 +3819,7 @@ fn serve_memory(stream: UnixStream, req: Request, history: &History, hosted: boo
             pinned,
             auto_inject,
         } => daemon_call::<_, Value>(
-            &history.state,
+            history,
             "memory/update",
             json!({
                 "id": id,
@@ -4216,7 +3834,7 @@ fn serve_memory(stream: UnixStream, req: Request, history: &History, hosted: boo
             }),
         ),
         Request::MemoryDelete { id } => daemon_call::<_, Value>(
-            &history.state,
+            history,
             "memory/delete",
             json!({
                 "id": id,
@@ -4586,7 +4204,7 @@ fn serve_artifacts(
             Request::ArtifactsList { session, turn_id } => {
                 let target = session.unwrap_or_else(|| history.session.clone());
                 daemon_call::<_, crate::rpc::types::ArtifactsListResult>(
-                    &history.state,
+                    history,
                     "artifacts/list",
                     crate::rpc::types::ArtifactsListParams {
                         session_id: target,
@@ -4599,7 +4217,7 @@ fn serve_artifacts(
             }
             Request::ArtifactsGet { reference, session } => {
                 daemon_call::<_, crate::rpc::types::ArtifactInfo>(
-                    &history.state,
+                    history,
                     "artifacts/get",
                     crate::rpc::types::ArtifactsGetParams {
                         session_id: session,
@@ -4616,7 +4234,7 @@ fn serve_artifacts(
                 offset,
                 limit,
             } => daemon_call::<_, crate::rpc::types::ArtifactReadResult>(
-                &history.state,
+                history,
                 "artifacts/read",
                 crate::rpc::types::ArtifactsReadParams {
                     session_id: session,
@@ -4745,7 +4363,7 @@ fn serve_session(
     match req {
         Request::SessionList => {
             let result = daemon_call::<_, SessionPeersResult>(
-                &history.state,
+                history,
                 "session/peers",
                 AgentCallerParams {
                     session_id: history.session.clone(),
@@ -4767,7 +4385,7 @@ fn serve_session(
             full,
         } => {
             let result = daemon_call::<_, Vec<Value>>(
-                &history.state,
+                history,
                 "session/peerHistory",
                 crate::rpc::types::PeerHistoryParams {
                     diff,
@@ -4789,12 +4407,12 @@ fn serve_session(
         Request::SessionCallOutput(params) => {
             let result =
                 history::check_bot_target(&history.state, &history.session, &params.session_id)
-                    .and_then(|_| daemon_call(&history.state, "session/callOutput", params));
+                    .and_then(|_| daemon_call(history, "session/callOutput", params));
             host::respond(stream, result);
         }
         Request::SessionStatus { session } => {
             let result = daemon_call::<_, SessionPeerStatusResult>(
-                &history.state,
+                history,
                 "session/peerStatus",
                 AgentTargetParams {
                     session_id: history.session.clone(),
@@ -4813,7 +4431,7 @@ fn serve_session(
             ..
         } => {
             let result = daemon_call::<_, AgentSendResult>(
-                &history.state,
+                history,
                 "session/send",
                 AgentSendParams {
                     turn_id,
@@ -4829,7 +4447,7 @@ fn serve_session(
         }
         Request::SessionInbox { session, operation } => {
             let result = daemon_call::<_, crate::rpc::types::SessionPendingResult>(
-                &history.state,
+                history,
                 "session/inbox",
                 crate::rpc::types::SenderInboxParams {
                     session_id: history.session.clone(),
@@ -4846,7 +4464,7 @@ fn serve_session(
         } => {
             let result = if cancel {
                 daemon_call::<_, AgentSendResult>(
-                    &history.state,
+                    history,
                     "session/cancelDelivery",
                     crate::rpc::types::CancelDeliveryParams {
                         session_id: history.session.clone(),
@@ -4858,7 +4476,7 @@ fn serve_session(
                 history::check_bot_target(&history.state, &history.session, &session).and_then(
                     |_| {
                         daemon_call::<_, AgentSendResult>(
-                            &history.state,
+                            history,
                             "inbox/delivery",
                             crate::rpc::types::InboxDismissParams {
                                 session_id: session,
@@ -4874,7 +4492,7 @@ fn serve_session(
         }
         Request::SessionCancel { session, turn_id } => {
             let result = daemon_call::<_, EmptyResult>(
-                &history.state,
+                history,
                 "session/peerCancel",
                 crate::rpc::types::AgentCancelParams {
                     turn_id,
@@ -4895,7 +4513,7 @@ fn serve_session(
         } => {
             let result = parse_peer_control(&control, name, effort, through, seq).and_then(|op| {
                 daemon_call::<_, ControlApplyResult>(
-                    &history.state,
+                    history,
                     "session/peerControl",
                     SessionPeerControlParams {
                         session_id: history.session.clone(),
@@ -4917,7 +4535,7 @@ fn serve_session(
             inject,
         } => {
             let result = daemon_call::<_, SessionWatchResult>(
-                &history.state,
+                history,
                 "session/watch",
                 SessionWatchParams {
                     session_id: history.session.clone(),
@@ -4935,7 +4553,7 @@ fn serve_session(
         }
         Request::SessionUnwatch { session, watch } => {
             let result = daemon_call::<_, EmptyResult>(
-                &history.state,
+                history,
                 "session/unwatch",
                 SessionUnwatchParams {
                     session_id: history.session.clone(),
@@ -4949,7 +4567,7 @@ fn serve_session(
         }
         Request::SessionWatches => {
             let result = daemon_call::<_, SessionWatchesResult>(
-                &history.state,
+                history,
                 "session/watches",
                 SessionWatchesParams {
                     session_id: history.session.clone(),
@@ -4990,7 +4608,7 @@ fn serve_session(
         }
         Request::SessionReply { question_id, text } => {
             let result = daemon_call::<_, EmptyResult>(
-                &history.state,
+                history,
                 "session/questionReply",
                 SessionQuestionReplyParams {
                     session_id: history.session.clone(),
@@ -5003,7 +4621,7 @@ fn serve_session(
         }
         Request::GroupGet { name } => {
             let result = daemon_call::<_, GroupGetResult>(
-                &history.state,
+                history,
                 "group/get",
                 GroupNameParams {
                     name,
@@ -5016,7 +4634,7 @@ fn serve_session(
         }
         Request::GroupAdd { name, session } => {
             let result = daemon_call::<_, EmptyResult>(
-                &history.state,
+                history,
                 "group/add",
                 GroupAddParams {
                     name,
@@ -5030,7 +4648,7 @@ fn serve_session(
         }
         Request::GroupMembers { name } => {
             let result = daemon_call::<_, GroupMembersResult>(
-                &history.state,
+                history,
                 "group/members",
                 GroupNameParams {
                     name,
@@ -5049,7 +4667,7 @@ fn serve_session(
             notify,
         } => {
             let result = daemon_call::<_, GroupSendResult>(
-                &history.state,
+                history,
                 "group/send",
                 GroupSendParams {
                     name,
@@ -5098,7 +4716,7 @@ fn serve_session(
         }
         Request::GroupCancel { name } => {
             let result = daemon_call::<_, GroupCancelResult>(
-                &history.state,
+                history,
                 "group/cancel",
                 GroupNameParams {
                     name,
@@ -5368,48 +4986,6 @@ fn retain_for_owner(history: &History, text: &str, how: &str) -> Result<Value> {
     Ok(json!({"seq": event.seq}))
 }
 
-fn rpc_failure(err: RpcClientError) -> Box<dyn std::error::Error> {
-    if let RpcClientError::Call(obj) = &err {
-        let code = obj
-            .data()
-            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
-            .and_then(|val| val["code"].as_str().map(str::to_owned));
-        let static_code = match code.as_deref() {
-            Some("not_found") => Some("not_found"),
-            Some("busy") => Some("busy"),
-            Some("already_resolved") => Some("already_resolved"),
-            Some("denied") => Some("denied"),
-            Some("limit") => Some("limit"),
-            Some("invalid") => Some("invalid"),
-            Some("failed") => Some("failed"),
-            _ => None,
-        };
-        if let Some(code) = static_code {
-            return host::failure(code, obj.message());
-        }
-        return obj.message().to_owned().into();
-    }
-    err.to_string().into()
-}
-
-async fn connect_host_rpc(state: &Path) -> Result<RpcClient> {
-    let sock = daemon::socket_path(state);
-    RpcClient::connect_unix(&sock, "praxis-host", env!("CARGO_PKG_VERSION"), None)
-        .await
-        .map_err(|_| "no daemon is listening on this state directory".into())
-}
-
-fn daemon_call<P, R>(state: &Path, method: &str, params: P) -> Result<R>
-where
-    P: Serialize + Send,
-    R: DeserializeOwned,
-{
-    RUNTIME.block_on(async {
-        let client = connect_host_rpc(state).await?;
-        client.request(method, params).await.map_err(rpc_failure)
-    })
-}
-
 fn peer_closed(stream: &UnixStream) -> bool {
     let mut pfd = libc::pollfd {
         fd: stream.as_raw_fd(),
@@ -5447,271 +5023,6 @@ fn spawn_ask(
             || ended.load(Ordering::Acquire) || cancellation.is_cancelled() || peer_closed(&stream);
         let result = ask(questions, &gone).map_err(|error| error.to_string());
         on_done(stream, result);
-    });
-}
-
-async fn next_sub_item<T: DeserializeOwned>(
-    sub: &mut jsonrpsee::core::client::Subscription<T>,
-    cancel: &Cancellation,
-    stream: &UnixStream,
-) -> Option<std::result::Result<T, serde_json::Error>> {
-    loop {
-        if cancel.is_cancelled() || peer_closed(stream) {
-            return None;
-        }
-        tokio::select! {
-            item = sub.next() => return item,
-            () = cancel.cancelled() => return None,
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-        }
-    }
-}
-
-fn stream_daemon_wait(
-    state: &Path,
-    caller: &str,
-    ids: &[String],
-    any: bool,
-    timeout: Option<u64>,
-    cancel: Cancellation,
-    stream: UnixStream,
-) {
-    RUNTIME.block_on(async {
-        let client = match connect_host_rpc(state).await {
-            Ok(client) => client,
-            Err(error) => {
-                host::respond(stream, Err(error));
-                return;
-            }
-        };
-        let mut sub = match client
-            .subscribe::<_, AgentWaitNotification>(
-                "agent/wait",
-                AgentWaitParams {
-                    session_id: caller.to_owned(),
-                    session_ids: ids.to_vec(),
-                    any: Some(any),
-                    timeout,
-                },
-                "agent/wait/unwait",
-            )
-            .await
-        {
-            Ok(sub) => sub,
-            Err(error) => {
-                host::respond(stream, Err(rpc_failure(error)));
-                return;
-            }
-        };
-        while let Some(item) = next_sub_item(&mut sub, &cancel, &stream).await {
-            match item {
-                Ok(AgentWaitNotification::Event { event }) => {
-                    let Ok(mut out) = stream.try_clone() else {
-                        return;
-                    };
-                    if writeln!(out, "{}", json!({"event": event})).is_err() {
-                        return;
-                    }
-                }
-                Ok(AgentWaitNotification::Done {
-                    finished,
-                    timed_out,
-                }) => {
-                    host::respond(
-                        stream,
-                        Ok(json!({"finished": finished, "timed_out": timed_out})),
-                    );
-                    return;
-                }
-                Err(error) => {
-                    host::respond(stream, Err(error.into()));
-                    return;
-                }
-            }
-        }
-    });
-}
-
-fn stream_daemon_ask(
-    state: &Path,
-    caller: &str,
-    session: &str,
-    text: &str,
-    timeout: Option<u64>,
-    cancel: Cancellation,
-    stream: UnixStream,
-) {
-    RUNTIME.block_on(async {
-        let client = match connect_host_rpc(state).await {
-            Ok(client) => client,
-            Err(error) => {
-                host::respond(stream, Err(error));
-                return;
-            }
-        };
-        let mut sub = match client
-            .subscribe::<_, SessionAskNotification>(
-                "session/ask",
-                SessionAskParams {
-                    session_id: caller.to_owned(),
-                    target: session.to_owned(),
-                    text: text.to_owned(),
-                    timeout,
-                },
-                "session/ask/unwait",
-            )
-            .await
-        {
-            Ok(sub) => sub,
-            Err(error) => {
-                host::respond(stream, Err(rpc_failure(error)));
-                return;
-            }
-        };
-        match next_sub_item(&mut sub, &cancel, &stream).await {
-            Some(Ok(SessionAskNotification::Done { text, timed_out })) => {
-                host::respond(stream, Ok(json!({"text": text, "timed_out": timed_out})));
-            }
-            Some(Err(error)) => host::respond(stream, Err(error.into())),
-            None if cancel.is_cancelled() || peer_closed(&stream) => {}
-            None => host::respond(
-                stream,
-                Err(host::failure(
-                    "failed",
-                    "session.ask ended without an answer",
-                )),
-            ),
-        }
-    });
-}
-
-const MAX_SLEEP_MS: u64 = 12 * 60 * 60 * 1000;
-
-/// Rest until `duration` milliseconds pass or a message reaches this session.
-/// Nothing is sent to the model meanwhile.
-fn stream_daemon_sleep(
-    state: &Path,
-    caller: &str,
-    after: i64,
-    duration: u64,
-    cancel: Cancellation,
-    stream: UnixStream,
-) {
-    RUNTIME.block_on(async {
-        let client = match connect_host_rpc(state).await {
-            Ok(client) => client,
-            Err(error) => {
-                host::respond(stream, Err(error));
-                return;
-            }
-        };
-        let mut sub = match client
-            .subscribe::<_, SessionNotification>(
-                "session/events",
-                PeerEventsParams {
-                    session_id: caller.to_owned(),
-                    target: caller.to_owned(),
-                    after: Some(after),
-                },
-                "session/events/unwatch",
-            )
-            .await
-        {
-            Ok(sub) => sub,
-            Err(error) => {
-                host::respond(stream, Err(rpc_failure(error)));
-                return;
-            }
-        };
-        let started = Instant::now();
-        let woken = tokio::time::timeout(Duration::from_millis(duration), async {
-            loop {
-                match next_sub_item(&mut sub, &cancel, &stream).await {
-                    Some(Ok(SessionNotification::Event { kind, .. }))
-                        if matches!(
-                            kind.as_str(),
-                            "inbox_queued" | "inbox_steered" | "inbox_redirected"
-                        ) =>
-                    {
-                        return Some(Ok(()));
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => return Some(Err(error)),
-                    None => return None,
-                }
-            }
-        })
-        .await;
-        let elapsed = started.elapsed().as_secs_f64();
-        match woken {
-            Ok(Some(Ok(()))) => {
-                host::respond(stream, Ok(json!({"elapsed": elapsed, "woken": true})))
-            }
-            Ok(Some(Err(error))) => host::respond(stream, Err(error.into())),
-            Ok(None) if cancel.is_cancelled() || peer_closed(&stream) => {}
-            Ok(None) => host::respond(
-                stream,
-                Err(host::failure("failed", "sleep lost its event stream")),
-            ),
-            Err(_) => host::respond(stream, Ok(json!({"elapsed": elapsed, "woken": false}))),
-        }
-    });
-}
-
-fn stream_daemon_group_wait(
-    state: &Path,
-    caller: &str,
-    name: &str,
-    any: bool,
-    timeout: Option<u64>,
-    cancel: Cancellation,
-    stream: UnixStream,
-) {
-    RUNTIME.block_on(async {
-        let client = match connect_host_rpc(state).await {
-            Ok(client) => client,
-            Err(error) => {
-                host::respond(stream, Err(error));
-                return;
-            }
-        };
-        let mut sub = match client
-            .subscribe::<_, GroupWaitNotification>(
-                "group/wait",
-                GroupWaitParams {
-                    name: name.to_owned(),
-                    any: Some(any),
-                    timeout,
-                    session_id: caller.to_owned(),
-                    origin: None,
-                },
-                "group/wait/unwait",
-            )
-            .await
-        {
-            Ok(sub) => sub,
-            Err(error) => {
-                host::respond(stream, Err(rpc_failure(error)));
-                return;
-            }
-        };
-        match next_sub_item(&mut sub, &cancel, &stream).await {
-            Some(Ok(GroupWaitNotification::Done {
-                sessions,
-                timed_out,
-            })) => {
-                host::respond(
-                    stream,
-                    Ok(json!({"sessions": sessions, "timed_out": timed_out})),
-                );
-            }
-            Some(Err(error)) => host::respond(stream, Err(error.into())),
-            None if cancel.is_cancelled() || peer_closed(&stream) => {}
-            None => host::respond(
-                stream,
-                Err(host::failure("failed", "group.wait ended without a result")),
-            ),
-        }
     });
 }
 
@@ -5778,75 +5089,6 @@ fn stream_local_wait(
         }
         thread::sleep(Duration::from_millis(50));
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stream_daemon_events(
-    state: &Path,
-    caller: &str,
-    method: &str,
-    unsub: &str,
-    target: &str,
-    after: i64,
-    cancel: Cancellation,
-    mut stream: UnixStream,
-) {
-    RUNTIME.block_on(async {
-        let client = match connect_host_rpc(state).await {
-            Ok(client) => client,
-            Err(error) => {
-                host::respond(stream, Err(error));
-                return;
-            }
-        };
-        let mut sub = match client
-            .subscribe::<_, SessionNotification>(
-                method,
-                PeerEventsParams {
-                    session_id: caller.to_owned(),
-                    target: target.to_owned(),
-                    after: Some(after),
-                },
-                unsub,
-            )
-            .await
-        {
-            Ok(sub) => sub,
-            Err(error) => {
-                host::respond(stream, Err(rpc_failure(error)));
-                return;
-            }
-        };
-        while let Some(item) = next_sub_item(&mut sub, &cancel, &stream).await {
-            match item {
-                Ok(SessionNotification::Event {
-                    seq,
-                    cursor,
-                    turn_id,
-                    kind,
-                    payload,
-                    ..
-                }) => {
-                    let frame = json!({
-                        "type": "event",
-                        "seq": seq,
-                        "cursor": cursor,
-                        "turn_id": turn_id,
-                        "kind": kind,
-                        "payload": payload,
-                    });
-                    if writeln!(stream, "{}", json!({"event": frame})).is_err() {
-                        return;
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    host::respond(stream, Err(error.into()));
-                    return;
-                }
-            }
-        }
-    });
 }
 
 fn stream_local_events(
@@ -6158,7 +5400,7 @@ mod tests {
         std::fs::write(run_false.join("input"), "import sys\nsys.exit(False)\n").unwrap();
 
         let mut child = std::process::Command::new("python3")
-            .args(["-u", "-c", super::PYTHON])
+            .args(["-u", "-c", super::kernel::PYTHON])
             .env(
                 "PRAXIS_PYTHON",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/src/python"),
@@ -6201,15 +5443,18 @@ mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"old error\n").unwrap();
         let offset = file.seek(SeekFrom::End(0)).unwrap();
-        assert_eq!(super::read_stderr_from(&mut file, offset), "");
+        assert_eq!(super::kernel::read_stderr_from(&mut file, offset), "");
 
         file.write_all(b"sandbox failed\n").unwrap();
-        assert_eq!(super::read_stderr_from(&mut file, offset), "sandbox failed");
+        assert_eq!(
+            super::kernel::read_stderr_from(&mut file, offset),
+            "sandbox failed"
+        );
 
         let offset = file.seek(SeekFrom::End(0)).unwrap();
         let long = format!("{}END", "x".repeat(5000));
         file.write_all(long.as_bytes()).unwrap();
-        let got = super::read_stderr_from(&mut file, offset);
+        let got = super::kernel::read_stderr_from(&mut file, offset);
         assert!(got.starts_with("[truncated]\n"));
         assert!(got.ends_with("END"));
         assert!(got.len() < 5000);
@@ -6248,9 +5493,9 @@ mod tests {
             std::fs::write(run2.join("input"), code_without_url).unwrap();
 
             let script = if name == "python" {
-                super::PYTHON
+                super::kernel::PYTHON
             } else {
-                super::BASH
+                super::kernel::BASH
             };
             let mut cmd = std::process::Command::new(runner);
             if name == "python" {

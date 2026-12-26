@@ -1,9 +1,10 @@
+mod turn;
 pub use crate::ops::{ControlOp, TurnOp};
 use crate::{
     Provider, Result,
     cancel::Cancellation,
     checkpoint,
-    checkpoint::PromptItem,
+    checkpoint::{PromptItem, pinned_item, recent_instruction},
     config::{
         Approval, CatalogUse, Config, HookEvent, Mcp as McpConfig, ModelCatalog, Options,
         Permissions, REASONING_EFFORTS, Sandbox, SandboxMode, SessionConfig, reasoning_effort,
@@ -24,9 +25,10 @@ use crate::{
     todo::{self, TodoItem},
     undo,
 };
+use budget::MeasuredInput;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -35,6 +37,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+pub(crate) use turn::{Execute, budget};
+use turn::{Next, PlannedCall, Recovery, Turn, call_serializable, final_text};
 
 #[derive(Clone, Debug)]
 pub(crate) struct InboxMessage {
@@ -87,43 +91,6 @@ fn prepare_runtime(
         }
     }
     runtime
-}
-
-/// The final text of a response, taken from its assistant messages.
-fn final_text(items: &[Value]) -> String {
-    items
-        .iter()
-        .filter(|i| {
-            i["type"] == "message" && i["role"] == "assistant" && i["phase"] != "commentary"
-        })
-        .filter_map(|i| i["content"].as_array())
-        .flatten()
-        .filter(|c| c["type"] == "output_text")
-        .filter_map(|c| c["text"].as_str())
-        .collect()
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Execute {
-    #[serde(alias = "code")]
-    pub command: String,
-    #[serde(default)]
-    pub reset: bool,
-    #[serde(skip)]
-    pub python: bool,
-    pub timeout_ms: Option<u64>,
-    /// Run once outside the sandbox, after the user approves.
-    #[serde(default)]
-    pub escalate: bool,
-    #[serde(default)]
-    pub justification: String,
-    #[serde(skip)]
-    pub context: Value,
-    #[serde(skip)]
-    pub context_status: Value,
-    #[serde(skip)]
-    pub operations: Vec<Value>,
 }
 
 /// What precedes a side question. The tools stay declared so that the request
@@ -463,13 +430,6 @@ pub(crate) struct ClientSurface {
     pub url: Option<String>,
 }
 
-struct MeasuredInput {
-    model_key: String,
-    epoch: i64,
-    estimated_at_send: usize,
-    input_tokens: usize,
-}
-
 struct CachedSnapshot {
     id: String,
     bot: Option<(String, String)>,
@@ -535,48 +495,6 @@ pub struct Session {
     turn_steps: u32,
 }
 
-enum PlannedCall {
-    Execute {
-        call_id: String,
-        program: Execute,
-    },
-    Reject {
-        call_id: String,
-        name: String,
-        error: String,
-        serializable: bool,
-    },
-}
-
-fn deduplicate_calls(output: Vec<Value>, seen: &mut HashMap<String, Value>) -> Result<Vec<Value>> {
-    let mut items: Vec<Value> = Vec::with_capacity(output.len());
-    for item in output {
-        if item["type"] == "function_call"
-            && let Some(id) = item["call_id"].as_str().filter(|id| !id.is_empty())
-        {
-            if let Some(first) = seen.get(id) {
-                if first.get("name") != item.get("name")
-                    || first.get("arguments") != item.get("arguments")
-                {
-                    return Err(format!("conflicting function calls for call_id `{id}`").into());
-                }
-                continue;
-            }
-            seen.insert(id.to_owned(), item.clone());
-        }
-        items.push(item);
-    }
-    Ok(items)
-}
-
-fn call_serializable(item: &Value) -> bool {
-    item["call_id"].as_str().is_some_and(|id| !id.is_empty())
-        && item["arguments"]
-            .as_str()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .is_some_and(|value| value.is_object())
-}
-
 fn note_item(text: impl Into<String>, seq: i64, turn_id: &str) -> PromptItem {
     PromptItem::event(
         json!({"role": "user", "content": text.into()}),
@@ -625,28 +543,7 @@ fn push_user_message(input: &mut Vec<PromptItem>, mut user: Value, seq: i64, tur
     }
 }
 
-fn pinned_item(seq: i64, text: &str) -> PromptItem {
-    PromptItem::event(
-        json!({
-            "role": "user",
-            "content": format!(
-                "Pinned user message (seq {seq}), summarized above but still in force:\n{text}"
-            ),
-        }),
-        seq,
-        "context-pin".into(),
-    )
-}
-
 type SummaryWithPinned = (context_budget::CompactedSummary, Vec<PromptItem>);
-
-fn recent_instruction(seq: i64, text: String) -> PromptItem {
-    PromptItem::event(
-        json!({"role":"user","content":text}),
-        seq,
-        "context-recent".into(),
-    )
-}
 
 impl Session {
     #[allow(clippy::too_many_arguments)]
@@ -821,6 +718,9 @@ impl Session {
                  revoked or unset. Reopen the project after deciding trust before resuming this session"
             )
             .into());
+        }
+        if writer {
+            undo::recover(&history)?;
         }
         let mut fixed: SessionConfig = serde_json::from_str(&history.stored_config()?)?;
         if fixed.model.key.is_empty()
@@ -1701,29 +1601,11 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
     /// earlier steps within the current turn strictly before its latest model
     /// output, so the model still sees the tool outputs it has not read yet.
     fn fold_older_unfolded_outputs(&mut self, input: &[PromptItem]) -> Result<bool> {
-        let folded = self.folded_through()?;
-        let current_turn = self.history.turn_id();
-        let latest_model_seq = input
-            .iter()
-            .filter(|item| {
-                item.turn == current_turn
-                    && (item.value["type"] == "function_call"
-                        || item.value["type"] == "reasoning"
-                        || (item.value["type"] == "message" && item.value["role"] == "assistant"))
-            })
-            .map(|item| item.seq)
-            .max();
-        let Some(max_seq) = input
-            .iter()
-            .filter(|item| {
-                item.seq > folded
-                    && item.value["type"] == "function_call_output"
-                    && (item.turn != current_turn
-                        || latest_model_seq.is_some_and(|model_seq| item.seq < model_seq))
-            })
-            .map(|item| item.seq)
-            .max()
-        else {
+        let Some(max_seq) = checkpoint::older_output_boundary(
+            input,
+            self.history.turn_id(),
+            self.folded_through()?,
+        ) else {
             return Ok(false);
         };
         self.set_fold(max_seq, true)?;
@@ -1828,7 +1710,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
     }
 
     fn view<'a>(&self, items: &'a [PromptItem]) -> Result<std::borrow::Cow<'a, [PromptItem]>> {
-        Ok(context_budget::project(items, self.folded_through()?))
+        Ok(checkpoint::project(items, self.folded_through()?))
     }
 
     fn meter(&self, estimate: usize) -> Result<String> {
@@ -1869,7 +1751,11 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
     }
 
     pub fn diff(&self, range: &crate::rpc::types::TurnRange) -> Result<Value> {
-        undo::diff(&self.history, range)
+        let mut diff = undo::diff(&self.history, range)?;
+        if range.to_turn.is_none() && range.path.is_none() {
+            crate::history::review::attach(&self.history, &range.from_turn, &mut diff)?;
+        }
+        Ok(diff)
     }
 
     pub(crate) fn archive(&self, view: &str) -> Result<Value> {
@@ -2074,8 +1960,8 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             }
         }
         let auto_compact_at =
-            context_budget::auto_compact_threshold(context_window, self.fixed.context.auto_compact);
-        let current_output_budget = context_budget::dynamic_output_budget(
+            budget::auto_compact_threshold(context_window, self.fixed.context.auto_compact);
+        let current_output_budget = budget::dynamic_output_budget(
             context_window,
             self.fixed.model.reserve_output_tokens,
             budget_input,
@@ -2211,7 +2097,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             // The summarizer reads the settled part only.
             let settled_view = self.view(settled)?;
             let summary_estimate = context_budget::estimate(instructions, tools, &settled_view);
-            let summary_max_output = context_budget::summary_output_budget(
+            let summary_max_output = budget::summary_output_budget(
                 self.fixed.model.context_window,
                 self.fixed.model.reserve_output_tokens,
                 summary_estimate,
@@ -2274,10 +2160,6 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             checkpoint::emergency_summary(settled, &files)
         };
 
-        let previous_from = checkpoint::previous_source_from(history);
-        let (first_from, _) = before[0].seq_range();
-        let (_, source_to_seq) = before[before.len() - 1].seq_range();
-        let source_from_seq = previous_from.map_or(first_from, |from| first_from.min(from));
         let tail_start_seq = tail.first_seq();
         let pinned = self.pinned()?;
         let mut pinned_items: Vec<PromptItem> = pinned
@@ -2290,45 +2172,29 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             summary,
             &pinned_items,
             tail,
-            (source_from_seq, source_to_seq),
+            checkpoint::source_range(history, before),
             instructions,
             tools,
         );
-        // Keep complete messages, never a cut-off instruction. Leave at least half
-        // the savings available to the caller, even during an overflow retry.
-        let mut remaining = 2048
-            .min(
-                compacted
-                    .estimated_before
-                    .saturating_sub(compacted.estimated_after)
-                    / 2,
-            )
-            .min(
-                self.context_budget()
-                    .saturating_sub(compacted.estimated_after),
-            );
         let mut stmt = self.history.db.prepare(
             "SELECT seq, payload->>'content' FROM events WHERE session_id=?1 AND seq<?2
              AND kind='user_message' AND payload->>'from' IS NULL AND length(payload->>'content')>0
              ORDER BY seq DESC LIMIT 3",
         )?;
-        for row in stmt.query_map(rusqlite::params![self.id(), tail_start_seq], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })? {
-            let (seq, text) = row?;
-            if pinned_items.iter().any(|item| item.seq == seq) {
-                continue;
-            }
-            let item = recent_instruction(seq, text);
-            let cost = context_budget::item_tokens(&item);
-            if cost > remaining {
-                continue;
-            }
-            remaining -= cost;
-            compacted.estimated_after += cost;
-            pinned_items.push(item);
-        }
-        pinned_items.sort_by_key(|item| item.seq);
+        let recent = stmt
+            .query_map(rusqlite::params![self.id(), tail_start_seq], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+        let added = checkpoint::retain_recent(
+            &mut pinned_items,
+            recent,
+            self.context_budget(),
+            compacted.estimated_before,
+            compacted.estimated_after,
+            context_budget::item_tokens,
+        );
+        compacted.estimated_after += added;
         Ok((compacted, pinned_items))
     }
 
@@ -2363,17 +2229,9 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         auto: bool,
         reason: CompactReason,
     ) -> Result<bool> {
-        let turn = self.history.turn_id().to_owned();
-        let Some(split) = input.iter().position(|item| item.turn == turn) else {
+        let Some((settled, before, tail)) = checkpoint::open_turn(input, self.history.turn_id())
+        else {
             return Ok(false);
-        };
-        let before = checkpoint::turn_units(&input[..split]);
-        if before.is_empty() {
-            return Ok(false);
-        }
-        let tail = checkpoint::PromptUnit {
-            turn: turn.clone(),
-            items: input[split..].to_vec(),
         };
         let Some((compacted, pinned)) = self.summarize(
             model,
@@ -2381,21 +2239,19 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             &before,
             &tail,
             request,
-            Some((auto, &input[..split])),
+            Some((auto, settled)),
             reason,
         )?
         else {
             return Ok(false);
         };
-        let mut next = vec![checkpoint::summary_item(
+        let summary = checkpoint::summary_item(
             compacted.summary,
             self.history.written_seq(),
             compacted.source_from_seq,
             compacted.source_to_seq,
-        )];
-        next.extend(pinned);
-        next.extend(tail.items);
-        *input = next;
+        );
+        *input = checkpoint::compacted_input(summary, pinned, tail);
         Ok(true)
     }
 
@@ -2539,19 +2395,12 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
     }
 
     fn input_for_budget(&self, estimated: usize) -> Result<(Option<usize>, usize, bool)> {
-        let epoch = self.context_epoch()?;
-        if let Some(m) = &self.measured
-            && m.model_key == self.fixed.model.key
-            && m.epoch == epoch
-        {
-            let delta = estimated.saturating_sub(m.estimated_at_send);
-            return Ok((
-                Some(m.input_tokens),
-                m.input_tokens.saturating_add(delta),
-                delta > 0,
-            ));
-        }
-        Ok((None, estimated, true))
+        Ok(budget::input_for_budget(
+            self.measured.as_ref(),
+            &self.fixed.model.key,
+            self.context_epoch()?,
+            estimated,
+        ))
     }
 
     pub(crate) fn context_status_json(&self, estimated_input: usize) -> Result<Value> {
@@ -2560,14 +2409,10 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         let (measured_input, budget_input, budget_estimated) =
             self.input_for_budget(estimated_input)?;
         let auto_compact_at =
-            context_budget::auto_compact_threshold(window, self.fixed.context.auto_compact);
-        let current_output_budget = context_budget::dynamic_output_budget(
-            window,
-            max_output,
-            budget_input,
-            budget_estimated,
-        );
-        let remaining_before_compact = context_budget::remaining_before_compact(
+            budget::auto_compact_threshold(window, self.fixed.context.auto_compact);
+        let current_output_budget =
+            budget::dynamic_output_budget(window, max_output, budget_input, budget_estimated);
+        let remaining_before_compact = budget::remaining_before_compact(
             auto_compact_at,
             measured_input.unwrap_or(estimated_input),
         );
@@ -2889,16 +2734,9 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             policy != crate::ops::ReuseCompact::Never && self.fixed.context.auto_compact > 0.0;
         let mut requested = (policy == crate::ops::ReuseCompact::Always)
             .then(|| self.compact_instructions.take().unwrap_or_default());
-        let mut overflow_stage: u8 = 0;
-        let mut empty_replies: u8 = 0;
-        let mut checked_children = false;
-        let mut tool_timed_out = false;
-        let mut checked_todos = false;
+        let mut turn = Turn::default();
         let todo_after = self.history.written_seq();
-        let mut ran_tool = false;
-        let mut continuation_calls = HashMap::new();
-        let mut continued_text = String::new();
-        loop {
+        'requests: loop {
             self.cancellation.check()?;
             self.sync_session_config(model)?;
             self.append_todo_note(input)?;
@@ -2908,7 +2746,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             let instructions = &cached.instructions;
             let tools = &cached.tools;
             let request = requested.take().or(self.compact_request()?);
-            let threshold = context_budget::auto_compact_threshold(
+            let threshold = budget::auto_compact_threshold(
                 self.fixed.model.context_window,
                 self.fixed.context.auto_compact,
             );
@@ -2929,9 +2767,8 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 let mut last_estimate = context_budget::estimate(instructions, tools, &view);
                 let (_, budget_input, _) = self.input_for_budget(last_estimate)?;
                 let mut effective_estimate = budget_input.max(last_estimate);
-                if auto_compact
-                    && let Some(at) = threshold
-                    && effective_estimate >= at
+                if let Some(at) =
+                    budget::compaction_due(auto_compact, threshold, effective_estimate)
                 {
                     let before_tokens = effective_estimate;
                     let prev_folded = self.folded_through()?;
@@ -2952,7 +2789,9 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                         let (_, next_budget_input, _) = self.input_for_budget(last_estimate)?;
                         effective_estimate = next_budget_input.max(last_estimate);
                         let tokens_saved = before_tokens.saturating_sub(effective_estimate);
-                        if effective_estimate < at {
+                        if budget::compaction_due(auto_compact, threshold, effective_estimate)
+                            .is_none()
+                        {
                             tracing::info!(
                                 threshold = at,
                                 folded_count,
@@ -2999,7 +2838,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             let send_epoch = self.context_epoch()?;
             let (_measured_input, budget_input, budget_estimated) =
                 self.input_for_budget(last_estimate)?;
-            let max_output_tokens = context_budget::dynamic_output_budget(
+            let max_output_tokens = budget::dynamic_output_budget(
                 self.fixed.model.context_window,
                 self.fixed.model.reserve_output_tokens,
                 budget_input,
@@ -3053,132 +2892,73 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             }
             self.turn_steps += 1;
             let response = match model.respond(body) {
-                Ok(response) => {
-                    overflow_stage = 0;
-                    response
-                }
+                Ok(response) => response,
                 Err(error)
                     if error
                         .downcast_ref::<crate::provider::chat::ContextOverflow>()
-                        .is_some()
-                        && overflow_stage < 3 =>
+                        .is_some() =>
                 {
                     let before_tokens = last_estimate;
-                    overflow_stage += 1;
-                    let mut recovered = false;
-                    if overflow_stage == 1 {
-                        match self.compact_in_turn(
-                            Some(model),
-                            input,
-                            None,
-                            true,
-                            CompactReason::ContextOverflow,
-                        ) {
-                            Ok(true) => {
-                                recovered = true;
-                                let after_tokens = context_budget::estimate(
-                                    instructions,
-                                    tools,
-                                    &self.request_view(input)?,
-                                );
-                                tracing::warn!(
-                                    stage = 1,
-                                    before_tokens,
-                                    after_tokens,
-                                    recovered = true,
-                                    "context overflow recovery: model summary succeeded"
-                                );
+                    while let Some(stage) = turn.recover() {
+                        let recovered = match stage {
+                            Recovery::Emergency => {
+                                auto_compact = false;
+                                self.compact_in_turn(
+                                    None,
+                                    input,
+                                    None,
+                                    true,
+                                    CompactReason::ContextOverflow,
+                                )?
                             }
-                            Ok(false) => {
-                                tracing::warn!(
-                                    stage = 1,
-                                    before_tokens,
-                                    recovered = false,
-                                    "context overflow recovery: model summary did not shrink context"
-                                );
+                            Recovery::Summary | Recovery::FoldAndSummarize => {
+                                let fold = stage == Recovery::FoldAndSummarize;
+                                if fold && !self.fold_unfolded_outputs(input)? {
+                                    continue;
+                                }
+                                // Folding alone can buy enough room even if the summary overflows.
+                                match self.compact_in_turn(
+                                    Some(model),
+                                    input,
+                                    None,
+                                    true,
+                                    CompactReason::ContextOverflow,
+                                ) {
+                                    Ok(shrank) => fold || shrank,
+                                    Err(err)
+                                        if err
+                                            .downcast_ref::<crate::provider::chat::ContextOverflow>(
+                                            )
+                                            .is_some() =>
+                                    {
+                                        fold
+                                    }
+                                    Err(other) => return Err(other),
+                                }
                             }
-                            Err(compact_err)
-                                if compact_err
-                                    .downcast_ref::<crate::provider::chat::ContextOverflow>()
-                                    .is_some() =>
-                            {
-                                tracing::warn!(
-                                    stage = 1,
-                                    before_tokens,
-                                    recovered = false,
-                                    "context overflow recovery: model summary overflowed"
-                                );
-                            }
-                            Err(other) => return Err(other),
-                        }
-                    }
-                    if !recovered && overflow_stage <= 2 {
-                        overflow_stage = 2;
-                        if self.fold_unfolded_outputs(input)? {
-                            recovered = true;
-                            match self.compact_in_turn(
-                                Some(model),
-                                input,
-                                None,
-                                true,
-                                CompactReason::ContextOverflow,
-                            ) {
-                                Ok(_) => {}
-                                Err(compact_err)
-                                    if compact_err
-                                        .downcast_ref::<crate::provider::chat::ContextOverflow>()
-                                        .is_some() => {}
-                                Err(other) => return Err(other),
-                            }
+                        };
+                        if recovered {
                             let after_tokens = context_budget::estimate(
                                 instructions,
                                 tools,
                                 &self.request_view(input)?,
                             );
                             tracing::warn!(
-                                stage = 2,
+                                ?stage,
                                 before_tokens,
                                 after_tokens,
-                                recovered = true,
-                                "context overflow recovery: fold-all + summary completed"
+                                "context overflow recovered"
                             );
-                        } else {
-                            tracing::warn!(
-                                stage = 2,
-                                before_tokens,
-                                recovered = false,
-                                "context overflow recovery: no unfolded outputs to fold"
-                            );
+                            continue 'requests;
                         }
-                    }
-                    if !recovered {
-                        overflow_stage = 3;
-                        recovered = self.compact_in_turn(
-                            None,
-                            input,
-                            None,
-                            true,
-                            CompactReason::ContextOverflow,
-                        )?;
-                        auto_compact = false;
-                        let after_tokens = context_budget::estimate(
-                            instructions,
-                            tools,
-                            &self.request_view(input)?,
-                        );
                         tracing::warn!(
-                            stage = 3,
+                            ?stage,
                             before_tokens,
-                            after_tokens,
-                            recovered,
-                            "context overflow recovery: emergency local summary; disabling auto_compact for turn"
+                            "context overflow recovery did not shrink input"
                         );
-                    }
-                    if recovered {
-                        continue;
                     }
                     tracing::error!(
-                        stage = overflow_stage,
+                        stage = 3,
                         before_tokens,
                         "context overflow recovery exhausted"
                     );
@@ -3202,67 +2982,12 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 self.measured = None;
             }
             self.cancellation.check()?;
-            let mut items = deduplicate_calls(response.output, &mut continuation_calls)?;
+            let mut items = turn.receive(response.output, response.output_limit)?;
             for item in &mut items {
                 crate::media::archive(&mut self.history, item)?;
             }
             let output_limit = response.output_limit;
-            // A truncated response can replay calls already paired with results in input.
-            if !output_limit {
-                continuation_calls.clear();
-            }
-            let mut planned = Vec::new();
-            for call in items.iter().filter(|i| i["type"] == "function_call") {
-                let call_id = call["call_id"].as_str().unwrap_or_default().to_owned();
-                let name = call["name"].as_str().unwrap_or_default();
-                let serializable = call_serializable(call);
-                if call_id.is_empty() {
-                    planned.push(PlannedCall::Reject {
-                        call_id,
-                        name: name.to_owned(),
-                        error: "missing or empty call_id".into(),
-                        serializable: false,
-                    });
-                    continue;
-                }
-                if name != "shell" && name != "python" {
-                    planned.push(PlannedCall::Reject {
-                        call_id,
-                        name: name.to_owned(),
-                        error: format!(
-                            "unknown function `{name}`; available functions: shell, python"
-                        ),
-                        serializable,
-                    });
-                    continue;
-                }
-                let Some(raw_args) = call["arguments"].as_str() else {
-                    planned.push(PlannedCall::Reject {
-                        call_id,
-                        name: name.to_owned(),
-                        error: "missing arguments".into(),
-                        serializable: false,
-                    });
-                    continue;
-                };
-                match serde_json::from_str::<Execute>(raw_args) {
-                    Ok(mut args) => {
-                        args.python = name == "python";
-                        planned.push(PlannedCall::Execute {
-                            call_id,
-                            program: args,
-                        });
-                    }
-                    Err(error) => {
-                        planned.push(PlannedCall::Reject {
-                            call_id,
-                            name: name.to_owned(),
-                            error: format!("invalid arguments for `{name}`: {error}"),
-                            serializable,
-                        });
-                    }
-                }
-            }
+            turn.plan(&items);
             self.history.event("model_output", &json!(items))?;
             let model_seq = self.history.written_seq();
             input.extend(
@@ -3277,13 +3002,8 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             let mut deferred_notes = Vec::new();
             let mut deferred_steers = Vec::new();
             let mut mode_notes = Vec::new();
-            let had_calls = !planned.is_empty();
-            if had_calls {
-                tool_timed_out = false;
-            }
-            for call in &mut planned {
-                self.cancellation.check()?;
-                match call {
+            while let Some(mut call) = turn.next_call(self.cancellation.is_cancelled())? {
+                match &mut call {
                     PlannedCall::Execute { call_id, program } => {
                         if let Some(inbox) = &mut self.inbox {
                             let (modes, others): (Vec<_>, Vec<_>) =
@@ -3297,7 +3017,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                         let event = json!({"call_id": call_id});
                         let (output, timed_out) =
                             self.run_program(event, program, &meter, Some(&delegation), approver)?;
-                        tool_timed_out |= timed_out;
+                        turn.tool_finished(timed_out);
                         let output = json!({
                             "type": "function_call_output",
                             "call_id": call_id,
@@ -3355,107 +3075,74 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                     self.history.turn_id(),
                 ));
             }
-            let text = final_text(&items);
-            // Earlier unphased text cannot finish a response that ends in progress.
-            let phase = items
-                .iter()
-                .rfind(|item| item["type"] == "message" && item["role"] == "assistant")
-                .and_then(|item| item["phase"].as_str());
-            let ends_in_progress = phase == Some("commentary");
-            let has_text = !ends_in_progress && !text.trim().is_empty();
-            if had_calls || output_limit {
-                if !had_calls && !has_text {
-                    empty_replies += 1;
-                    tracing::warn!(
-                        attempt = empty_replies,
-                        reason = "output_limit_without_text_or_calls",
-                        "model returned empty response; retrying"
-                    );
-                    if empty_replies >= 3 {
-                        return Err("model returned empty responses repeatedly".into());
-                    }
+            let decision = turn.advance(&items, output_limit);
+            if let Some(attempt) = turn.empty_attempt() {
+                let reason = if output_limit {
+                    "output_limit_without_text_or_calls"
                 } else {
-                    empty_replies = 0;
+                    "no_text_or_tool_calls"
+                };
+                tracing::warn!(attempt, reason, "model returned empty response; retrying");
+            }
+            let (text, check_work) = match decision? {
+                Next::Continue => {
+                    self.cancellation.check()?;
+                    if let Some(inbox) = &mut self.inbox {
+                        input.extend(mode_notes);
+                        deferred_steers.extend(inbox.drain_steers());
+                        self.append_steers(input, deferred_steers)?;
+                    }
+                    if output_limit {
+                        input.push(note_item(
+                            "Your previous output reached the token limit and was truncated. Continue from where you left off.",
+                            self.history.written_seq(),
+                            self.history.turn_id(),
+                        ));
+                    }
+                    continue;
                 }
-                if had_calls {
-                    continued_text.clear();
-                    ran_tool = true;
-                } else if has_text {
-                    continued_text.push_str(&text);
-                }
-                self.cancellation.check()?;
-                if let Some(inbox) = &mut self.inbox {
-                    input.extend(mode_notes);
-                    deferred_steers.extend(inbox.drain_steers());
-                    self.append_steers(input, deferred_steers)?;
-                }
-                if output_limit {
+                Next::Retry(note) => {
+                    if auto_compact
+                        && last_estimate
+                            > budget::auto_compact_threshold(
+                                self.context_budget(),
+                                self.fixed.context.auto_compact,
+                            )
+                            .unwrap_or(usize::MAX)
+                    {
+                        self.compact_or_fold_on_overflow(
+                            model,
+                            input,
+                            None,
+                            &mut auto_compact,
+                            true,
+                            CompactReason::Threshold,
+                        )?;
+                    }
+                    if let Some(inbox) = &mut self.inbox {
+                        let steers = inbox.drain_steers();
+                        self.append_steers(input, steers)?;
+                    }
                     input.push(note_item(
-                        "Your previous output reached the token limit and was truncated. Continue from where you left off.",
+                        note,
                         self.history.written_seq(),
                         self.history.turn_id(),
                     ));
+                    continue;
                 }
-                continue;
-            }
-            if !has_text {
-                empty_replies += 1;
-                tracing::warn!(
-                    attempt = empty_replies,
-                    reason = "no_text_or_tool_calls",
-                    "model returned empty response; retrying"
-                );
-                if empty_replies >= 3 {
-                    return Err("model returned empty responses repeatedly".into());
-                }
-                if auto_compact
-                    && last_estimate
-                        > context_budget::auto_compact_threshold(
-                            self.context_budget(),
-                            self.fixed.context.auto_compact,
-                        )
-                        .unwrap_or(usize::MAX)
-                {
-                    self.compact_or_fold_on_overflow(
-                        model,
-                        input,
-                        None,
-                        &mut auto_compact,
-                        true,
-                        CompactReason::Threshold,
-                    )?;
-                }
-                if let Some(inbox) = &mut self.inbox {
-                    let steers = inbox.drain_steers();
-                    self.append_steers(input, steers)?;
-                }
-                input.push(note_item(
-                    if ends_in_progress {
-                        "Continue the requested work after your progress update. Use tools as needed or give the final answer when done."
-                    } else {
-                        "Your previous response contained neither text nor tool calls. Respond with text or call a tool."
-                    },
-                    self.history.written_seq(),
-                    self.history.turn_id(),
-                ));
-                continue;
-            }
-            empty_replies = 0;
+                Next::Finish { text, check_work } => (text, check_work),
+            };
             let mut check = None;
-            if phase.is_none() && continued_text.is_empty() && ran_tool {
-                if !checked_children
-                    && !tool_timed_out
-                    && self
-                        .inbox
+            if check_work {
+                if turn.check_children(|| {
+                    self.inbox
                         .as_ref()
                         .is_some_and(|i| i.has_running_children())
-                {
-                    checked_children = true;
+                }) {
                     check = Some("Ending this turn cancels its running child agents. Wait for any results needed for the current request and continue the work. If the remaining work is unnecessary or blocked, give the final answer now.".to_owned());
-                } else if !checked_todos
-                    && let Some(todos) = self.unfinished_turn_todos(todo_after)?
+                } else if let Some(todos) =
+                    turn.check_todos(|| self.unfinished_turn_todos(todo_after))?
                 {
-                    checked_todos = true;
                     check = Some(format!(
                         "Check the unfinished todos from this turn against the current request. Continue authorized work if needed. If done, blocked, or waiting for the user, give the final answer now.\n{todos}"
                     ));
@@ -3493,7 +3180,6 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 }
                 self.cancellation.check()?;
                 if !reasons.is_empty() {
-                    continued_text.clear();
                     input.push(note_item(
                         reasons.join("\n"),
                         self.history.written_seq(),
@@ -3505,16 +3191,11 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             if let Some(inbox) = &mut self.inbox {
                 let steers = inbox.close_or_drain();
                 if !steers.is_empty() {
-                    continued_text.clear();
                     self.append_steers(input, steers)?;
                     continue;
                 }
             }
-            if continued_text.is_empty() {
-                return Ok(text);
-            }
-            continued_text.push_str(&text);
-            return Ok(continued_text);
+            return Ok(text);
         }
     }
 
@@ -6002,14 +5683,15 @@ mod tests {
             crate::schedule::ScheduleKind::At,
             "10s",
             now + 10_000,
-            Some(crate::history::QUOTA_PARK_CREATOR),
+            None,
             now,
+            crate::schedule::SchedulePurpose::QuotaPark,
         )
         .unwrap();
         assert!(session.run_control(&cfg, ControlOp::StopAuto {}).is_err());
         session.run_control(&cfg, ControlOp::ClearGoal {}).unwrap();
         assert_eq!(
-            crate::history::list_schedules(&session.history.state, Some(session.id()), None)
+            crate::history::list_schedules(&session.history.state, Some(session.id()), None, true,)
                 .unwrap()
                 .len(),
             1
@@ -6024,7 +5706,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            crate::history::list_schedules(&session.history.state, Some(session.id()), None)
+            crate::history::list_schedules(&session.history.state, Some(session.id()), None, true,)
                 .unwrap()
                 .is_empty()
         );

@@ -31,7 +31,8 @@ import {
   Star,
   Terminal,
 } from "lucide-react";
-import { rpc, newClientMsgId } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
+import { newClientMsgId } from "../../rpc/client";
 import { blobImageUrl, mintArtifactDownloadUrl, rawWorkspaceFileUrl } from "../../rpc/auth";
 import type { SessionEvent, SessionForkResult, SessionsListResult, UiPanelInfo } from "../../rpc/types.generated";
 import {

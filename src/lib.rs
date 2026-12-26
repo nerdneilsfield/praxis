@@ -51,6 +51,8 @@ pub mod mode;
 mod nickname;
 mod ops;
 #[cfg(feature = "local")]
+pub(crate) mod platform;
+#[cfg(feature = "local")]
 pub mod portable;
 #[cfg(feature = "local")]
 pub mod ports;

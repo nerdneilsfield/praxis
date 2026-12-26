@@ -3184,7 +3184,7 @@ fn run_reports_a_turn_that_failed_while_the_client_was_disconnected() -> Result<
     let listener = UnixListener::bind(praxis::daemon::socket_path(&state))?;
     let server = thread::spawn(move || -> std::io::Result<()> {
         let init_result = json!({
-            "protocol": 1,
+            "protocol": praxis::rpc::PROTOCOL_VERSION,
             "version": env!("CARGO_PKG_VERSION"),
             "build": praxis::rpc::build_id(),
             "build_match": true,
@@ -3611,6 +3611,13 @@ fn bridge_the_first_of_two_simultaneous_decides_is_the_one_that_counts() -> Resu
         Some("already_resolved")
     );
 
+    let receipt = rpc_request(
+        &fx.state,
+        "decision/get",
+        json!({"session_id": session, "decision_id": decision}),
+    )?;
+    assert_eq!(receipt["resolution"]["accepted"], winners[0]);
+    assert_eq!(receipt["resolution"]["source"], "answer");
     // The session acts on the one answer and records it.
     let resolved = refine.event("decision_resolved")?;
     assert_eq!(resolved["payload"]["decision_id"], decision);
@@ -3618,6 +3625,140 @@ fn bridge_the_first_of_two_simultaneous_decides_is_the_one_that_counts() -> Resu
     refine.finish_turn(None)?;
     assert_eq!(fx.memory().exists(), winners[0]);
 
+    fx.daemon.stop()
+}
+
+#[test]
+fn decision_remote_cannot_select_persistent_acp_permissions() -> Result<()> {
+    let mut fx = Fixture::start(Some(
+        "[[remote]]\nchannel='feishu'\nuser='reviewer'\nallow=['decide']\n",
+    ))?;
+    let session = fx.session("hello")?;
+    let mut sub = fx.connect()?;
+    sub.subscribe_session(&session, last_seq(&fx.state, &session)?)?;
+    let state = fx.state.clone();
+    let ask = json!({"session_id": session, "questions": [{"question": "permission", "options": [
+        {"label":"1. grant", "acp_kind":"allow_always", "acp_id":"a"},
+        {"label":"2. block", "acp_kind":"reject_always", "acp_id":"b"},
+        {"label":"3. once", "acp_kind":"allow_once", "acp_id":"c"}
+    ]}]});
+    let pending = thread::spawn(move || {
+        rpc_request(&state, "session/askUser", ask).map_err(|e| e.to_string())
+    });
+    let opened = sub.decision()?;
+    let answer = |label: &str| {
+        json!({
+            "session_id": session, "decision_id": opened["decision_id"], "accepted": true,
+            "origin": {"channel":"feishu", "user":"reviewer"}, "remember":false,
+            "answers":[{"choices":[label]}]
+        })
+    };
+    for label in ["1. grant", "2. block"] {
+        let denied = rpc_request_raw(&fx.state, "decision/answer", answer(label))?.unwrap_err();
+        assert_eq!(rpc_error_code(&denied).as_deref(), Some("denied"));
+    }
+    rpc_request(&fx.state, "decision/answer", answer("3. once"))?;
+    assert_eq!(
+        pending.join().unwrap()?["answers"][0]["choices"][0],
+        "3. once"
+    );
+    fx.daemon.stop()
+}
+
+#[test]
+fn decision_ask_user_races_native_turn_completion() -> Result<()> {
+    let mut fx = Fixture::start(None)?;
+    let session = fx.session("hello")?;
+    let mut sub = fx.connect()?;
+    sub.subscribe_session(&session, last_seq(&fx.state, &session)?)?;
+    let turn = sub.request(
+        "turn/start",
+        json!({
+            "workspace": fx.workspace.display().to_string(), "session_id": session,
+            "base_url":fx.gateway.base_url(), "model":"reconnect-test", "turn":{"message":"again"}
+        }),
+    )?;
+    fx.gateway.request(Duration::from_secs(10))?;
+    let state = fx.state.clone();
+    let ask = json!({"session_id":session, "questions":[{"question":"continue?"}]});
+    let pending = thread::spawn(move || {
+        rpc_request(&state, "session/askUser", ask).map_err(|e| e.to_string())
+    });
+    let opened = sub.event("decision_opened")?;
+    assert_eq!(opened["turn_id"], turn["turn_id"]);
+    let id = &opened["payload"]["decision_id"];
+    let barrier = Barrier::new(2);
+    let state = fx.state.clone();
+    let (_, answer) = thread::scope(|scope| {
+        let answer = scope.spawn(|| decide_at_once(&barrier, &state, &session, id, true));
+        barrier.wait();
+        fx.answer("done");
+        answer.join().unwrap()
+    })?;
+    if let Err(error) = &answer {
+        assert_eq!(rpc_error_code(error).as_deref(), Some("already_resolved"));
+    }
+    assert_eq!(pending.join().unwrap()?["accepted"], answer.is_ok());
+    assert_eq!(
+        sub.finish_turn(turn["turn_id"].as_str())?["kind"],
+        "turn_finished"
+    );
+    let result = rpc_request(
+        &fx.state,
+        "decision/get",
+        json!({"session_id":session,"decision_id":id}),
+    )?;
+    assert_eq!(result["resolution"]["accepted"], answer.is_ok());
+    fx.daemon.stop()
+}
+
+#[test]
+fn decision_cancel_beats_a_late_accept() -> Result<()> {
+    let mut fx = Fixture::start(None)?;
+    let session = fx.session("hello")?;
+    let (mut refine, turn, opened) = fx.asking(&session)?;
+    rpc_request(
+        &fx.state,
+        "turn/cancel",
+        json!({"session_id": session, "turn_id": turn}),
+    )?;
+    let mut key = json!({"session_id": session, "decision_id": opened["decision_id"]});
+    key["accepted"] = json!(true);
+    let late = rpc_request_raw(&fx.state, "decision/answer", key.clone())?.unwrap_err();
+    assert_eq!(rpc_error_code(&late).as_deref(), Some("already_resolved"));
+    key.as_object_mut().unwrap().remove("accepted");
+    let resolution = rpc_request(&fx.state, "decision/get", key)?;
+    assert_eq!(resolution["resolution"]["source"], "cancelled");
+    assert_eq!(resolution["resolution"]["accepted"], false);
+    refine.finish_turn(Some(&turn))?;
+    assert!(!fx.memory().exists());
+    fx.daemon.stop()
+}
+
+#[test]
+fn decision_write_failure_neither_confirms_nor_runs_the_write() -> Result<()> {
+    let mut fx = Fixture::start(None)?;
+    let session = fx.session("hello")?;
+    let (mut refine, turn, opened) = fx.asking(&session)?;
+    let key = json!({"session_id": session, "decision_id": opened["decision_id"]});
+    let mut request = key.clone();
+    request["accepted"] = json!(true);
+    request["remember"] = json!(true);
+    let invalid = rpc_request_raw(&fx.state, "decision/answer", request.clone())?.unwrap_err();
+    assert_eq!(rpc_error_code(&invalid).as_deref(), Some("invalid"));
+    request["remember"] = json!(false);
+    Connection::open(fx.state.join("history.db"))?.execute_batch(
+        "CREATE TRIGGER reject_resolution BEFORE INSERT ON events WHEN NEW.kind='decision_resolved'
+         BEGIN SELECT RAISE(ABORT, 'decision write failed'); END;",
+    )?;
+    let failed = rpc_request_raw(&fx.state, "decision/answer", request)?.unwrap_err();
+    assert_eq!(rpc_error_code(&failed).as_deref(), Some("failed"));
+    refine.finish_turn(Some(&turn))?;
+    assert_eq!(
+        rpc_request(&fx.state, "decision/get", key)?,
+        json!({"resolution": null})
+    );
+    assert!(!fx.memory().exists());
     fx.daemon.stop()
 }
 
@@ -3638,6 +3779,8 @@ fn bridge_an_unanswered_decision_times_out_with_a_recorded_origin() -> Result<()
     // Nobody answers: after the timeout the daemon accepts and says so.
     let resolved = refine.event("decision_resolved")?;
     assert_eq!(resolved["payload"]["accepted"], true, "{resolved}");
+    assert_eq!(resolved["payload"]["source"], "timeout");
+    assert_eq!(resolved["payload"]["on_timeout"], "accept");
     assert_eq!(resolved["payload"]["origin"], json!({"channel": "timeout"}));
     refine.finish_turn(None)?;
     assert_eq!(fs::read_to_string(fx.memory())?, "decided\n");

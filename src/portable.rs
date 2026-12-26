@@ -642,7 +642,7 @@ pub(crate) fn export_session(
         let mut data_base64 = None;
         let mut included = false;
         if params.include_artifacts
-            && let Ok(bytes) = fs::read(img.path(state))
+            && let Ok(bytes) = fs::read(crate::images::blob_path(state, &img))
         {
             data_base64 = Some(STANDARD.encode(&bytes));
             included = true;

@@ -284,6 +284,14 @@ export type ReuseCompact = "auto" | "always" | "never";
  */
 export type ScheduleKind = "at" | "every" | "cron";
 /**
+ * Why a schedule exists. Only user plans are listed and edited through the
+ * normal plan surface; quota recovery wakes belong to the quota use case.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SchedulePurpose".
+ */
+export type SchedulePurpose = "user" | "quota_park";
+/**
  * Output format for `session/handoff`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -444,6 +452,10 @@ export type RpcErrorCode =
  * via the `definition` "InitializeParams".
  */
 export interface InitializeParams {
+  /**
+   * Originating local interpreter or ACP session, independent of the RPC target.
+   */
+  agent_session?: string | null;
   client: ClientInfo;
   build?: string | null;
   surface?: ClientSurfaceInfo | null;
@@ -1128,6 +1140,27 @@ export interface ControlApplyResult {
   report: string;
 }
 /**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "DecisionGetParams".
+ */
+export interface DecisionGetParams {
+  session_id: string;
+  decision_id: string;
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "DecisionGetResult".
+ */
+export interface DecisionGetResult {
+  /**
+   * The committed decision_resolved payload, or null if unconfirmed.
+   */
+  resolution?: {
+    [k: string]: unknown;
+  };
+}
+/**
  * Parameters for `decision/answer`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -1486,6 +1519,17 @@ export interface SessionDiffParams {
   from_turn: string;
   to_turn?: string | null;
   path?: string | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SessionReviewParams".
+ */
+export interface SessionReviewParams {
+  session_id: string;
+  turn_id: string;
+  version: number;
+  note: string;
+  origin?: Origin | null;
 }
 /**
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -3134,9 +3178,15 @@ export interface ScheduleAddParams {
    */
   caller?: string | null;
   origin?: Origin | null;
+  /**
+   * Optional idempotency key scoped by `origin`; retried adds reuse the
+   * original schedule instead of creating a duplicate.
+   */
+  client_msg_id?: string | null;
 }
 /**
- * One scheduled task returned by `schedule/add` and `schedule/list`.
+ * One scheduled task returned by `schedule/add`, `schedule/list` and
+ * `schedule/update`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
  * via the `definition` "ScheduleInfo".
@@ -3151,11 +3201,49 @@ export interface ScheduleInfo {
    * Next trigger time in Unix epoch milliseconds.
    */
   next_at: number;
+  /**
+   * Optimistic concurrency revision. Every atomic update or claim advances it.
+   */
+  version: number;
+  /**
+   * User-managed plan or system quota-recovery wake.
+   */
+  purpose?: "user" | "quota_park";
   created_by?: string | null;
   /**
    * Creation time in Unix epoch milliseconds.
    */
   created_at: number;
+  /**
+   * Set when a retried `schedule/add` or `schedule/update` matched an earlier
+   * `client_msg_id` and returned the original result.
+   */
+  duplicate?: boolean | null;
+}
+/**
+ * Parameters for `schedule/update`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ScheduleUpdateParams".
+ */
+export interface ScheduleUpdateParams {
+  id: string;
+  /**
+   * Revision the caller last saw. A mismatch returns a `conflict` error.
+   */
+  version: number;
+  prompt?: string | null;
+  kind?: ScheduleKind | null;
+  /**
+   * Must be supplied together with `kind` when the cadence changes.
+   */
+  spec?: string | null;
+  caller?: string | null;
+  origin?: Origin | null;
+  /**
+   * Optional idempotency key scoped by `origin`.
+   */
+  client_msg_id?: string | null;
 }
 /**
  * Parameters for `schedule/list`.
@@ -3170,6 +3258,10 @@ export interface ScheduleListParams {
    */
   caller?: string | null;
   origin?: Origin | null;
+  /**
+   * Include system quota-recovery wakes. Defaults to user plans only.
+   */
+  include_system?: boolean | null;
 }
 /**
  * Result for `schedule/list`.
@@ -3229,10 +3321,37 @@ export interface ScheduleRun {
 export interface ScheduleRemoveParams {
   id: string;
   /**
+   * Revision the caller last saw. A mismatch returns a `conflict` error.
+   */
+  version?: number | null;
+  /**
    * Calling session id when invoked from a running turn.
    */
   caller?: string | null;
   origin?: Origin | null;
+}
+/**
+ * Parameters for `schedule/cancelWait`: explicitly cancel a session's
+ * quota-recovery wake without touching user-managed plans.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ScheduleCancelWaitParams".
+ */
+export interface ScheduleCancelWaitParams {
+  /**
+   * Session whose quota-recovery wake should be cancelled.
+   */
+  session_id: string;
+  caller?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ScheduleCancelWaitResult".
+ */
+export interface ScheduleCancelWaitResult {
+  cancelled: boolean;
+  schedule_id?: string | null;
 }
 /**
  * Parameters for `jobs/start`.
@@ -4624,7 +4743,7 @@ export interface RpcErrorData {
   code: RpcErrorCode;
 }
 
-export const PRAXIS_PROTOCOL_VERSION = 1 as const;
+export const PRAXIS_PROTOCOL_VERSION = 2 as const;
 
 export interface RpcMethodMap {
   "initialize": { params: InitializeParams; result: InitializeResult };
@@ -4645,9 +4764,11 @@ export interface RpcMethodMap {
   "inbox/delivery": { params: InboxDismissParams; result: AgentSendResult };
   "session/cancelDelivery": { params: CancelDeliveryParams; result: AgentSendResult };
   "control/apply": { params: ControlApplyParams; result: ControlApplyResult };
+  "decision/get": { params: DecisionGetParams; result: DecisionGetResult };
   "decision/answer": { params: DecisionAnswerParams; result: DecisionAnswerResult };
   "session/create": { params: SessionCreateParams; result: SessionCreateResult };
   "bot/create": { params: BotCreateParams; result: SessionCreateResult };
+  "bot/delivery": { params: unknown; result: unknown };
   "bot/update": { params: BotUpdateParams; result: EmptyResult };
   "session/revert": { params: SessionIdParams; result: SessionRevertResult };
   "session/revertFork": { params: SessionForkParams; result: SessionForkResult };
@@ -4661,6 +4782,7 @@ export interface RpcMethodMap {
   "session/btwCancel": { params: SessionBtwCancelParams; result: EmptyResult };
   "sessions/list": { params: SessionsListParams; result: SessionsListResult };
   "session/diff": { params: SessionDiffParams; result: unknown };
+  "session/review": { params: SessionReviewParams; result: unknown };
   "session/markRead": { params: MarkReadParams; result: UnreadStatus };
   "session/recap": { params: SessionIdParams; result: unknown };
   "session/compactions": { params: SessionIdParams; result: unknown };
@@ -4736,9 +4858,11 @@ export interface RpcMethodMap {
   "session/peerControl": { params: SessionPeerControlParams; result: ControlApplyResult };
   "session/watch": { params: SessionWatchParams; result: SessionWatchResult };
   "schedule/add": { params: ScheduleAddParams; result: ScheduleInfo };
+  "schedule/update": { params: ScheduleUpdateParams; result: ScheduleInfo };
   "schedule/list": { params: ScheduleListParams; result: ScheduleListResult };
   "schedule/runs": { params: ScheduleRunsParams; result: ScheduleRunsResult };
   "schedule/remove": { params: ScheduleRemoveParams; result: EmptyResult };
+  "schedule/cancelWait": { params: ScheduleCancelWaitParams; result: ScheduleCancelWaitResult };
   "jobs/start": { params: JobsStartParams; result: JobInfo };
   "jobs/list": { params: JobsListParams; result: JobsListResult };
   "jobs/get": { params: JobsGetParams; result: JobInfo };

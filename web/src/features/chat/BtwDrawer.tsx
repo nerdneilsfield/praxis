@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { GitFork, Loader2, RotateCcw, Send, Square, Trash2, X } from "lucide-react";
-import { rpc } from "../../rpc/client";
+import { rpc } from "../../rpc/connection";
 import type { BtwState } from "../../stores/app";
 import { useAppStore } from "../../stores/app";
 import { RichMarkdown } from "../../components/RichMarkdown";

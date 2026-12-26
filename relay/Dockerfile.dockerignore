@@ -8,6 +8,9 @@ benches/*
 src/*
 !src/lib.rs
 !src/main.rs
+!crates
+crates/*
+!crates/praxis-client
 !third_party
 !relay
 relay/*

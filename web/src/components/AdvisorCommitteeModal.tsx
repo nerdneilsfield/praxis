@@ -12,7 +12,8 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { newClientMsgId, rpc } from "../rpc/client";
+import { rpc } from "../rpc/connection";
+import { newClientMsgId } from "../rpc/client";
 import type { SessionEvent } from "../rpc/types.generated";
 import { useAppStore } from "../stores/app";
 import { RichMarkdown } from "./RichMarkdown";
