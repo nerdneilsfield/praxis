@@ -153,7 +153,10 @@ export class WsRpcClient {
     onNotification: (payload: RpcSubscriptionMap[S]["notification"]) => void,
   ): Promise<ActiveSubscription> {
     await this.ensureConnected();
+    // Subscription IDs are scoped to the socket that issued them.
+    const ws = this.ws;
     const subIdRaw = await this.rawCall(method, params, 30_000);
+    if (this.ws !== ws) throw new Error("WebSocket changed during subscription");
     const subId = String(subIdRaw);
     const handler = onNotification as (payload: unknown) => void;
     this.subscriptions.set(subId, handler);
@@ -173,7 +176,7 @@ export class WsRpcClient {
       unsubscribe: async () => {
         if (unsubscribed) return;
         unsubscribed = true;
-        if (this.subscriptions.get(subId) !== handler) return;
+        if (this.ws !== ws || this.subscriptions.get(subId) !== handler) return;
         // Frames already in flight belong to this subscription, not a new one.
         const discard = () => {};
         this.subscriptions.set(subId, discard);
@@ -340,6 +343,7 @@ export class WsRpcClient {
       }, CONNECT_TIMEOUT_MS);
 
       ws.onopen = async () => {
+        if (this.ws !== ws) return;
         try {
           const info = (await this.rawCall(
             "initialize",
@@ -375,6 +379,7 @@ export class WsRpcClient {
       };
 
       ws.onmessage = (event) => {
+        if (this.ws !== ws) return;
         this.handleMessage(String(event.data));
       };
 
