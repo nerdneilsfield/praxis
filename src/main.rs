@@ -2635,10 +2635,10 @@ fn cli() -> Result<ExitCode> {
         }
         #[cfg(feature = "local")]
         Action::Relay(action) => {
-            let RpcTarget::Local { state_dir, .. } = target else {
+            let RpcTarget::Local { state_dir, config } = target else {
                 return Err("manage the relay on the daemon host".into());
             };
-            runtime()?.block_on(praxis::relay::run(action, &state_dir))?;
+            runtime()?.block_on(praxis::relay::run(action, &state_dir, config.as_deref()))?;
         }
         Action::Acp => praxis::acp::run(target, opts)?,
         #[cfg(feature = "web")]

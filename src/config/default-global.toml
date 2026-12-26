@@ -276,6 +276,10 @@ on_timeout = "deny"
 # [workspaces."/absolute/path/to/repo"]
 # memory_dir = "notes"
 
+# 默认配对站点。只填写自己信任的 Praxis Web 站点来源。
+# [relay]
+# app_url = "https://app.example"
+
 # 允许这个远程用户接入 daemon，可操作本机所有已信任（praxis trust allow）的项目。不写表示不接受远程渠道。
 # [[remote]]
 # channel = "feishu"

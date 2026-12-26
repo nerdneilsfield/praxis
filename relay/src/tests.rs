@@ -43,9 +43,31 @@ async fn registration_survives_restart_and_tickets_forward_ordered_binary_batche
         state_dir: dir.path().into(),
         max_routes: Some(1),
         max_connections: Some(1),
-        app_origin: "http://127.0.0.1:39100".into(),
+        app_origins: vec![
+            "http://127.0.0.1:39100".into(),
+            "https://other.example:8443".into(),
+        ],
     };
     let app = router(&config, Some("registration".into())).unwrap();
+    for origin in &config.app_origins {
+        let preflight = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/v1/open")
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap();
+        let response = call(&app, preflight).await;
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            origin.as_str()
+        );
+    }
+    let foreign = Request::post("/v1/open")
+        .header(header::ORIGIN, "https://other.example")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(call(&app, foreign).await.status(), StatusCode::FORBIDDEN);
     let unauthorized = Request::post("/v1/register").body(Body::empty()).unwrap();
     assert_eq!(
         call(&app, unauthorized).await.status(),

@@ -44,7 +44,7 @@ enum Cli {
 struct Config {
     bind: SocketAddr,
     state_dir: PathBuf,
-    app_origin: String,
+    app_origins: Vec<String>,
     max_routes: Option<usize>,
     max_connections: Option<usize>,
 }
@@ -68,19 +68,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn router(config: &Config, registration_token: Option<String>) -> Result<Router, Box<dyn Error>> {
-    let uri: Uri = config.app_origin.parse()?;
+fn app_origin(raw: &str) -> Result<HeaderValue, Box<dyn Error>> {
+    let uri: Uri = raw.parse()?;
     let scheme = uri.scheme_str().ok_or("missing app_origin scheme")?;
     let authority = uri.authority().ok_or("missing app_origin host")?;
     if !matches!(scheme, "http" | "https")
         || authority.as_str().contains('@')
-        || config.app_origin != format!("{scheme}://{authority}")
+        || raw != format!("{scheme}://{authority}")
     {
         return Err("app_origin must be an HTTP(S) origin without path or trailing slash".into());
     }
-    let origin: HeaderValue = config.app_origin.parse()?;
+    Ok(raw.parse()?)
+}
+
+fn router(config: &Config, registration_token: Option<String>) -> Result<Router, Box<dyn Error>> {
+    let origins = config
+        .app_origins
+        .iter()
+        .map(|s| app_origin(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    if origins.is_empty() {
+        return Err("app_origins must list at least one trusted Web origin".into());
+    }
     let cors = CorsLayer::new()
-        .allow_origin([origin.clone()])
+        .allow_origin(origins.clone())
         .max_age(Duration::from_secs(600))
         .allow_methods([Method::GET, Method::POST])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, SEQUENCE]);
@@ -114,7 +125,7 @@ fn router(config: &Config, registration_token: Option<String>) -> Result<Router,
             let allowed = req
                 .headers()
                 .get(header::ORIGIN)
-                .is_none_or(|v| v == origin);
+                .is_none_or(|v| origins.contains(v));
             async move {
                 if !allowed {
                     return StatusCode::FORBIDDEN.into_response();

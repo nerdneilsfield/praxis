@@ -40,9 +40,9 @@ pub enum Action {
         /// Optional HTTP or HTTPS download URL served by the same relay
         #[arg(long, value_parser = endpoint)]
         down_url: Option<String>,
-        /// HTTPS origin of the hosted Praxis web application (HTTP on loopback only)
+        /// Override [relay].app_url for this registration (HTTPS or loopback HTTP)
         #[arg(long, value_parser = app_origin)]
-        app_url: String,
+        app_url: Option<String>,
         #[arg(long, default_value = "Praxis")]
         name: String,
     },
@@ -50,6 +50,9 @@ pub enum Action {
     Connect,
     /// Issue a single-use invitation and confirm the browser fingerprint
     Pair {
+        /// Use this trusted Web origin for this invitation only
+        #[arg(long, value_parser = app_origin)]
+        app_url: Option<String>,
         /// Allow messages, uploads and cancellation in trusted projects
         #[arg(long)]
         message: bool,
@@ -99,7 +102,7 @@ fn app_origin(raw: &str) -> std::result::Result<String, String> {
 struct Settings {
     relay: String,
     down: String,
-    app: String,
+    app: Option<String>,
     name: String,
     route: String,
     secret: String,
@@ -178,7 +181,7 @@ fn http() -> Result<reqwest::Client> {
         .build()?)
 }
 
-pub async fn run(action: Action, state: &Path) -> Result<()> {
+pub async fn run(action: Action, state: &Path, config: Option<&Path>) -> Result<()> {
     let dir = state.join("relay");
     let path = dir.join("config.json");
     let socket = dir.join("ctl");
@@ -313,7 +316,12 @@ pub async fn run(action: Action, state: &Path) -> Result<()> {
             };
             let mut stream = BufReader::new(connection);
             let cmd = match action {
-                Action::Pair { message, decide } => {
+                Action::Pair {
+                    message,
+                    decide,
+                    app_url,
+                } => {
+                    let default_app = Daemon::load(config)?.relay.app_url;
                     let mut permissions = vec!["read"];
                     if message {
                         permissions.push("message");
@@ -322,7 +330,7 @@ pub async fn run(action: Action, state: &Path) -> Result<()> {
                         permissions.push("decide");
                     }
                     eprintln!("All trusted projects · {}", permissions.join(", "));
-                    json!({"pair":permissions})
+                    json!({"pair":permissions, "app":app_url, "default_app":default_app})
                 }
                 Action::Disable => json!("disable"),
                 Action::Status => json!("status"),
@@ -452,27 +460,31 @@ impl Host {
             } else if let Ok(permissions) =
                 serde_json::from_value::<Vec<String>>(cmd["pair"].clone())
             {
-                if !self.access.lock().unwrap().online {
-                    "error relay is offline".into()
-                } else {
-                    let token = B64.encode(rand::random::<[u8; 32]>());
-                    let mut offer = json!({
-                        "v": 2,
-                        "relay": self.settings.relay,
-                        "route": self.settings.route,
-                        "key": self.settings.public,
-                        "invite": token,
-                        "name": self.settings.name,
-                    });
-                    if self.settings.down != self.settings.relay {
-                        offer["down"] = json!(self.settings.down);
+                let app = cmd["app"]
+                    .as_str()
+                    .or(self.settings.app.as_deref())
+                    .or(cmd["default_app"].as_str())
+                    .ok_or_else(|| "set [relay].app_url or pass relay pair --app-url".to_string())
+                    .and_then(app_origin);
+                match app {
+                    Err(e) => format!("error {e}"),
+                    Ok(_) if !self.access.lock().unwrap().online => "error relay is offline".into(),
+                    Ok(app) => {
+                        let token = B64.encode(rand::random::<[u8; 32]>());
+                        let mut offer = json!({
+                            "v": 2,
+                            "relay": self.settings.relay,
+                            "route": self.settings.route,
+                            "key": self.settings.public,
+                            "invite": token,
+                            "name": self.settings.name,
+                        });
+                        if self.settings.down != self.settings.relay {
+                            offer["down"] = json!(self.settings.down);
+                        }
+                        invite = Some((token, permissions));
+                        format!("{}/#offer={}", app, B64.encode(offer.to_string()))
                     }
-                    invite = Some((token, permissions));
-                    format!(
-                        "{}/#offer={}",
-                        self.settings.app,
-                        B64.encode(offer.to_string())
-                    )
                 }
             } else {
                 "error unknown management request".into()

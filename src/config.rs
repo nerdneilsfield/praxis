@@ -1462,6 +1462,7 @@ pub struct RuntimeModel {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Global {
+    relay: Relay,
     model: Model,
     #[serde(deserialize_with = "execution_with_defaults")]
     execution: Execution,
@@ -2235,9 +2236,15 @@ pub struct Daemon {
     /// Requests from a remote origin load this one and no other.
     pub config: Option<PathBuf>,
     pub remote: Vec<Remote>,
+    pub relay: Relay,
     pub bridge: Vec<Bridge>,
     pub decisions: Decisions,
     pub agents: Agents,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Relay {
+    pub app_url: Option<String>,
 }
 
 impl Daemon {
@@ -2263,6 +2270,7 @@ impl Daemon {
         Ok(Self {
             config: config.map(Path::to_path_buf),
             remote: global.remote,
+            relay: global.relay,
             bridge: global.bridge,
             decisions: global.decisions,
             agents: global.agents,
@@ -2618,6 +2626,7 @@ const GLOBAL_TOP_LEVEL_KEYS: &[&str] = &[
     "workspaces",
     "decisions",
     "remote",
+    "relay",
     "bridge",
     "agents",
     "tui",

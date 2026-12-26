@@ -12,7 +12,7 @@
 
 ## 用 Docker Compose 部署
 
-两个服务可以部署在同一台机器上，也可以分别部署。Web 镜像包含网站、Caddy HTTP 服务器和 Paseo 的授权与修改声明。浏览器直接连接邀请指定的 Relay。每个 Relay 都要将 `app_origin` 设为同一个 Web 站点的源。
+两个服务可以部署在同一台机器上，也可以分别部署。Web 镜像包含网站、Caddy HTTP 服务器和 Paseo 的授权与修改声明。浏览器直接连接邀请指定的 Relay。在每个 Relay 的 `app_origins` 中列出允许配对的 Web 站点。
 
 | 服务 | GHCR 镜像 | 部署文件 | 宿主机监听地址 |
 | --- | --- | --- | --- |
@@ -30,7 +30,7 @@ mkdir -p "$HOME/.config/praxis-relay"
 cat > "$HOME/.config/praxis-relay/relay.toml" <<'EOF_CONFIG'
 bind = "0.0.0.0:43879"
 state_dir = "/var/lib/praxis-relay"
-app_origin = "https://app.example"
+app_origins = ["https://app.example", "https://other.example:8443"]
 EOF_CONFIG
 chmod 644 "$HOME/.config/praxis-relay/relay.toml"
 ```
@@ -94,12 +94,12 @@ docker compose up -d
 scripts/cargo-slot-macos.sh build --release --workspace
 ```
 
-将 `target/release/praxis-relay` 放到中继服务器上。把下面的配置保存为 `relay.toml`，替换示例域名，为服务用户准备可写的持久目录。`app_origin` 只包含协议、主机名和可选端口，末尾没有斜杠。
+将 `target/release/praxis-relay` 放到中继服务器上。把下面的配置保存为 `relay.toml`，替换示例域名，为服务用户准备可写的持久目录。`app_origins` 至少填写一个可信来源。每项只包含协议、主机名和可选端口，末尾没有斜杠。使用一个站点时可写成 `app_origins = ["https://app.example"]`。
 
 ```toml
 bind = "127.0.0.1:43879"
 state_dir = "/var/lib/praxis-relay"
-app_origin = "https://app.example"
+app_origins = ["https://app.example", "https://other.example:8443"]
 max_routes = 10000
 max_connections = 128
 ```
@@ -129,20 +129,37 @@ praxis-relay serve --config relay.toml
 
 ## 配对和撤销
 
+在主机的全局配置 `$HOME/.config/praxis/config.toml` 指定默认配对站点。将示例域名替换成你信任的 Praxis Web 站点。使用 `--config` 时，`pair` 读取指定的文件。
+
+```toml
+[relay]
+app_url = "https://app.example"
+```
+
 在每台主机上为 `praxis relay enable` 安全地设置 `PRAXIS_RELAY_REGISTRATION_TOKEN`，注册成功后即可从命令环境中移除。使用自定义状态目录时，给每条命令和 daemon 传入相同的 `--state-dir`。
 
 ```sh
 # 在工作站上执行
-praxis relay enable --relay-url https://relay.example:8443 --app-url https://app.example --name 工作站
+praxis relay enable --relay-url https://relay.example:8443 --name 工作站
 
 # 在笔记本上执行，使用另一个中继和独立下载域名
 praxis relay enable --relay-url https://relay-b.example --down-url https://down-b.example:9443 \
-  --app-url https://app.example --name 笔记本
+  --name 笔记本
 ```
 
 注册不会重启正在工作的 daemon。下次启动时 daemon 会管理连接器，已有任务请等空闲后再重启。`praxis relay connect` 供前台运行连接器使用，不能和同一状态目录的托管连接器并行。在每台主机上确认 `praxis relay status` 显示 `online` 后，运行 `praxis relay pair`。
 
-两台主机生成的链接都以 `https://app.example/#offer=` 开头。片段包含该主机的中继地址、可选下载地址、路由、主机公钥信息、名称和一次性邀请凭证。请只打开可信主机生成的链接，打开时浏览器就会联系其中指定的中继。主机和浏览器都必须能访问这些地址。
+上例中两台主机生成的链接都以 `https://app.example/#offer=` 开头。片段包含该主机的中继地址、可选下载地址、路由、主机公钥信息、名称和一次性邀请凭证。请只打开可信主机生成的链接，打开时浏览器就会联系其中指定的中继。主机和浏览器都必须能访问这些地址。
+
+### 更换配对站点
+
+`praxis relay pair --app-url https://other.example:8443` 只替换本次邀请链接和二维码中的站点。省略该选项时优先用 `relay enable --app-url` 指定的站点，其次用全局 `[relay].app_url`。没有指定站点时，配对命令会提示设置一个。修改全局默认值后重新生成邀请即可，无需重启 daemon。
+
+也可以在首次打开前手动将 `https://app.example/#offer=…` 改为 `https://other.example:8443/#offer=…`。完整保留 `#offer=` 及其后的内容。片段是 Base64URL 编码的 JSON，含一次性凭证，请勿分享给第三方。换站点不会更换 Relay，也不需要重新注册主机。
+
+新站点必须运行兼容的 Praxis Web，并获得 Relay 的 `app_origins` 授权。修改该列表后重启 Relay。新站点能读取邀请及解密后的会话内容，务必确认域名。不同来源之间不共享浏览器密钥和书签。已经使用过的邀请不能在另一站点复用，需重新执行配对命令。
+
+### 确认设备与管理授权
 
 1. 用目标浏览器打开终端中的链接或扫描二维码。邀请限用一次，有效期为 180 秒。页面读取后会清除 URL 中的邀请片段。确认网页显示的中继地址与主机配置一致。
 2. 对照网页和终端的 32 位十六进制设备指纹。只有相符时才在终端输入 `y`。保持网页打开，直至终端显示 `Paired`。主机在确认后会通过加密通道再次检查浏览器是否在线。配对成功后，浏览器按主机保存中继和下载地址。刷新书签时不需要再次使用邀请。
