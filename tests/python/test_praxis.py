@@ -631,7 +631,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
                 "event": {
                     "seq": 2,
                     "kind": "turn_finished",
-                    "payload": {"text": "hi"},
+                    "payload": {"text": "hi" * 40000},
                 }
             },
         ]
@@ -639,7 +639,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             seen = [event async for event in praxis.Agent("c1").events(after=4)]
         self.assertEqual(
             [(event.seq, event.kind, event.text) for event in seen],
-            [(1, "turn_started", "{}"), (2, "turn_finished", "hi")],
+            [(1, "turn_started", "{}"), (2, "turn_finished", "hi" * 40000)],
         )
 
     async def test_spawn_list_and_status_keep_the_session_id(self):

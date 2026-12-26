@@ -111,7 +111,7 @@ async def _open(op, **fields):
     mine, theirs = socket.socketpair()
     payload = {"op": op, **{k: v for k, v in fields.items() if v is not None}}
     with channel, theirs:
-        reader, writer = await asyncio.open_unix_connection(sock=mine)
+        reader, writer = await asyncio.open_unix_connection(sock=mine, limit=16 * 1024 * 1024)
         # Keep both ends alive until the host has received its descriptor.
         socket.send_fds(channel, [b"p"], [theirs.fileno()])
         await reader.readexactly(1)
