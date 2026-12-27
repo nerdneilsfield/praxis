@@ -57,7 +57,7 @@ interface UsageContextStats {
   measured_input_tokens?: number | null;
   context_window?: number | null;
   effective_context_window?: number | null;
-  input_budget?: number | null;
+  auto_compact_at?: number | null;
 }
 
 function parseGithubRepoUrl(rawUrl: string): { owner: string; repo: string } | null {
@@ -266,7 +266,7 @@ export const OverviewPanel: React.FC<{
   const ctxWindow = Number(
     ctxObj.effective_context_window ?? ctxObj.context_window ?? show.context_window ?? 0,
   );
-  const ctxUsed = Number(ctxObj.measured_input_tokens ?? ctxObj.estimated_tokens ?? 0);
+  const ctxUsed = Number(ctxObj.estimated_tokens ?? ctxObj.measured_input_tokens ?? 0);
   const ctxPct = ctxWindow > 0 ? Math.min(100, Math.round((ctxUsed / ctxWindow) * 100)) : 0;
 
   const todos: TodoEntry[] = useMemo(() => {
@@ -505,7 +505,7 @@ export const OverviewPanel: React.FC<{
     }
   };
 
-  const totalCost = Number(usage.cost_usd ?? show.own_cost_usd ?? 0);
+  const totalCost = typeof usage.cost_usd === "number" ? usage.cost_usd : null;
   const inputTokens = Number(usage.input_tokens ?? 0);
   const outputTokens = Number(usage.output_tokens ?? 0);
   const cachedTokens = Number(usage.cached_input_tokens ?? 0);
@@ -739,16 +739,13 @@ export const OverviewPanel: React.FC<{
         className="space-y-2 rounded-md border p-2.5"
         style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
       >
-        <div className="flex items-center justify-between">
-          <span className="font-semibold">上下文与用量</span>
-          <span className="tabular mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
-            ${totalCost.toFixed(4)}
-          </span>
-        </div>
+        <div className="font-semibold">当前会话上下文</div>
         {ctxWindow > 0 && (
           <div>
             <div className="mb-1 flex justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
-              <span className="tabular">{ctxUsed.toLocaleString()} / {ctxWindow.toLocaleString()}</span>
+              <span className="tabular">
+                {ctxUsed === ctxObj.measured_input_tokens ? "实测" : "估算"} {ctxUsed.toLocaleString()} / {ctxWindow.toLocaleString()}
+              </span>
               <span className="tabular">{ctxPct}%</span>
             </div>
             <div className="h-1.5 overflow-hidden rounded-full" style={{ background: "var(--bg-elevated)" }}>
@@ -762,6 +759,14 @@ export const OverviewPanel: React.FC<{
             </div>
           </div>
         )}
+        <div className="flex flex-wrap justify-between gap-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+          {ctxObj.measured_input_tokens != null && <span>上次实测输入 {ctxObj.measured_input_tokens.toLocaleString()}</span>}
+          {!isAcp && ctxObj.auto_compact_at != null && <span>自动压缩阈值 {ctxObj.auto_compact_at.toLocaleString()}</span>}
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-1 border-t pt-2" style={{ borderColor: "var(--border-subtle)" }}>
+          <span className="font-semibold">累计用量（含子代理）</span>
+          {totalCost !== null && <span className="mono text-[11px]">估费 ${totalCost.toFixed(4)}</span>}
+        </div>
         <div className="grid grid-cols-3 gap-1.5 text-[11px]">
           <div className="rounded p-1.5" style={{ background: "var(--bg-surface)" }}>
             <div style={{ color: "var(--text-muted)" }}>输入</div>

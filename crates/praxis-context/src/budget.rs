@@ -106,8 +106,15 @@ fn count_value_chars(value: &Value, wide: &mut usize, rest: &mut usize) {
             }
         }
         Value::Object(map) => {
-            *rest += 2 + map.len().saturating_sub(1);
+            *rest += 2;
+            let mut comma = 0;
             for (k, v) in map {
+                // Tool-call signatures are opaque provider metadata, not prompt text.
+                if k == "thought_signatures" && value["type"] == "function_call" {
+                    continue;
+                }
+                *rest += comma;
+                comma = 1;
                 *rest += 3;
                 count_json_str_chars(k, wide, rest);
                 count_value_chars(v, wide, rest);

@@ -102,7 +102,7 @@ export const ContextRing: React.FC<ContextRingProps> = ({
 
   const hasMeasured =
     typeof ctx.measured_input_tokens === "number" && Number.isFinite(ctx.measured_input_tokens);
-  const used = Number(ctx.measured_input_tokens ?? ctx.estimated_tokens ?? 0);
+  const used = Number(ctx.estimated_tokens ?? ctx.measured_input_tokens ?? 0);
   const limit = Number(
     ctx.effective_context_window ?? ctx.context_window ?? activeShow?.context_window ?? 0,
   );
@@ -113,7 +113,7 @@ export const ContextRing: React.FC<ContextRingProps> = ({
     pct > 85 ? "var(--danger)" : pct >= 70 ? "var(--warn)" : "var(--accent)";
 
   const rawCost =
-    activeUsage?.total_cost_usd ?? activeUsage?.cost_usd ?? activeShow?.own_cost_usd;
+    activeUsage?.total_cost_usd ?? activeUsage?.cost_usd;
   const costUsd = typeof rawCost === "number" && Number.isFinite(rawCost) ? rawCost : null;
   const turnCount = extractTurnCount(activeUsage, activeShow);
   const requestCount = Array.isArray(activeUsage?.requests)
@@ -234,7 +234,7 @@ export const ContextRing: React.FC<ContextRingProps> = ({
                 color: hasMeasured ? "var(--accent)" : "var(--text-muted)",
               }}
             >
-              {hasMeasured ? "实测" : "估算"}
+              {hasMeasured && used === ctx.measured_input_tokens ? "实测" : "估算"}
             </span>
           </div>
 
@@ -261,6 +261,11 @@ export const ContextRing: React.FC<ContextRingProps> = ({
             />
           </div>
 
+          {hasMeasured && (
+            <div className="mb-2" style={{ color: "var(--text-secondary)" }}>
+              上次实测输入 {Number(ctx.measured_input_tokens).toLocaleString()}
+            </div>
+          )}
           {(costUsd !== null || turnCount !== null || compactions !== null) && (
             <div
               className="mb-3 space-y-1 border-t pt-2 text-[11px]"
@@ -268,7 +273,7 @@ export const ContextRing: React.FC<ContextRingProps> = ({
             >
               {costUsd !== null && (
                 <div className="flex items-center justify-between">
-                  <span style={{ color: "var(--text-muted)" }}>会话累计费用</span>
+                  <span style={{ color: "var(--text-muted)" }}>累计估费（含子代理）</span>
                   <span className="mono tabular" style={{ color: "var(--text-primary)" }}>
                     {formatCost(costUsd)}
                   </span>

@@ -1485,7 +1485,7 @@ export const App: React.FC = () => {
       0,
   );
   const ctxUsed = Number(
-    usageCtx?.measured_input_tokens ?? usageCtx?.estimated_tokens ?? 0,
+    usageCtx?.estimated_tokens ?? usageCtx?.measured_input_tokens ?? 0,
   );
   const ctxPct = ctxWindow > 0 ? Math.min(100, Math.round((ctxUsed / ctxWindow) * 100)) : null;
   const sessionCostLabel = formatCost(activeSummary?.own_cost_usd);

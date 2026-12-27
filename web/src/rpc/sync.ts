@@ -711,6 +711,25 @@ export class SessionSyncManager {
           `session-usage:${sessionId}`,
         ]);
       }
+      if (ev.kind === "model_usage") {
+        const usage = ev.payload as Record<string, unknown>;
+        const measured = usage.context_used ?? usage.input_tokens;
+        // Only the active session's own turn requests measure its prompt.
+        if (usage.purpose === "turn" && typeof measured === "number" && measured > 0 &&
+            (usage.estimated_at_send != null || usage.context_used != null)) {
+          this.queryClient.setQueryData<Record<string, unknown>>(["session-usage", sessionId], (prev) => {
+            if (!prev?.context) return prev;
+            return { ...prev, context: {
+              ...prev.context,
+              measured_input_tokens: measured,
+              estimated_tokens: measured,
+            } };
+          });
+        }
+      }
+      if (ev.kind === "context_compact" || ev.kind === "context_fold") {
+        this.scheduleInvalidate([`session-usage:${sessionId}`, `session-context:${sessionId}`]);
+      }
       if (ev.kind === "workspace_changed") {
         this.scheduleInvalidate([
           `session-show:${sessionId}`,

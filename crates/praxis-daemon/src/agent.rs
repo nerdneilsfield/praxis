@@ -732,7 +732,7 @@ impl Session {
         fixed.mcp_env_references = config.mcp_env_references.clone();
         fixed.context = config.context.clone();
         let skills = Skills::from_config(config);
-        Self::from_history(
+        let mut session = Self::from_history(
             history,
             fixed,
             config.model_catalog(),
@@ -741,7 +741,16 @@ impl Session {
             skills,
             Hooks::from_config(config),
             config.agents.max_running,
-        )
+        )?;
+        session.measured = session.latest_model_usage_payload(false)?.and_then(|p| {
+            Some(MeasuredInput {
+                model_key: p["model_key"].as_str()?.to_owned(),
+                epoch: p["context_epoch"].as_i64()?,
+                estimated_at_send: p["estimated_at_send"].as_u64()? as usize,
+                input_tokens: p["input_tokens"].as_u64()? as usize,
+            })
+        });
+        Ok(session)
     }
 
     pub fn list(config: &Config) -> Result<Vec<String>> {
@@ -1685,7 +1694,10 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             self.history.last_seq()
         );
         if let Some(cost) = cost {
-            line.push_str(&format!(" · {}", crate::rpc::format::format_cost(cost)));
+            line.push_str(&format!(
+                " · cumulative incl. subagents {}",
+                crate::rpc::format::format_cost(cost)
+            ));
         }
         if let (Some(n), Some(c)) = (input, cached) {
             line.push_str(&format!(" · cache {}", crate::rpc::format::hit_rate(c, n)));
@@ -1879,7 +1891,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
 
     pub fn context_stats(&self) -> Result<ContextStats> {
         let cached = self.cached_snapshot()?;
-        let history = self.restore()?;
+        let history = self.replay(true)?;
         let items = self.view(&history)?;
         let estimated_tokens =
             context_budget::estimate(&cached.instructions, &cached.tools, &items);
@@ -1899,9 +1911,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         };
         let (mut measured_input_tokens, mut budget_input, mut budget_estimated) =
             self.input_for_budget(estimated_tokens)?;
-        if measured_input_tokens.is_none()
-            && let Some(payload) = latest_usage.as_ref()
-        {
+        if is_acp && let Some(payload) = latest_usage.as_ref() {
             let persisted_measured = payload["context_used"]
                 .as_u64()
                 .filter(|&n| n > 0)
@@ -1926,7 +1936,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             context_window,
             reserve_output_tokens: self.fixed.model.reserve_output_tokens,
             input_budget: budget,
-            estimated_tokens,
+            estimated_tokens: budget_input,
             measured_input_tokens,
             auto_compact_at,
             current_output_budget,
@@ -2366,10 +2376,8 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             budget::auto_compact_threshold(window, self.fixed.context.auto_compact);
         let current_output_budget =
             budget::dynamic_output_budget(window, max_output, budget_input, budget_estimated);
-        let remaining_before_compact = budget::remaining_before_compact(
-            auto_compact_at,
-            measured_input.unwrap_or(estimated_input),
-        );
+        let remaining_before_compact =
+            budget::remaining_before_compact(auto_compact_at, budget_input);
         let last_compaction = self.history.latest_context_compact()?.map(|event| {
             json!({
                 "seq": event.seq,
@@ -2384,7 +2392,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         });
         Ok(json!({
             "window": window,
-            "estimated_input": estimated_input,
+            "estimated_input": budget_input,
             "measured_input": measured_input,
             "auto_compact_at": auto_compact_at,
             "remaining_before_compact": remaining_before_compact,
@@ -2730,8 +2738,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             } else {
                 let mut view = self.request_view(input)?;
                 let mut last_estimate = context_budget::estimate(instructions, tools, &view);
-                let (_, budget_input, _) = self.input_for_budget(last_estimate)?;
-                let mut effective_estimate = budget_input.max(last_estimate);
+                let (_, mut effective_estimate, _) = self.input_for_budget(last_estimate)?;
                 if let Some(at) =
                     budget::compaction_due(auto_compact, threshold, effective_estimate)
                 {
@@ -2751,8 +2758,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                             .count();
                         let next_view = self.request_view(input)?;
                         last_estimate = context_budget::estimate(instructions, tools, &next_view);
-                        let (_, next_budget_input, _) = self.input_for_budget(last_estimate)?;
-                        effective_estimate = next_budget_input.max(last_estimate);
+                        effective_estimate = self.input_for_budget(last_estimate)?.1;
                         let tokens_saved = before_tokens.saturating_sub(effective_estimate);
                         if budget::compaction_due(auto_compact, threshold, effective_estimate)
                             .is_none()
@@ -2801,7 +2807,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 (view, last_estimate)
             };
             let send_epoch = self.context_epoch()?;
-            let (_measured_input, budget_input, budget_estimated) =
+            let (measured_input, budget_input, budget_estimated) =
                 self.input_for_budget(last_estimate)?;
             let max_output_tokens = budget::dynamic_output_budget(
                 self.fixed.model.context_window,
@@ -2811,13 +2817,13 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             );
             let context_status = context_budget::status_json(
                 self.fixed.model.context_window,
-                last_estimate,
-                _measured_input,
+                budget_input,
+                measured_input,
                 threshold,
                 self.fixed.model.reserve_output_tokens,
                 max_output_tokens,
             );
-            let meter = self.meter(last_estimate)?;
+            let meter = self.meter(budget_input)?;
             let request_input = self.request_values(&view);
             self.history.mark_seen();
             let hosted_web_search = matches!(
@@ -2920,21 +2926,21 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 }
                 Err(error) => return Err(error),
             };
-            self.record_response_usage(&response, "turn", None)?;
-            self.persist_web_searches(&response)?;
             let same_model = response.model.as_deref().is_none_or(|m| {
                 m == self.fixed.model.key || Some(m) == self.fixed.model.name.as_deref()
             });
-            if same_model && let Some(usage) = response.usage {
+            if same_model && let Some(usage) = response.usage.filter(|u| u.input_tokens > 0) {
                 self.measured = Some(MeasuredInput {
                     model_key: self.fixed.model.key.clone(),
                     epoch: send_epoch,
                     estimated_at_send: last_estimate,
                     input_tokens: usize::try_from(usage.input_tokens).unwrap_or(usize::MAX),
                 });
-            } else if !same_model {
+            } else {
                 self.measured = None;
             }
+            self.record_response_usage(&response, "turn", None)?;
+            self.persist_web_searches(&response)?;
             self.cancellation.check()?;
             let mut items = turn.receive(response.output, response.output_limit)?;
             for item in &mut items {
@@ -3056,23 +3062,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                     continue;
                 }
                 Next::Retry(note) => {
-                    if auto_compact
-                        && last_estimate
-                            > budget::auto_compact_threshold(
-                                self.context_budget(),
-                                self.fixed.context.auto_compact,
-                            )
-                            .unwrap_or(usize::MAX)
-                    {
-                        self.compact_or_fold_on_overflow(
-                            model,
-                            input,
-                            None,
-                            &mut auto_compact,
-                            true,
-                            CompactReason::Threshold,
-                        )?;
-                    }
+                    // The next request runs the same measured threshold check as any other step.
                     if let Some(inbox) = &mut self.inbox {
                         let steers = inbox.drain_steers();
                         self.append_steers(input, steers)?;
@@ -3564,7 +3554,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             let input = self.restore()?;
             let estimate =
                 context_budget::estimate(&cached.instructions, &cached.tools, &self.view(&input)?);
-            let meter = self.meter(estimate)?;
+            let meter = self.meter(self.input_for_budget(estimate)?.1)?;
             let event = json!({"python": python, "command": command});
             let mut program = Execute {
                 command,
@@ -3889,7 +3879,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 u.output_tokens,
             )
         });
-        let payload = json!({
+        let mut payload = json!({
             "at":crate::schedule::now_millis(),
             "model":model_name,
             "purpose":purpose,
@@ -3900,6 +3890,13 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             "cost_usd":cost,
             "first_token_ms":response.first_token_ms,
         });
+        if purpose == "turn"
+            && let Some(m) = &self.measured
+        {
+            payload["model_key"] = json!(m.model_key);
+            payload["context_epoch"] = json!(m.epoch);
+            payload["estimated_at_send"] = json!(m.estimated_at_send);
+        }
         match turn {
             Some(id) => self.history.event_in(id, "model_usage", &payload)?,
             None => self.history.event("model_usage", &payload)?,
@@ -5760,6 +5757,67 @@ mod tests {
             done("after tool"),
         ]));
         assert_eq!(session.turn(&mut model, "go2").unwrap(), "after tool");
+    }
+
+    #[test]
+    fn context_uses_this_sessions_measured_prompt_and_new_text_after_reopen() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut s = hooked_session(
+            root.path(),
+            "context_window=8000\nreserve_output_tokens=1000\n[context]\nauto_compact=0.1",
+        );
+        let id = s.id().to_owned();
+        let mut signed = call("c1", "echo ok");
+        signed["thought_signatures"] = json!(["s".repeat(40_000)]);
+        let mut model = script([vec![signed], vec![text("done")]]);
+        s.turn(&mut model, "go")?;
+        assert!(
+            model.requests[1]["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["thought_signatures"][0]
+                    .as_str()
+                    .is_some_and(|s| s.len() == 40_000))
+        );
+        assert!(s.context_stats()?.estimated_tokens < 6_000);
+        assert_eq!(s.folded_through()?, 0);
+
+        // A large local estimate alone must not force a summary on the next request.
+        struct Measured;
+        impl Provider for Measured {
+            fn respond(&mut self, _: Value) -> Result<ProviderResponse> {
+                Ok(ProviderResponse {
+                    output: vec![text("ok")],
+                    usage: Some(crate::provider::Usage {
+                        input_tokens: 2_000,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+            }
+        }
+        s.fixed.context.auto_compact = 0.0;
+        s.turn(&mut Measured, &"z".repeat(30_000))?;
+        drop(s);
+        let config = Config::load(Options {
+            workspace: Some(root.path().join("work")),
+            config: Some(root.path().join("config.toml")),
+            state_dir: Some(root.path().join("state")),
+            ..Default::default()
+        })?;
+        let mut s = Session::resume(&config, &id)?;
+        let stats = s.context_stats()?;
+        assert_eq!(stats.measured_input_tokens, Some(2_000));
+        assert!((2_000..2_200).contains(&stats.estimated_tokens));
+        let mut next = script([vec![text("done")]]);
+        s.turn(&mut next, &"y".repeat(4_000))?;
+        let status = &next.requests[0]["context_status"];
+        let used = status["estimated_input"].as_u64().unwrap();
+        assert!((3_000..3_300).contains(&used));
+        assert_eq!(status["remaining_before_compact"], 6_000 - used);
+        assert_eq!(s.folded_through()?, 0);
+        Ok(())
     }
 
     #[test]

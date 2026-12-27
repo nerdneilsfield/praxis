@@ -59,10 +59,7 @@ pub fn status_json(
         obj.insert("auto_compact_at".into(), json!(at));
         obj.insert(
             "remaining_before_compact".into(),
-            json!(
-                remaining_before_compact(Some(at), measured_input.unwrap_or(estimated_input))
-                    .unwrap_or(0)
-            ),
+            json!(remaining_before_compact(Some(at), estimated_input).unwrap_or(0)),
         );
     }
     obj.insert("max_output".into(), json!(max_output));
@@ -245,14 +242,14 @@ mod tests {
 
         let with = status_json(
             400_000,
-            140_000,
+            301_000,
             Some(300_000),
             Some(360_000),
             128_000,
             100_000,
         );
         assert_eq!(with["measured_input"], 300_000);
-        assert_eq!(with["remaining_before_compact"], 60_000);
+        assert_eq!(with["remaining_before_compact"], 59_000);
         assert!(
             format_status_line(&with)
                 .unwrap()
