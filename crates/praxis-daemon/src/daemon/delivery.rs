@@ -303,24 +303,21 @@ async fn reconcile(state: &Path, mut p: Pending) -> Result<()> {
     let r = &mut p.request;
     let private = {
         let db = history::open_state(state)?;
+        store::require_bot(&db, &r.bot_id)?;
         identity(&db, &r.bot_id)?.1
     };
-    let mut reply = wire::exchange(&p.address, &private, &p.target, r).await?;
-    if reply["status"] == "missing" {
-        if p.confirmed {
-            reply = json!({"status":"unknown"})
-        } else {
-            {
-                let db = history::open_state(state)?;
-                store::require_bot(&db, &r.bot_id)?;
-            }
-            r.text = Some(p.text);
-            reply = if serde_json::to_vec(r)?.len() > wire::LIMIT {
-                json!({"status":"oversized"})
-            } else {
-                wire::exchange(&p.address, &private, &p.target, r).await?
-            };
-        }
+    // The recipient checks for a stored receipt before dispatch. Once acknowledged,
+    // only poll: never replay work when a remote record has disappeared.
+    if !p.confirmed {
+        r.text = Some(p.text);
+    }
+    let mut reply = if serde_json::to_vec(r)?.len() > wire::LIMIT {
+        json!({"status":"oversized"})
+    } else {
+        wire::exchange(&p.address, &private, &p.target, r).await?
+    };
+    if p.confirmed && reply["status"] == "missing" {
+        reply = json!({"status":"unknown"});
     }
     let mut status = field(&reply, "status")?;
     if status != "unavailable" {

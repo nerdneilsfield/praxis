@@ -40,6 +40,7 @@ test("同工作区切换 Bot 后，列表、运行记录和写入仍绑定各自
     expect(call).toHaveBeenLastCalledWith("schedule/add", {
       session_id: "bot-b",
       caller: "bot-b",
+      client_msg_id: expect.any(String),
       kind,
       spec: "30m",
       prompt: "检查构建",
@@ -87,11 +88,12 @@ test("更新与移除携带版本号，过期版本由服务端冲突校验", as
     method === "schedule/update" ? { ...row, version: 8, prompt: "新指令" } : {},
   );
   const api = botSchedulesApi({ call }, bot)!;
-  await api.update(row, { prompt: " 新指令 " });
+  await api.update(row, { ...row, prompt: " 新指令 " });
   expect(call).toHaveBeenLastCalledWith("schedule/update", {
     caller: "bot-a",
     id: "task-a",
     version: 7,
+    client_msg_id: expect.any(String),
     prompt: "新指令",
   });
   await api.remove(row);
@@ -100,4 +102,20 @@ test("更新与移除携带版本号，过期版本由服务端冲突校验", as
     caller: "bot-a",
     version: 7,
   });
+});
+
+test("已落库的计划丢失回执时，同一提交沿用 ID，确认后新建会分配新 ID", async () => {
+  const ids: string[] = [];
+  const call = mock(async (_method: string, params: any): Promise<any> => {
+    ids.push(params.client_msg_id);
+    if (ids.length === 1) throw new Error("WebSocket closed");
+    return task;
+  });
+  const api = botSchedulesApi({ call }, bot)!;
+  await expect(api.add(task)).rejects.toThrow("WebSocket closed");
+  await api.add(task);
+  await api.add(task);
+  expect(ids[0]).toBeTruthy();
+  expect(ids[1]).toBe(ids[0]);
+  expect(ids[2]).not.toBe(ids[0]);
 });

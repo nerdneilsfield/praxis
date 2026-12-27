@@ -1,5 +1,9 @@
 // Bind every HTTP request to the tab that owns its encrypted connection.
+self.addEventListener("install", event => event.waitUntil(self.skipWaiting()));
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener("message", event => {
+  if (event.data === "workspace-id") event.ports[0].postMessage(event.source.id);
+});
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   switch (url.origin) {
@@ -12,7 +16,13 @@ self.addEventListener("fetch", (event) => {
 const PART = 1536 * 1024;
 
 async function forward(event, url) {
-  const client = await self.clients.get(event.clientId);
+  // Document navigations have no clientId. A workbench tags its links with its own
+  // worker client ID. Never fall back to an arbitrary open window or forward the tag.
+  const owner = url.searchParams.get("__praxis_frame");
+  if (owner) url.searchParams.delete("__praxis_frame");
+  const source = event.clientId || owner;
+  const client = source && await self.clients.get(source);
+  if (!client) return new Response("此链接缺少所属主机，请从原工作台打开或下载。",{status:409,headers:{"content-type":"text/plain; charset=utf-8"}});
   const request = event.request;
   const { signal } = request;
   signal.throwIfAborted();

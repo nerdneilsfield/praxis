@@ -364,6 +364,7 @@ export const Modals: React.FC<{
   const [submittedSearchQuery, setSubmittedSearchQuery] = useState("");
   const [searchScope, setSearchScope] = useState<"all" | "project" | "session" | "forum">("all");
   const [searchSort, setSearchSort] = useState<SearchSort>("relevance");
+  const [excludeBots, setExcludeBots] = useState(false);
   const [searchKinds, setSearchKinds] = useState<string[]>([]);
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [memoryHits, setMemoryHits] = useState<MemoryInfo[]>([]);
@@ -1312,7 +1313,7 @@ export const Modals: React.FC<{
           scopeMode === "session" && activeSessionId
             ? { session_id: activeSessionId }
             : scopeMode === "project" && effectiveWorkspace
-              ? { project: effectiveWorkspace }
+              ? { project: effectiveWorkspace, include_bots: excludeBots ? false : undefined }
               : undefined;
 
         const sessionPromise = rpc.call("session/search", {
@@ -1443,6 +1444,9 @@ export const Modals: React.FC<{
                   {label}
                 </button>
               ))}
+              {searchScope === "project" && <label className="inline-flex items-center gap-1 text-xs">
+                <input type="checkbox" checked={excludeBots} onChange={e => { setExcludeBots(e.target.checked); resetSearchResults(); }} />排除 Bot 对话
+              </label>}
               {searchScope !== "forum" && (
                 <>
                   <span className="mx-1" style={{ color: "var(--border-strong)" }}>

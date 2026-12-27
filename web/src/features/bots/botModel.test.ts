@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { SessionSummary } from "../../rpc/types.generated";
 import {
   defaultSetup,
+  nextLocalHour,
   roles,
   scheduleSpec,
   taskPrompt,
@@ -62,4 +63,12 @@ test("模板提供可编辑的任务和交付要求，存草稿与立即执行�
     kind: "every",
     spec: "30m",
   });
+});
+
+test("指定时间按本地时区跨日，空白或过期时间不能先创建 Bot", () => {
+  expect(() => scheduleSpec({ ...defaultSetup, cadence: "daily", time: "" })).toThrow("主机时间");
+  expect(() => scheduleSpec({ ...defaultSetup, cadence: "every", interval: " " })).toThrow("执行间隔");
+  expect(nextLocalHour(new Date(2026, 11, 31, 23, 36))).toBe("2027-01-01T00:00");
+  for (const date of ["", "2020-01-01T00:00"])
+    expect(() => scheduleSpec({ ...defaultSetup, cadence: "at", date })).toThrow("将来");
 });

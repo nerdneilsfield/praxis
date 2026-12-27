@@ -1,3 +1,4 @@
+import { workspaceUrl } from "@/rpc/workspaceUrl";
 import React, { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -180,7 +181,7 @@ export const PinnedAppsModal: React.FC<PinnedAppsModalProps> = ({ open, onClose 
                 {activeApp.kind === "port" && isSafePortUrl(activeApp.url) && (
                   <button
                     type="button"
-                    onClick={() => window.open(activeApp.url!.trim(), "_blank", "noopener,noreferrer")}
+                    onClick={() => window.open(workspaceUrl(activeApp.url!.trim()), "_blank", "noopener,noreferrer")}
                     className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
                     style={{ borderColor: "var(--border-default)" }}
                     title="在新标签页打开"
@@ -328,7 +329,7 @@ export const PinnedAppsModal: React.FC<PinnedAppsModalProps> = ({ open, onClose 
                   ) : isSafePortUrl(activeApp.url) ? (
                     <iframe
                       key={`${activeApp.id}-${reloadNonce}`}
-                      src={activeApp.url.trim()}
+                      src={workspaceUrl(activeApp.url.trim())}
                       title={activeApp.title}
                       className="h-full w-full border-0 bg-white"
                     />

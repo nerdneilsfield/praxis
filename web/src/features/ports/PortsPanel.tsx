@@ -1,3 +1,4 @@
+import { workspaceUrl } from "@/rpc/workspaceUrl";
 import React, { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -756,7 +757,7 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
                   )}
                   <button
                     type="button"
-                    onClick={() => window.open(proxyPath, "_blank", "noopener,noreferrer")}
+                    onClick={() => window.open(workspaceUrl(proxyPath), "_blank", "noopener,noreferrer")}
                     className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
                     style={{
                       borderColor: "var(--border-default)",
@@ -892,7 +893,7 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
                     type="button"
                     onClick={() =>
                       window.open(
-                        buildPortProxyPath(previewPort.id, previewSubPath),
+                        workspaceUrl(buildPortProxyPath(previewPort.id, previewSubPath)),
                         "_blank",
                         "noopener,noreferrer",
                       )
@@ -932,7 +933,7 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
                 >
                   <iframe
                     key={`${previewPort.id}-${previewSubPath}-${previewNonce}`}
-                    src={buildPortProxyPath(previewPort.id, previewSubPath)}
+                    src={workspaceUrl(buildPortProxyPath(previewPort.id, previewSubPath))}
                     title={`Port ${previewPort.port} Preview`}
                     className="h-full w-full border-0"
                   />

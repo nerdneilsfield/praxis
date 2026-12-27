@@ -33,9 +33,9 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { getActiveConnection } from "../../rpc/active";
+import { sendWithReceipt } from "../../rpc/send";
 import { rpc, useConnection } from "../../rpc/connection";
-import { newClientMsgId, RpcError } from "../../rpc/client";
+import { newClientMsgId } from "../../rpc/client";
 import {
   generateUploadId,
   isSupportedVisionImage,
@@ -151,34 +151,11 @@ export function sessionModelSettings(
 
 type ComposerMethod = "turn/start" | "inbox/queue" | "inbox/steer" | "inbox/redirect";
 
-// Keep uncertain sends across reconnects and Composer remounts. The same session id on
-// another host is another queue: its acknowledgement says nothing about this one.
-const pendingSends = new Map<string, { payload: string; id: string }>();
-
-export async function sendComposerMessage<M extends ComposerMethod>(
+export function sendComposerMessage<M extends ComposerMethod>(
   method: M,
   params: RpcMethodMap[M]["params"] & { session_id: string },
 ) {
-  const key = JSON.stringify([
-    getActiveConnection()?.key,
-    params.session_id,
-    method,
-    "replaces" in params && params.replaces,
-  ]);
-  const payload = JSON.stringify(params);
-  const previous = pendingSends.get(key);
-  const send = previous?.payload === payload ? previous : { payload, id: newClientMsgId() };
-  pendingSends.set(key, send);
-  try {
-    await rpc.call(method, { ...params, client_msg_id: send.id });
-  } catch (err) {
-    // A retry can reach the daemon while the first request is still running.
-    if (err instanceof RpcError && err.dataCode !== "busy" && pendingSends.get(key) === send) {
-      pendingSends.delete(key);
-    }
-    throw err;
-  }
-  if (pendingSends.get(key) === send) pendingSends.delete(key);
+  return sendWithReceipt(rpc, method, params);
 }
 
 const EMPTY_FILES: DraftFile[] = [];

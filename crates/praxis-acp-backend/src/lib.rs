@@ -8,6 +8,9 @@
 mod acp_fs;
 mod acp_terminal;
 
+// Match the workbench's text file budget. Range reads count only returned lines.
+const MAX_CLIENT_READ: u64 = 6 * 1024 * 1024;
+
 pub use praxis_config::config::{AcpLaunchSpec, AcpMcpServerSpec};
 
 pub type AcpPermissions = Arc<dyn Fn() -> Option<praxis_config::config::Permissions> + Send + Sync>;

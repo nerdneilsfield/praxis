@@ -1,3 +1,5 @@
+import { sendWithReceipt } from "../../rpc/send";
+import { scheduleUpdateParams } from "../../components/scheduleUpdate";
 import type { WsRpcClient } from "../../rpc/client";
 import type { ScheduleInfo, SessionSummary } from "../../rpc/types.generated";
 
@@ -34,18 +36,19 @@ export function botSchedulesApi(client: Pick<WsRpcClient, "call">, bot: BotTarge
     },
     async add({ kind, spec, prompt }: Draft) {
       return owned(
-        await client.call("schedule/add", { ...target, kind, spec: spec.trim(), prompt: prompt.trim() }),
+        await sendWithReceipt(client, "schedule/add", {
+          ...target,
+          kind,
+          spec: spec.trim(),
+          prompt: prompt.trim(),
+        }),
       );
     },
-    async update(row: ScheduleInfo, patch: Partial<Draft>) {
+    async update(row: ScheduleInfo, { kind, spec, prompt }: Draft) {
       return owned(
-        await client.call("schedule/update", {
+        await sendWithReceipt(client, "schedule/update", {
           caller: session_id,
-          id: owned(row).id,
-          version: row.version,
-          ...(patch.kind === undefined ? {} : { kind: patch.kind }),
-          ...(patch.spec === undefined ? {} : { spec: patch.spec.trim() }),
-          ...(patch.prompt === undefined ? {} : { prompt: patch.prompt.trim() }),
+          ...scheduleUpdateParams(owned(row), kind, spec, prompt),
         }),
       );
     },

@@ -1,3 +1,4 @@
+import { workspaceUrl } from "@/rpc/workspaceUrl";
 import { contextMeter } from "./utils/contextMeter";
 import { BotWelcome } from "./features/bots/BotTasks";
 import { BotsView } from "./features/bots/BotsView";
@@ -528,7 +529,7 @@ const SplitSecondaryPortPane: React.FC<{
         {effectiveUrl && (
           <button
             type="button"
-            onClick={() => window.open(effectiveUrl, "_blank", "noopener,noreferrer")}
+            onClick={() => window.open(workspaceUrl(effectiveUrl), "_blank", "noopener,noreferrer")}
             className="rounded border p-1 hover:bg-[var(--bg-hover)]"
             style={{ borderColor: "var(--border-default)", color: "var(--text-secondary)" }}
             title="新窗口打开"
@@ -541,7 +542,7 @@ const SplitSecondaryPortPane: React.FC<{
       {effectiveUrl ? (
         <iframe
           key={`${effectiveUrl}-${nonce}`}
-          src={effectiveUrl}
+          src={workspaceUrl(effectiveUrl)}
           title={title || "端口预览"}
           className="min-h-0 flex-1 border-0 bg-white"
         />
@@ -4203,7 +4204,7 @@ export const App: React.FC = () => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => window.open(portPreview.url, "_blank", "noopener,noreferrer")}
+                    onClick={() => window.open(workspaceUrl(portPreview.url), "_blank", "noopener,noreferrer")}
                     className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
                     style={{ borderColor: "var(--border-default)" }}
                   >
@@ -4240,7 +4241,7 @@ export const App: React.FC = () => {
                 >
                   <iframe
                     key={`${portPreview.url}-${portPreviewNonce}`}
-                    src={portPreview.url}
+                    src={workspaceUrl(portPreview.url)}
                     title={portPreview.label || "Port Preview"}
                     className="h-full w-full border-0"
                   />

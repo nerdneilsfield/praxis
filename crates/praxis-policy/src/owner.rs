@@ -5,7 +5,30 @@ pub fn browser_frame(value: &mut Value, surface_url: Option<&str>, device: Optio
     let initialize = value["method"] == "initialize";
     // Serde can also decode structs positionally. Never let a positional
     // request skip the gateway's identity rewrite.
-    if initialize && value["params"].is_array() {
+    if let Some(args) = value["params"].as_array() {
+        // jsonrpsee cancels a subscription with a single positional subscription id.
+        if matches!(
+            value["method"].as_str(),
+            Some(
+                "session/unsubscribe"
+                    | "session/btwUnsubscribe"
+                    | "events/unwatch"
+                    | "agent/wait/unwait"
+                    | "session/ask/unwait"
+                    | "group/wait/unwait"
+                    | "agent/events/unwatch"
+                    | "session/events/unwatch"
+                    | "terminal/unsubscribe"
+                    | "ports/tunnelUnsubscribe"
+            )
+        ) && matches!(args.as_slice(), [id] if id.is_string() || id.is_u64())
+        {
+            return;
+        }
+        value["params"] = Value::Bool(false);
+        return;
+    }
+    if initialize && !value["params"].is_object() {
         value["params"] = Value::Bool(false);
         return;
     }
@@ -40,4 +63,20 @@ pub fn browser_frame(value: &mut Value, surface_url: Option<&str>, device: Optio
             params.insert("surface".to_owned(), Value::Object(surface));
         }
     }
+}
+
+#[test]
+fn browser_requests_use_named_fields_except_for_subscription_ids() {
+    for mut request in [
+        json!({"method":"initialize"}),
+        json!({"method":"initialize","params":null}),
+        json!({"method":"turn/start","params":["s"]}),
+        json!({"method":"artifacts/read","params":[1]}),
+    ] {
+        browser_frame(&mut request, None, Some("browser"));
+        assert_eq!(request["params"], false);
+    }
+    let mut unsubscribe = json!({"method":"session/unsubscribe","params":["sub"]});
+    browser_frame(&mut unsubscribe, None, None);
+    assert_eq!(unsubscribe["params"], json!(["sub"]));
 }

@@ -1,3 +1,4 @@
+import { workspaceUrl } from "./workspaceUrl";
 import type { ImageInput } from "./types.generated";
 
 export interface AuthStatus {
@@ -68,7 +69,7 @@ export async function mintArtifactDownloadUrl(
     throw new Error(text || `Failed to mint download token (${res.status})`);
   }
   const data = (await res.json()) as { url: string };
-  return inline ? `${data.url}?inline=1` : data.url;
+  return workspaceUrl(inline ? `${data.url}?inline=1` : data.url);
 }
 
 export function blobImageUrl(sessionId: string, sha256: string): string {
@@ -78,7 +79,7 @@ export function blobImageUrl(sessionId: string, sha256: string): string {
 export function rawWorkspaceFileUrl(workspace: string, relPath: string, download = false): string {
   const q = new URLSearchParams({ workspace, path: relPath });
   if (download) q.set("download", "1");
-  return `/api/files/raw?${q.toString()}`;
+  return workspaceUrl(`/api/files/raw?${q.toString()}`);
 }
 
 const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);

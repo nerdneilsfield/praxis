@@ -160,7 +160,10 @@ fn search_conn(
             .is_some_and(|ks| ks.iter().any(|k| k == kind))
     };
     let outputs = wants("output");
-    let needs_rust_neg = !has_fts && !resolved.negative.is_empty();
+    // FTS filters indexed bodies. Filter the other sources before SQLite sorts or
+    // limits them, using the same token and exclusion semantics as before.
+    let scan_tokens = !resolved.positive.is_empty() || !resolved.negative.is_empty();
+    let plain_bodies = !has_fts && !resolved.negative.is_empty();
 
     let mut binds: Vec<rusqlite::types::Value> = Vec::with_capacity(10);
     let mut push = |v: rusqlite::types::Value| {
@@ -231,20 +234,39 @@ fn search_conn(
             "NULL"
         };
         titles = format!("UNION ALL SELECT s.project,s.id,s.name,e.turn_id,e.seq,e.rowid,e.at,'title',
-            nullif(concat_ws(char(10),s.name,{subtitle}),''),{}
+            nullif(concat_ws(char(10),s.name,{subtitle}),'') AS body,{}
             FROM sessions s JOIN events e ON e.rowid={anchor} WHERE {scope} AND (s.name IS NOT NULL OR {subtitle} IS NOT NULL)", if relevance {"4.0"} else {"NULL"});
     }
     // Output previews stay out of the persistent index. Scan them only on demand.
-    let output_rows = if outputs {
+    let mut output_rows = if outputs {
         format!(
             "UNION ALL SELECT s.project,s.id,s.name,e.turn_id,e.seq,e.rowid,e.at,'output',
-            e.payload->>'output',{} FROM events e JOIN sessions s ON s.id=e.session_id
+            e.payload->>'output' AS body,{} FROM events e JOIN sessions s ON s.id=e.session_id
             WHERE {scope} AND e.kind='execution_finished' AND e.turn_id NOT LIKE 'compact-%'",
             if relevance { "0.5" } else { "NULL" }
         )
     } else {
         String::new()
     };
+    if scan_tokens && (plain_bodies || !titles.is_empty() || outputs) {
+        use rusqlite::functions::FunctionFlags;
+        let terms = resolved.clone();
+        db.create_scalar_function(
+            "matches_terms",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            move |ctx| {
+                let body = ctx.get_raw(0).as_str_or_null()?;
+                Ok(body.is_some_and(|text| terms.matches_body(text)))
+            },
+        )?;
+        if !titles.is_empty() {
+            titles.push_str(" AND matches_terms(body)");
+        }
+        if outputs {
+            output_rows.push_str(" AND matches_terms(body)");
+        }
+    }
     let extra = if wants("tool") {
         ",'execution_started'"
     } else {
@@ -264,6 +286,9 @@ fn search_conn(
     };
 
     let mut outer_where = vec!["body IS NOT NULL".to_owned()];
+    if plain_bodies {
+        outer_where.push("matches_terms(body)".to_owned());
+    }
     if let Some(part) = &resolved.contains {
         outer_where.push(format!(
             "instr(lower(body),{})>0",
@@ -297,11 +322,10 @@ fn search_conn(
     } else {
         resolved.limit
     };
-    let limit_clause = if needs_rust_neg || outputs || !titles.is_empty() {
-        String::new()
-    } else {
-        format!("LIMIT {}", push(fetch_limit.into()))
-    };
+    // A first event can also anchor its title, and a failed execution can also
+    // have output. Allow both rows before deduplicating by cursor below.
+    let sources = 1 + i64::from(!titles.is_empty()) + i64::from(outputs);
+    let limit_clause = format!("LIMIT {}", push((fetch_limit * sources).into()));
 
     let sql = format!(
         "WITH content AS (
@@ -338,12 +362,6 @@ fn search_conn(
     while let Some(row) = rows.next()? {
         let body: String = row.get(8)?;
         let kind: String = row.get(7)?;
-        if matches!(kind.as_str(), "title" | "output") && !resolved.matches_body(&body) {
-            continue;
-        }
-        if needs_rust_neg && resolved.has_negative_match(&body) {
-            continue;
-        }
         let cursor: i64 = row.get(5)?;
         if !seen.insert(cursor) {
             continue;
@@ -963,6 +981,29 @@ mod tests {
         let fts_count: i64 = db.query_row("SELECT count(*) FROM events_fts", [], |r| r.get(0))?;
         assert_eq!(fts_count, 1999);
 
+        db.execute_batch("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<1000)
+            INSERT INTO sessions(id,workspace,project,config,snapshot_id,name)
+            SELECT 'extra-'||i,'/work','/work','{}','snap','unrelated '||i FROM ids;
+            INSERT INTO events(session_id,seq,turn_id,kind,payload,at)
+            SELECT id,1,'t1','turn_started','{}','2026-12-10T02:00:00Z' FROM sessions WHERE id LIKE 'extra-%';")?;
+        let page = |before| {
+            run_search(
+                state,
+                SessionSearchParams {
+                    query: "cargo_slot".into(),
+                    limit: Some(20),
+                    before,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+        };
+        let first = page(None)?;
+        assert_eq!(first.items.len(), 20);
+        let second = page(first.next_before)?;
+        assert_eq!(second.items.len(), 20);
+        assert!(first.items.last().unwrap().cursor > second.items[0].cursor);
         // Multi-term Chinese + code identifier AND query (compact-1800 excluded).
         let multi = run_search(
             state,

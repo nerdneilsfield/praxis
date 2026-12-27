@@ -10,7 +10,14 @@ import {
   Trash2,
   Bookmark,
 } from "lucide-react";
-import { roles, type BotTemplate, cadenceLabels, type TaskSetup, type Cadence } from "./botModel";
+import {
+  roles,
+  type BotTemplate,
+  cadenceLabels,
+  nextLocalHour,
+  type TaskSetup,
+  type Cadence,
+} from "./botModel";
 import type { SessionSummary } from "../../rpc/types.generated";
 
 const symbols = {
@@ -208,7 +215,10 @@ export function BotTaskFields({
           <select
             className={field}
             value={task.cadence}
-            onChange={(e) => change({ cadence: e.target.value as Cadence })}
+            onChange={(e) => {
+              const cadence = e.target.value as Cadence;
+              change(cadence === "at" && !task.date ? { cadence, date: nextLocalHour() } : { cadence });
+            }}
           >
             {Object.entries(cadenceLabels).map(([id, label]) => (
               <option value={id} key={id}>

@@ -34,7 +34,11 @@ struct Output {
 impl Output {
     fn snapshot(&self) -> io::Result<TerminalOutputResponse> {
         let len = self.file.metadata()?.len();
-        let size = self.limit.unwrap_or(len).min(len);
+        let limit = self
+            .limit
+            .unwrap_or(crate::MAX_CLIENT_READ)
+            .min(crate::MAX_CLIENT_READ);
+        let size = limit.min(len);
         let offset = len - size;
         let mut bytes = vec![0; size as usize];
         self.file.read_exact_at(&mut bytes, offset)?;
@@ -45,10 +49,7 @@ impl Output {
             }
         }
         let mut text = String::from_utf8_lossy(tail).into_owned();
-        let start = text.ceil_char_boundary(
-            text.len()
-                .saturating_sub(self.limit.unwrap_or(u64::MAX) as usize),
-        );
+        let start = text.ceil_char_boundary(text.len().saturating_sub(limit as usize));
         text.drain(..start);
         Ok(TerminalOutputResponse::new(text, offset != 0 || start != 0))
     }
@@ -76,13 +77,17 @@ impl Terminals {
     }
     fn authorized(&self, session: &SessionId) -> io::Result<std::sync::MutexGuard<'_, State>> {
         let state = self.0.lock().unwrap();
-        if state.session.as_deref() != Some(session.0.as_ref())
-            || (state.permissions)().map(|p| p.sandbox)
-                != Some(praxis_config::config::SandboxMode::Off)
+        if state.session.as_deref() != Some(session.0.as_ref()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "ACP terminal requires the current active session and turn",
+            ));
+        }
+        if (state.permissions)().map(|p| p.sandbox) != Some(praxis_config::config::SandboxMode::Off)
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "ACP terminal unavailable for this session or turn",
+                "ACP host terminals require full-access. Use the agent's own tools within current permissions.",
             ));
         }
         Ok(state)
@@ -284,6 +289,21 @@ pub(crate) use with_terminals;
 mod tests {
     use super::*;
     use tokio::time::{Duration, timeout};
+
+    #[test]
+    fn terminal_snapshot_bounds_the_default_tail() {
+        let output = Output {
+            file: tempfile::tempfile().unwrap(),
+            limit: None,
+        };
+        output
+            .file
+            .write_all_at(b"end", crate::MAX_CLIENT_READ)
+            .unwrap();
+        let snapshot = output.snapshot().unwrap();
+        assert!(snapshot.truncated && snapshot.output.ends_with("end"));
+        assert_eq!(snapshot.output.len(), crate::MAX_CLIENT_READ as usize);
+    }
 
     #[tokio::test]
     async fn authorized_output_keeps_utf8_tail_and_status_until_release() {

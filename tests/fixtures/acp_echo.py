@@ -65,8 +65,7 @@ def client_request(method, session_id, *, denied=False, **params):
         if method.startswith("fs/"):
             assert "permission denied" in error["data"].lower(), error
         else:
-            expected = "unknown ACP terminal" if denied == "released" else "ACP terminal unavailable"
-            assert expected in error["data"], error
+            assert denied in error["data"], error
         return
     assert "result" in response, (method, response)
     return response["result"]
@@ -76,7 +75,7 @@ def check_services(sid, cwd, read_only):
     path = os.path.join(cwd, "acp-files", "sample.txt")
     if read_only:
         client_request("fs/write_text_file", sid, path=path, content="changed", denied=True)
-        client_request("terminal/create", sid, command="/bin/true", denied=True)
+        client_request("terminal/create", sid, command="/bin/true", denied="require full-access")
         return client_request("fs/read_text_file", sid, path=path)["content"]
 
     client_request("fs/write_text_file", sid, path=path, content="first\n第二行\nlast")
@@ -86,12 +85,12 @@ def check_services(sid, cwd, read_only):
     terminal = client_request("terminal/create", sid, command="/bin/sh",
                               args=["-c", "printf 'prefix中ok'; exit 7"], outputByteLimit=6)
     tid = terminal["terminalId"]
-    client_request("terminal/output", "foreign", terminalId=tid, denied=True)
+    client_request("terminal/output", "foreign", terminalId=tid, denied="current active session")
     status = client_request("terminal/wait_for_exit", sid, terminalId=tid)
     output = client_request("terminal/output", sid, terminalId=tid)
     assert output["truncated"] and output["exitStatus"]["exitCode"] == status["exitCode"], output
     client_request("terminal/release", sid, terminalId=tid)
-    client_request("terminal/output", sid, terminalId=tid, denied="released")
+    client_request("terminal/output", sid, terminalId=tid, denied="unknown ACP terminal")
     return f"{line} | {output['output']} | exit {status['exitCode']}"
 
 

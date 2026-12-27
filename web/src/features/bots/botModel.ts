@@ -235,16 +235,27 @@ export const roles: BotTemplate[] = [
   },
 ];
 
+export function nextLocalHour(now = new Date()) {
+  const next = new Date(now);
+  next.setHours(next.getHours() + 1, 0, 0, 0);
+  return new Date(next.getTime() - next.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+
 export function scheduleSpec(task: TaskSetup) {
   switch (task.cadence) {
     case "draft":
     case "now":
       return null;
     case "every":
-      return { kind: "every" as const, spec: task.interval };
-    case "at":
-      return { kind: "at" as const, spec: new Date(task.date).toISOString() };
+      if (!task.interval.trim()) throw new Error("请输入执行间隔，例如 30m");
+      return { kind: "every" as const, spec: task.interval.trim() };
+    case "at": {
+      const time = new Date(task.date);
+      if (!(time.getTime() > Date.now())) throw new Error("请选择将来的本地时间");
+      return { kind: "at" as const, spec: time.toISOString() };
+    }
     default: {
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(task.time)) throw new Error("请选择有效的主机时间");
       const [hour, minute] = task.time.split(":").map(Number);
       const days =
         task.cadence === "daily" ? "*" : task.cadence === "weekdays" ? "1-5" : String(task.weekday);

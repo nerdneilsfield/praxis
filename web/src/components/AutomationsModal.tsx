@@ -23,6 +23,7 @@ import type {
   SessionSummary,
 } from "../rpc/types.generated";
 import { useAppStore } from "../stores/app";
+import { sendWithReceipt } from "../rpc/send";
 import { scheduleUpdateParams } from "./scheduleUpdate";
 
 export interface AutomationsModalProps {
@@ -398,10 +399,9 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
       pushToast("warn", "请填写触发规则与指令内容");
       return;
     }
-    const version = item.version;
     setSavingEdit(true);
     try {
-      await rpc.call(
+      await sendWithReceipt(rpc,
         "schedule/update",
         scheduleUpdateParams(item, editKind, spec, prompt),
       );
@@ -434,7 +434,7 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
     const spec = localAtDate ? formatLocalRfc3339(localAtDate) : rawSpec;
     setCreating(true);
     try {
-      const info = await rpc.call("schedule/add", {
+      const info = await sendWithReceipt(rpc, "schedule/add", {
         session_id: sid,
         kind: createKind,
         spec,

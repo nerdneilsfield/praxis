@@ -22,7 +22,7 @@ function fetchThroughWorker(request: Request, send: (frame: Frame) => void, clos
       },
     }) },
   });
-  const response = new Promise<Response>(respondWith => fetch({ request, respondWith }));
+  const response = new Promise<Response>(respondWith => fetch({ request, clientId:"originating-frame", respondWith }));
   return { http, response };
 }
 
@@ -128,4 +128,25 @@ test("host quota rejection stops an oversized request before EOF", async () => {
   });
   await expect(response).rejects.toThrow("HTTP request exceeds 16 MiB");
   expect(read).toBe(16.5 * MiB);
+});
+
+
+test("navigation without a client forwards only through the originating workspace and strips its id", async()=>{
+  let handle!:(event:unknown)=>void;
+  const selected:string[]=[];
+  worker({location:new URL(url),addEventListener(name:string,listener:typeof handle){if(name==="fetch")handle=listener;},
+    clients:{get:async(id:string)=>{
+      selected.push(id);
+      if(id!=="frame-a")return;
+      return {postMessage(head:{path:string},[port]:MessagePort[]){
+        expect(head.path).toBe("/api/ports?part=3");
+        port.postMessage({status:204});port.postMessage({done:true});port.close();
+      }};
+    }}
+  });
+  const navigate=(query:string)=>new Promise<Response>(respondWith=>handle({clientId:"",request:new Request(url+query),respondWith}));
+  expect((await navigate("")).status).toBe(409);
+  expect((await navigate("?__praxis_frame=old")).status).toBe(409);
+  expect((await navigate("?part=3&__praxis_frame=frame-a")).status).toBe(204);
+  expect(selected).toEqual(["old","frame-a"]);
 });

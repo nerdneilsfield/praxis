@@ -843,7 +843,6 @@ const InlineImagePreview: React.FC<{
           </button>
           <a
             href={downloadUrl}
-            download={fileName}
             className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
             style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
             title="下载原始图片"
@@ -2809,7 +2808,6 @@ export const FileWorkbenchPanel: React.FC<{
 
               <a
                 href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
-                download={activeTab.path.split("/").pop() || "file"}
                 className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
                 style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
                 title="下载当前文件"
@@ -3031,7 +3029,6 @@ export const FileWorkbenchPanel: React.FC<{
               </span>
               <a
                 href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
-                download={activeTab.path.split("/").pop() || "file"}
                 className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 font-medium hover:bg-[var(--bg-hover)]"
                 style={{
                   borderColor: "var(--border-default)",
@@ -3151,7 +3148,6 @@ export const FileWorkbenchPanel: React.FC<{
                   )}
                   <a
                     href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
-                    download={activeTab.path.split("/").pop() || "audio"}
                     className="text-[11px] underline"
                     style={{ color: "var(--accent)" }}
                   >
@@ -3168,7 +3164,6 @@ export const FileWorkbenchPanel: React.FC<{
                   <span className="mono truncate">{activeTab.path}</span>
                   <a
                     href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
-                    download={activeTab.path.split("/").pop() || "video"}
                     className="underline"
                     style={{ color: "var(--accent)" }}
                   >
@@ -3202,7 +3197,6 @@ export const FileWorkbenchPanel: React.FC<{
                 <div className="mt-2">
                   <a
                     href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
-                    download={activeTab.path.split("/").pop() || "file"}
                     className="underline"
                     style={{ color: "var(--accent)" }}
                   >

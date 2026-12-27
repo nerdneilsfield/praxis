@@ -16,7 +16,7 @@ import {
 import { BotLibrary, BotTaskFields } from "./BotLibrary";
 import { BotResults } from "./BotResults";
 import { botSchedulesApi } from "./BotSchedulesApi";
-import { newClientMsgId } from "../../rpc/client";
+import { sendWithReceipt } from "../../rpc/send";
 import { createPortal } from "react-dom";
 import { usePopoverAnchor } from "../../components/HeaderTools";
 import { useAppStore, useSuspendNativeBrowser } from "../../stores/app";
@@ -171,11 +171,11 @@ export function BotsView({ mobile, bots, chats, onJump, active, workspace, child
         instructions,
         ...(draft.workspace ? { workspace: draft.workspace } : {}),
       };
+      const schedule = scheduleSpec(draft.task);
       const result = draft.created ?? (await rpc.call("bot/create", params));
       const { session_id } = result;
       if (draft.task.firstTask.trim()) {
         const prompt = taskPrompt(draft.task);
-        const schedule = scheduleSpec(draft.task);
         try {
           if (schedule) {
             const api = botSchedulesApi(rpc, {
@@ -186,22 +186,12 @@ export function BotsView({ mobile, bots, chats, onJump, active, workspace, child
             const row = await api.add({ ...schedule, prompt });
             setScheduled({ id: session_id, time: row.next_at });
             void queryClient.invalidateQueries({ queryKey: ["schedules"] });
-          } else if (
-            draft.task.cadence === "now" &&
-            bots.some((b) => b.session_id === session_id && b.state === "running")
-          ) {
-            await rpc.call("inbox/queue", {
+          } else if (draft.task.cadence === "now") {
+            // The daemon starts idle sessions and queues busy ones under the same lock.
+            await sendWithReceipt(rpc, "inbox/queue", {
               session_id,
               workspace: result.workspace,
               text: prompt,
-              client_msg_id: newClientMsgId(),
-            });
-          } else if (draft.task.cadence === "now") {
-            await rpc.call("turn/start", {
-              session_id,
-              workspace: result.workspace ?? draft.workspace ?? "",
-              turn: { message: prompt },
-              client_msg_id: newClientMsgId(),
             });
           } else {
             useAppStore.getState().appendToDraft(session_id, prompt);

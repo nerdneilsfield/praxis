@@ -386,7 +386,7 @@ export const ZoomLightbox: React.FC<ZoomLightboxProps> = ({
           {downloadUrl ? (
             <a
               href={downloadUrl}
-              download={downloadName || true}
+              download={downloadUrl.startsWith("/api/files/raw?") ? undefined : downloadName || true}
               rel="noopener noreferrer"
               onClick={(e) => void handleDownloadClick(e)}
               className="inline-flex h-7 items-center gap-1 rounded border border-white/15 bg-white/5 px-2 text-[11px] text-white/90 hover:bg-white/15"

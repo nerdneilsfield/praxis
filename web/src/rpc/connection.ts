@@ -163,42 +163,52 @@ export class ConnectionList {
     this.publish([...this.snapshot]);
   }
   add(conn: Connection, identify: boolean) {
+    let retry: ReturnType<typeof setTimeout> | undefined;
     const stop = conn.client.onStateChange((state, auth) => {
+      clearTimeout(retry);
       if (identify) conn.identityPending.setState(true);
       this.publish(this.snapshot.includes(conn) ? [...this.snapshot] : [...this.snapshot, conn]);
       if (identify && state === "connected") {
         // Only the authenticated daemon can identify two routes as one target.
-        let verified = false;
-        void conn.client.call("bot/delivery", { op: "identity" }).then(result => {
-          if (!this.snapshot.includes(conn) || conn.client.getInitInfo() !== auth) return;
+        let delay = 500;
+        const current = () => this.snapshot.includes(conn) && conn.client.getInitInfo() === auth;
+        const identifyHost = async () => {
+          const result = await conn.client.call("bot/delivery", { op: "identity" }).catch(() => null);
+          if (!current()) return;
           const key = (result as { public_key?: string })?.public_key;
-          if (typeof key !== "string" || !key) return;
-          if (conn.instanceKey && conn.instanceKey !== key) {
-            conn.stop();
-            return;
+          if (typeof key !== "string" || !key) {
+            // Keep decisions locked to the previously verified host until reidentified.
+            if (conn.instanceKey) {
+              retry = setTimeout(identifyHost, delay);
+              delay = Math.min(delay * 2, 10000);
+              return;
+            }
+          } else {
+            if (conn.instanceKey && conn.instanceKey !== key) {
+              conn.stop();
+              return;
+            }
+            const peer = this.snapshot.find(c => c !== conn && c.instanceKey === key);
+            if (peer && peer.replies !== conn.replies) {
+              const shared = peer.decisionSpace.getState();
+              const local = conn.decisionSpace.getState();
+              shared.replies.setState({ ...local.replies.getState(), ...shared.replies.getState() });
+              shared.drafts.setState({ ...local.drafts.getState(), ...shared.drafts.getState() });
+              local.routes.delete(conn);
+              shared.routes.add(conn);
+              conn.decisionSpace.setState(shared, true);
+            }
+            conn.instanceKey = key;
           }
-          const peer = this.snapshot.find(c => c !== conn && c.instanceKey === key);
-          if (peer && peer.replies !== conn.replies) {
-            const shared = peer.decisionSpace.getState();
-            const local = conn.decisionSpace.getState();
-            shared.replies.setState({ ...local.replies.getState(), ...shared.replies.getState() });
-            shared.drafts.setState({ ...local.drafts.getState(), ...shared.drafts.getState() });
-            local.routes.delete(conn);
-            shared.routes.add(conn);
-            conn.decisionSpace.setState(shared, true);
-          }
-          conn.instanceKey = key;
-          verified = true;
-        }).catch(() => { /* A first-time unidentified route stays isolated. */ }).finally(() => {
-          if (!this.snapshot.includes(conn) || conn.client.getInitInfo() !== auth) return;
-          if (!verified && conn.instanceKey) return;
           conn.identityPending.setState(false);
           conn.reconcileReplies();
           this.publish([...this.snapshot]);
-        });
+        };
+        void identifyHost();
       }
     });
     return () => {
+      clearTimeout(retry);
       stop();
       conn.decisionSpace.getState().routes.delete(conn);
       this.publish(this.snapshot.filter(c => c !== conn));

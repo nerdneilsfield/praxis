@@ -95,28 +95,41 @@ impl FileService {
             .unwrap_or(1)
             .checked_sub(1)
             .ok_or(io::ErrorKind::InvalidInput)?;
-        let mut file = self.open(&req.session_id.0, &req.path, false)?;
-        let mut text = String::new();
-        if req.line.is_none() && req.limit.is_none() {
-            file.read_to_string(&mut text)?;
-        } else {
-            let mut reader = BufReader::new(file);
-            for _ in 0..start {
-                if reader.skip_until(b'\n')? == 0 {
+        let file = self.open(&req.session_id.0, &req.path, false)?;
+        let mut reader = BufReader::new(file);
+        for _ in 0..start {
+            if reader.skip_until(b'\n')? == 0 {
+                break;
+            }
+        }
+        let mut bounded = reader.take(crate::MAX_CLIENT_READ + 1);
+        let mut buffer = Vec::new();
+        if let Some(limit) = req.limit {
+            for _ in 0..limit {
+                if bounded.read_until(b'\n', &mut buffer)? == 0 {
                     break;
                 }
             }
-            for (index, line) in reader
-                .lines()
-                .take(req.limit.map_or(usize::MAX, |n| n as usize))
-                .enumerate()
-            {
-                if index > 0 {
-                    text.push('\n');
-                }
-                text.push_str(&line?);
-            }
+        } else {
+            bounded.read_to_end(&mut buffer)?;
         }
+        if bounded.limit() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ACP text exceeds 6 MiB. Request fewer lines with line and limit.",
+            ));
+        }
+        let text =
+            String::from_utf8(buffer).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let text = if req.line.is_none() && req.limit.is_none() {
+            text
+        } else {
+            let mut normalized = text.replace("\r\n", "\n");
+            if normalized.ends_with('\n') {
+                normalized.pop();
+            }
+            normalized
+        };
         Ok(ReadTextFileResponse::new(text))
     }
 
@@ -187,6 +200,24 @@ mod tests {
             )
         };
         assert_eq!(read().unwrap().content, "二");
+        assert_eq!(
+            service
+                .read(ReadTextFileRequest::new("active", "./new/file"))
+                .unwrap()
+                .content,
+            "one\r\n二\nthree"
+        );
+        fs::write(&path, vec![b'x'; crate::MAX_CLIENT_READ as usize + 1]).unwrap();
+        assert!(
+            service
+                .read(ReadTextFileRequest::new("active", &path).limit(1u32))
+                .is_err()
+        );
+        assert!(
+            service
+                .read(ReadTextFileRequest::new("active", &path))
+                .is_err()
+        );
         fs::write(&path, b"\xff\nselected\n\xff").unwrap();
         assert_eq!(read().unwrap().content, "selected");
         *policy.lock().unwrap() = None;

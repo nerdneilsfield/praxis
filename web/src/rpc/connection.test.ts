@@ -4,6 +4,7 @@ import { checkReply } from "./replies";
 import type { RpcSocket } from "./client";
 import {
   ConnectionSwitchedError,
+  workbenchConnections,
   listConnections,
   showConnectedSession,
   activateConnection,
@@ -70,6 +71,7 @@ class FakeSocket implements RpcSocket {
 /** A daemon that answers just enough of the protocol for the sync manager to attach. */
 class FakeHost {
   readonly sockets: FakeSocket[] = [];
+  identityFailures = 0;
   readonly history: Record<string, SessionEvent[]> = {};
   readonly hold = new Set<string>();
 
@@ -88,6 +90,12 @@ class FakeHost {
       return;
     }
     switch (method) {
+      case "bot/delivery":
+        if(this.identityFailures>0){
+          this.identityFailures--;
+          socket.onmessage?.({data:JSON.stringify({id,error:{code:-32000,message:"temporary"}})});
+        }else reply({public_key:"same-host"});
+        break;
       case "initialize":
         reply({ protocol: PRAXIS_PROTOCOL_VERSION });
         break;
@@ -393,4 +401,17 @@ test("an attached owner answers and checks only the target even with identical d
   expect(useAppStore.getState().activeSessionId).toBe("target");
   closeConnection(b.key);
   expect(showConnectedSession(b, "target")).toBe(false);
+});
+
+test("shared approvals wait through a failed identity lookup and recover on the same connection", async()=>{
+  const host=new FakeHost();
+  const conn=openConnection({key:"verified",platform,socketFactory:()=>host.socket()},workbenchConnections);
+  conn.start();
+  await until(()=>conn.instanceKey==="same-host","identity");
+  host.identityFailures=1;
+  host.sockets[0].drop();
+  await until(()=>host.sockets.length===2 && !host.identityFailures,"identity failure");
+  expect(conn.canReply()).toBe(false);
+  await until(()=>conn.canReply(),"identity recovery");
+  expect(host.sockets).toHaveLength(2);
 });

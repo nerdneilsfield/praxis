@@ -4,7 +4,7 @@ import { Plus, X } from "lucide-react";
 import { workbenchConnections, type ConnectionList, useConnections, type Connection } from "../rpc/connection";
 import { DecisionPanel } from "../features/decisions/DecisionPanel";
 import { PairGuide } from "./PairGuide";
-import { editHostName, getHost, listHosts } from "./hosts";
+import { editHostName, forgetHost, getHost, listHosts } from "./hosts";
 import type { Host } from "./transport";
 
 type Bookmark = Pick<Host, "alias" | "name" | "relay">;
@@ -136,6 +136,14 @@ export function HostDesk({ initial }: { initial: Bookmark }) {
     }
   }
 
+  async function forget(host: Bookmark) {
+    if (!confirm(`忘记本机书签「${host.name}」？下次连接需要重新配对，不会撤销设备授权。`)) return;
+    try {
+      await forgetHost(host.alias);
+      setSaved(items=>items.filter(h=>h.alias!==host.alias));
+    } catch {setError("无法移除书签，请检查浏览器存储权限。");}
+  }
+
   function close(host: Bookmark) {
     if (!confirm(`断开「${host.name}」并关闭该工作台？未发送的草稿会丢失。配对记录仍保留。`)) return;
     const next = opened.filter(h => h.alias !== host.alias);
@@ -191,9 +199,10 @@ export function HostDesk({ initial }: { initial: Bookmark }) {
           onClick={() => void connectSaved(h.alias)}>
           连接 <bdi>{h.name}</bdi> · {h.alias.slice(0,8)} · {h.relay}</button>
           <button onClick={() => void rename(h)}>改名</button>
+          <button onClick={() => void forget(h)} aria-label={`忘记书签 ${h.name}`} className="text-[var(--danger)]">忘记书签</button>
         </div>)}
         {error && <p role="alert">{error}</p>}
-        <a href="/" target="_blank" rel="noopener" className="text-[var(--accent)]">管理浏览器书签 ↗</a>
+        <p>已连接的主机可先断开，再从列表中忘记书签。</p>
         <p>忘记书签只清除此浏览器的配对记录。要撤销设备访问权限，请在目标主机上操作。</p>
         {managing && <PairGuide onPaired={attach} />}
       </div>
