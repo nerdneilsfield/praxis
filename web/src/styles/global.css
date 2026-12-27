@@ -54,14 +54,6 @@ body {
   }
 }
 
-button,
-input,
-select,
-textarea {
-  font-family: inherit;
-  color: inherit;
-}
-
 button {
   transition:
     background-color var(--dur-micro) var(--ease-out),
