@@ -322,7 +322,7 @@ async fn reconcile(state: &Path, mut p: Pending) -> Result<()> {
             };
         }
     }
-    let status = field(&reply, "status")?;
+    let mut status = field(&reply, "status")?;
     if status != "unavailable" {
         let mut db = history::open_state(state)?;
         let tx = db.transaction()?;
@@ -336,7 +336,17 @@ async fn reconcile(state: &Path, mut p: Pending) -> Result<()> {
             )?;
         }
         if r.op == "create" && status == "finished" {
-            tx.execute("INSERT INTO delivery_targets(grant_id,bot_id,target_key,session_id,address,scopes) SELECT ?,bot_id,target_key,?,address,? FROM delivery_targets WHERE grant_id=? AND bot_id=? ON CONFLICT(grant_id) DO NOTHING",params![field(&reply,"child_grant_id")?,field(&reply,"session_id")?,reply["scopes"].to_string(),r.grant_id,r.bot_id])?;
+            // A lost create receipt may arrive after a manual binding. Only
+            // acknowledge the child if that binding names the same peer and Chat.
+            if tx.execute(
+                "INSERT INTO delivery_targets(grant_id,bot_id,target_key,session_id,address,scopes)
+                 SELECT ?,bot_id,target_key,?,address,? FROM delivery_targets WHERE grant_id=? AND bot_id=?
+                 ON CONFLICT(grant_id) DO UPDATE SET scopes=excluded.scopes
+                 WHERE bot_id=excluded.bot_id AND target_key=excluded.target_key AND session_id=excluded.session_id",
+                params![field(&reply,"child_grant_id")?,field(&reply,"session_id")?,reply["scopes"].to_string(),r.grant_id,r.bot_id],
+            )? == 0 {
+                status = "conflict";
+            }
         }
         tx.execute(
             "UPDATE delivery_outbox SET status=?,receipt=? WHERE bot_id=? AND delivery_id=?",
@@ -554,7 +564,7 @@ mod tests {
         let receiver = manage(&target, json!({"op":"identity"}))?;
         let grant = manage(
             &target,
-            json!({"op":"grant","source_key":sender["public_key"],"bot_id":bot.session,"session_id":session}),
+            json!({"op":"grant","source_key":sender["public_key"],"bot_id":bot.session,"session_id":session,"scopes":["send","create"]}),
         )?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         manage(
@@ -590,7 +600,7 @@ mod tests {
         drop(db);
         let peer = receiver["public_key"].as_str().unwrap();
         let server = async {
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let (stream, _) = listener.accept().await?;
                 wire::handle(stream, target.clone(), &server_key).await?;
             }
@@ -630,6 +640,25 @@ mod tests {
             reconcile(&a, pending(&a, peer)?.pop().unwrap()).await?;
             assert_eq!(bot_op(&bot, &get)?["receipt"]["result"], "done");
             assert!(pending(&a, peer)?.is_empty());
+            // The child was created remotely but a conflicting local binding
+            // appeared before the source recovered the receipt.
+            bot_op(
+                &bot,
+                &json!({"op":"create","grant_id":grant["grant_id"],"delivery_id":"child"}),
+            )?;
+            let mut create = pending(&a, peer)?.pop().unwrap();
+            create.request.text = Some(create.text);
+            let created =
+                wire::exchange(&create.address, &private, &create.target, &create.request).await?;
+            let child = field(&created, "child_grant_id")?;
+            manage(
+                &source,
+                json!({"op":"bind","bot_id":bot.session,"grant_id":child,"session_id":session,"target_key":peer,"address":create.address}),
+            )?;
+            reconcile(&a, pending(&a, peer)?.pop().unwrap()).await?;
+            let recovered = bot_op(&bot, &json!({"op":"get","delivery_id":"child"}))?;
+            assert_eq!(recovered["status"], "conflict");
+            assert_eq!(recovered["receipt"], created);
             manage(&target, json!({"op":"revoke","grant_id":grant["grant_id"]}))?;
             first.request.text = None;
             let denied =

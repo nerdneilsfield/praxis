@@ -850,6 +850,29 @@ describe("app store session synchronization invariants", () => {
     store.removeSessionUiState("ws-r3", { purge: true });
   });
 
+  test("a send consumes only the original draft before a handoff, never a typed revision", () => {
+    const sid = "in-flight-handoff";
+    const store = useAppStore.getState();
+    const draft = () => useAppStore.getState().drafts[sid];
+    const source = { sessionId: "chat", seq: 7, title: "task" };
+    store.setDraftText(sid, "fix");
+    store.setComposerSubmitting(sid, true);
+    store.appendToDraft(sid, "next", source);
+    store.appendToDraft(sid, "more");
+    store.consumeSubmittedDraft(sid, { text: "fix" });
+    store.setComposerSubmitting(sid, false);
+    expect(draft().text).toBe("next\nmore");
+    expect(draft().source).toEqual(source);
+
+    store.setComposerSubmitting(sid, true);
+    store.setDraftText(sid, "next\nmore details");
+    store.consumeSubmittedDraft(sid, { text: "next\nmore" });
+    store.setComposerSubmitting(sid, false);
+    expect(draft().text).toBe("next\nmore details");
+    expect(draft().source).toEqual(source);
+    store.clearDraft(sid);
+  });
+
   test("consumeSubmittedDraft clears only submitted snapshot items and preserves concurrent edits", () => {
     const sid = "test-consume-draft";
     const store = useAppStore.getState();

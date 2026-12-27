@@ -714,6 +714,7 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                       </p>
                       {receipt?.child_grant_id && (
                         <p>
+                          {row.status === "conflict" && "远端已创建，本机绑定冲突，请核对目标。"}
                           新 Chat {receipt.session_id} · 授权 {receipt.child_grant_id}
                         </p>
                       )}
@@ -776,7 +777,7 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                             选择此目标
                           </button>
                         )}
-                        {receipt?.child_grant_id && (
+                        {row.status === "finished" && receipt?.child_grant_id && (
                           <button
                             disabled={!!pending}
                             className={button}

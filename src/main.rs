@@ -1,3 +1,6 @@
+// On macOS, repeated short-lived turn threads retain substantially less memory
+// with the system allocator under the mixed Native/ACP workload.
+#[cfg(not(target_os = "macos"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

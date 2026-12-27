@@ -2576,11 +2576,16 @@ mod identity_tests {
             "origin is not a configured remote"
         );
         assert!(resolve(r#"{"origin":{"channel":"other","user":"a"}}"#).is_err());
-        assert!(
-            bridge
-                .resolve("bot/create", Params::new(Some(a)), configured)
-                .is_err()
-        );
+        let relay = r#"{"op":"list","origin":{"channel":"feishu","user":"a"}}"#;
+        for (method, raw) in [("bot/create", a), ("relay/manage", relay)] {
+            assert_eq!(
+                bridge
+                    .resolve(method, Params::new(Some(raw)), configured)
+                    .unwrap_err(),
+                "unknown field `origin` on local-only method",
+                "{method}"
+            );
+        }
         assert!(
             ConnectionIdentity::Host {
                 session: Some("bot".into()),
@@ -2661,27 +2666,41 @@ mod identity_tests {
     }
 
     #[test]
-    fn bot_delivery_management_requires_owner() {
+    fn bot_and_relay_management_require_owner() {
         let settings = Daemon::default();
         let configured =
             |origin: &Origin| handlers::remote_grants(&settings.remote, origin).is_ok();
         let spoof = r#"{"op":"grant","caller":"bot","bot_id":"bot","session_id":"chat"}"#;
-        assert!(
-            ConnectionIdentity::Host {
-                session: Some("bot".into()),
-                mcp: false
+        for (method, raw) in [
+            ("bot/delivery", spoof),
+            ("relay/manage", r#"{"op":"list"}"#),
+        ] {
+            for mcp in [false, true] {
+                let agent = ConnectionIdentity::Host {
+                    session: Some("bot".into()),
+                    mcp,
+                };
+                assert_eq!(
+                    agent
+                        .resolve(method, Params::new(Some(raw)), configured)
+                        .unwrap_err(),
+                    "operation unavailable to principal",
+                    "{method}, mcp={mcp}"
+                );
             }
-            .resolve("bot/delivery", Params::new(Some(spoof)), configured)
-            .is_err()
-        );
-        assert!(matches!(
-            ConnectionIdentity::Browser(Some("device".into())).resolve(
-                "bot/delivery",
-                Params::new(Some(spoof)),
-                configured
-            ),
-            Ok((Principal::Owner { .. }, _))
-        ));
+            for owner in [
+                ConnectionIdentity::Local,
+                ConnectionIdentity::Browser(Some("device".into())),
+            ] {
+                assert!(
+                    matches!(
+                        owner.resolve(method, Params::new(Some(raw)), configured),
+                        Ok((Principal::Owner { .. }, _))
+                    ),
+                    "{method}"
+                );
+            }
+        }
     }
 
     #[test]

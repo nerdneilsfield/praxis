@@ -20,23 +20,19 @@ export function relaySocket(
     onclose: null,
     onmessage: null,
     send(data) { send(String(data)); },
-    close() { controller.abort(); },
+    // An initialize failure closes the socket locally. The RPC client needs
+    // onclose to retire it and schedule another attempt.
+    close() { close(); },
   };
-  controller.signal.addEventListener("abort", () => {
-    http.disconnect();
-  });
-  function close(reason: Error) {
-    switch (controller.signal.aborted) {
-      case true: return;
-    }
+  function close(reason?: Error) {
+    if (controller.signal.aborted) return;
     controller.abort();
-    switch (true) {
-      case reason instanceof AccessDenied:
-      case reason instanceof HostAuthenticationError:
-        denied(reason.message);
-        break;
+    Object.assign(socket, { readyState: WebSocket.CLOSED });
+    http.disconnect();
+    if (reason instanceof AccessDenied || reason instanceof HostAuthenticationError) {
+      denied(reason.message);
     }
-    socket.onclose?.({ code: 1006 });
+    socket.onclose?.({ code: reason ? 1006 : 1000 });
   }
   function receive(data: string) {
     const frame = JSON.parse(data);
@@ -60,10 +56,17 @@ export function relaySocket(
 export async function openWorkspace(host: Host, denied: (message: string) => void) {
   let http: RelayHttp;
   const prefix = `praxis:${host.alias}:`;
-  const storage = window.localStorage;
+  const storage = prefixedStorage(window.localStorage, prefix);
   const frame = window.parent.praxisHostFrame?.(window, host.alias);
   if (!frame) throw new Error("请从主机列表打开工作台。");
   const currentDevice = await deviceId(host);
+  // createAppStore reads preferences directly from localStorage during construction.
+  Object.defineProperty(window, "localStorage", { value: storage });
+  const lifetime = new AbortController();
+  function dispose() {
+    lifetime.abort();
+    closeConnection(host.alias);
+  }
   const conn = openConnection({
     key: host.alias,
     label: host.name,
@@ -71,9 +74,9 @@ export async function openWorkspace(host: Host, denied: (message: string) => voi
       ...browserSyncPlatform,
       isVisible: () => frame.current() && browserSyncPlatform.isVisible(),
     },
-    storage: prefixedStorage(storage, prefix),
+    storage,
     socketFactory: () => relaySocket(host, undefined, (message) => {
-      closeConnection(host.alias);
+      dispose();
       denied(message);
     }, (connection) => { http = connection; }),
   }, frame.directory);
@@ -82,30 +85,33 @@ export async function openWorkspace(host: Host, denied: (message: string) => voi
   conn.isPresented = frame.visible;
   const { client } = conn;
   window.addEventListener("pagehide", event => {
-    if (!event.persisted) closeConnection(host.alias);
-  });
-  Object.defineProperty(window, "localStorage", { value: {
-    getItem: (key: string) => storage.getItem(prefix + key),
-    setItem: (key: string, value: string) => storage.setItem(prefix + key, value),
-    removeItem: (key: string) => storage.removeItem(prefix + key),
-  }});
+    if (!event.persisted) dispose();
+  }, { signal: lifetime.signal });
   navigator.serviceWorker.addEventListener("message", async ({ data, ports }) => {
     const [port] = ports;
     try {
       // An active worker can outlive a page upgrade and never answer ready.
       if ("body" in data) throw new Error("中继已更新，请关闭所有中继标签页后重新打开。");
       await client.ensureConnected();
+      lifetime.signal.throwIfAborted();
       http.start(data, port, (frame) => client.sendHttp(frame));
     } catch (error) {
       port.postMessage({ error: String(error) });
       port.close();
     }
-  });
-  await navigator.serviceWorker.register("/relay-worker.js", { scope: "/" });
-  await navigator.serviceWorker.ready;
-  await new Promise<void>((resolve) => {
-    navigator.serviceWorker.controller ? resolve() :
-      navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), { once: true });
-  });
-  await client.ensureConnected();
+  }, { signal: lifetime.signal });
+  try {
+    await navigator.serviceWorker.register("/relay-worker.js", { scope: "/" });
+    await navigator.serviceWorker.ready;
+    await new Promise<void>((resolve) => {
+      navigator.serviceWorker.controller ? resolve() :
+        navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), { once: true });
+    });
+    lifetime.signal.throwIfAborted();
+    await client.ensureConnected();
+    lifetime.signal.throwIfAborted();
+  } catch (error) {
+    dispose();
+    throw error;
+  }
 }

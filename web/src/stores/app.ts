@@ -1234,6 +1234,8 @@ export interface AppStoreOptions {
 /** A store owned by one connection instance: sessions, drafts and tabs never cross instances. */
 export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<AppStore> {
   return createStore<AppStore>()((set, get) => {
+  // Track only explicit appends during a send. A typed revision may share the same prefix.
+  const appended = new Map<string, { base: string; offset: number; source?: SessionDraft["source"] }>();
   const initialOpenTabs = loadSavedTabs(storage);
   const initialOpenTerminalTabs = loadSavedTerminalTabs(storage);
   const initialTabMru = loadSavedTabKeys(storage, TAB_MRU_KEY, MAX_TAB_MRU);
@@ -1416,7 +1418,10 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     set((s) => {
       const submittingSessions = new Set(s.submittingSessions);
       if (submitting) submittingSessions.add(sessionId);
-      else submittingSessions.delete(sessionId);
+      else {
+        submittingSessions.delete(sessionId);
+        appended.delete(sessionId);
+      }
       return { submittingSessions };
     }),
   pendingImageAddsBySession: {},
@@ -2752,6 +2757,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   // Drafts
   setDraftText: (sessionId, text) =>
     set((s) => {
+      appended.delete(sessionId);
       const prev = s.drafts[sessionId] ?? { text: "", images: [] };
       return { drafts: { ...s.drafts, [sessionId]: { ...prev, text, source: text ? prev.source : undefined } } };
     }),
@@ -2759,6 +2765,9 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     set((s) => {
       const prev = s.drafts[sessionId] ?? { text: "", images: [] };
       const sep = prev.text.trim().length > 0 ? "\n" : "";
+      if (s.submittingSessions.has(sessionId) && !appended.has(sessionId)) {
+        appended.set(sessionId, { base: prev.text, offset: prev.text.length + sep.length, source: prev.source });
+      }
       return {
         drafts: { ...s.drafts, [sessionId]: { ...prev, source: source ?? prev.source, text: `${prev.text}${sep}${snippet}` } },
       };
@@ -2850,8 +2859,10 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       const prev = s.drafts[sessionId];
       if (!prev) return s;
 
-      const nextText =
-        snapshot.text !== undefined && prev.text === snapshot.text ? "" : prev.text;
+      const addition = appended.get(sessionId);
+      const consumeBase = addition && addition.base === snapshot.text;
+      const nextText = consumeBase ? prev.text.slice(addition.offset)
+        : prev.text === snapshot.text ? "" : prev.text;
 
       let nextImages = prev.images;
       if (snapshot.images && snapshot.images.length > 0 && prev.images.length > 0) {
@@ -2889,7 +2900,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
           ...s.drafts,
           [sessionId]: {
             text: nextText,
-            source: nextText ? prev.source : undefined,
+            source: nextText && !(consumeBase && addition.source === prev.source) ? prev.source : undefined,
             images: nextImages,
             files: nextFiles,
             comments: nextComments,
@@ -2898,6 +2909,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       };
     }),
   clearDraft: (sessionId, opts) => {
+    appended.delete(sessionId);
     const sentFileIds = opts?.sentFileIds;
     if (!sentFileIds) {
       uploads.abortSession(sessionId);

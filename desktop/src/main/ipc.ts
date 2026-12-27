@@ -216,9 +216,9 @@ export function registerIpcHandlers(
         return { ok: false, error: confirmation.error };
       }
       const profile = store.saveProfile(input);
-      const applyError = await winMgr.handleProfileSaved(profile, true);
+      const applyError = await winMgr.handleProfileSaved(profile, true, input.clearToken);
       if (applyError) {
-        return { ok: false, error: applyError, profile };
+        return { ok: false, error: applyError, profile: store.getProfileForConnect(profile.id) };
       }
       return { ok: true, profile };
     } catch (err) {
@@ -232,6 +232,10 @@ export function registerIpcHandlers(
   ipcMain.handle("hub:deleteProfile", async (event, id: string) => {
     assertHubCaller(event);
     try {
+      const confirmation = winMgr.confirmProfileDelete(id);
+      if (!confirmation.ok) {
+        return { ok: false, error: confirmation.error };
+      }
       const deleted = store.deleteProfile(id);
       if (deleted) {
         await winMgr.handleProfileDeleted(id);

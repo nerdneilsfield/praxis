@@ -806,7 +806,13 @@ async function handleHibernateProfile(id: string): Promise<void> {
 
 async function handleDeleteProfile(id: string): Promise<void> {
   if (busy) return;
-  await hub.deleteProfile(id);
+  hideError();
+  const result = await hub.deleteProfile(id);
+  if (!result.ok) {
+    showError(result.error ?? "删除连接配置失败");
+    await reloadState();
+    return;
+  }
   if (editingProfile?.id === id) {
     resetForm();
   }

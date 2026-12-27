@@ -27,7 +27,7 @@ import { resolveBinary } from "./binary";
 import { EmbeddedBrowserController } from "./browserView";
 import type { ParsedDeepLink } from "./deeplink";
 import { browserGatewayUrl, GatewayStartError, ManagedGateway } from "./gateway";
-import { relayInviteUrl } from "./profiles";
+import { relayInviteUrl, validateDirectUrl, validateRelayUrl } from "./profiles";
 import type { ProfileStore } from "./profiles";
 import type { SettingsStore } from "./settings";
 import type { TrayHostSummary } from "./tray";
@@ -233,7 +233,7 @@ export function confirmUnsavedProfileReload(
     type: "warning",
     title: options?.relay ? "确认重新加载 Relay 窗口" : "确认重连主机窗口",
     message: options?.relay
-      ? `Relay「${entry.profile.name}」即将按新地址重新加载`
+      ? `Relay「${entry.profile.name}」即将重新加载窗口`
       : `主机「${entry.profile.name}」存在未保存的文件编辑或消息草稿`,
     detail: options?.relay
       ? "重新加载会丢弃页面内尚未提交的内容。建议先确认页面内没有需要保留的草稿。"
@@ -892,6 +892,7 @@ export class DesktopWindowManager {
     const leftWidth = Math.floor((area.width - gap) / 2);
     const rightWidth = area.width - gap - leftWidth;
     const apply = (win: BrowserWindow, x: number, width: number) => {
+      if (win.isMinimized()) win.restore();
       if (win.isMaximized()) win.unmaximize();
       win.setBounds({ x, y: area.y, width, height: area.height });
       win.show();
@@ -966,21 +967,10 @@ export class DesktopWindowManager {
     );
   }
 
-  private async clearDirectSessionCookies(
-    partition: string,
-    origin: string,
-  ): Promise<void> {
-    try {
-      const ses = getElectron().session.fromPartition(partition);
-      const cookies = await ses.cookies.get({ url: origin });
-      await Promise.all(
-        cookies.map((cookie) =>
-          ses.cookies.remove(origin, cookie.name).catch(() => {}),
-        ),
-      );
-    } catch {
-      // Best effort: a cleared token still requires the next request to fail auth.
-    }
+  private async clearDirectSessionCookies(profileId: string): Promise<void> {
+    // The persistent partition outlives the window and belongs to this profile alone.
+    const session = getElectron().session.fromPartition(`persist:profile-${profileId}`);
+    await session.clearStorageData({ storages: ["cookies"] });
   }
 
   /// Ask before persisting edits that would reload a live window with unsaved
@@ -991,17 +981,8 @@ export class DesktopWindowManager {
     const old = this.store.listProfiles().find((profile) => profile.id === id);
     if (!old) return { ok: true };
     const normalizeText = (value: string | undefined) => (value ?? "").trim();
-    const normalizeUrl = (value: string | undefined) => {
-      const text = normalizeText(value);
-      if (!text) return "";
-      try {
-        const parsed = new URL(text);
-        parsed.hash = "";
-        return parsed.toString();
-      } catch {
-        return text;
-      }
-    };
+    const url = input.kind === "direct" ? validateDirectUrl(input.url)
+      : input.kind === "relay" ? validateRelayUrl(input.url) : undefined;
     const oldTokenFingerprint =
       old.kind === "direct" ? this.directTokenFingerprint(id) : undefined;
     let newTokenFingerprint: string | undefined;
@@ -1017,7 +998,7 @@ export class DesktopWindowManager {
     }
     const fieldsChanged =
       input.kind !== old.kind ||
-      normalizeUrl(input.url) !== normalizeUrl(old.url) ||
+      url !== old.url ||
       normalizeText(input.sshHost) !== normalizeText(old.sshHost) ||
       normalizeText(input.workspace) !== normalizeText(old.workspace) ||
       normalizeText(input.binaryPath) !== normalizeText(old.binaryPath) ||
@@ -1040,7 +1021,7 @@ export class DesktopWindowManager {
       const reloads =
         input.kind !== old.kind ||
         (input.kind === "relay" &&
-          normalizeUrl(input.url) !== normalizeUrl(old.url));
+          url !== old.url);
       if (!reloads) return { ok: true };
       return this.confirmReload({ ...old, name }, relay.window, true, true);
     }
@@ -1054,6 +1035,7 @@ export class DesktopWindowManager {
   async handleProfileSaved(
     profile: ConnectionProfile,
     confirmed = false,
+    clearToken = false,
   ): Promise<string | undefined> {
     const currentTokenFingerprint =
       profile.kind === "direct" ? this.directTokenFingerprint(profile.id) : undefined;
@@ -1082,6 +1064,9 @@ export class DesktopWindowManager {
         await inflight;
       } catch {
         // The stale connection reports its own cancellation.
+      }
+      if (connecting.profile.kind === "direct" && connecting.tokenFingerprint !== currentTokenFingerprint) {
+        await this.clearDirectSessionCookies(profile.id);
       }
       const res = await this.connectProfile(profile.id, { newWindow: true });
       return res.ok ? undefined : (res.error ?? "连接配置已更新，重新连接失败");
@@ -1122,7 +1107,7 @@ export class DesktopWindowManager {
           previous.kind === "direct" &&
           entry.tokenFingerprint !== currentTokenFingerprint
         ) {
-          await this.clearDirectSessionCookies(entry.partition, entry.origin);
+          await this.clearDirectSessionCookies(profile.id);
         }
         const res = await this.connectProfile(profile.id, { newWindow: true });
         if (!res.ok) return res.error ?? "重新连接失败";
@@ -1174,7 +1159,25 @@ export class DesktopWindowManager {
             parsed.toString(),
             true,
           );
-          if (!nav.ok) return nav.error;
+          if (!nav.ok) {
+            // Keep the saved profile on the working address the live window
+            // still shows instead of leaving store and window targets apart.
+            if (relay.url) {
+              try {
+                this.store.saveProfile({
+                  id: profile.id,
+                  name: profile.name,
+                  kind: "relay",
+                  url: relay.url,
+                });
+              } catch {
+                // The error below still reports the failed navigation.
+              }
+            }
+            relay.name = profile.name;
+            relay.window.setTitle(`[${profile.name}] Praxis Relay`);
+            return nav.error;
+          }
         }
         relay.name = profile.name;
         relay.window.setTitle(`[${profile.name}] Praxis Relay`);
@@ -1202,12 +1205,11 @@ export class DesktopWindowManager {
           await hibernated.gateway.stop();
         }
         if (tokenChanged && hibernated.profile.kind === "direct") {
-          await this.clearDirectSessionCookies(
-            hibernated.partition,
-            hibernated.origin,
-          );
+          await this.clearDirectSessionCookies(profile.id);
         }
       }
+    } else if (clearToken && !entry && !connecting) {
+      await this.clearDirectSessionCookies(profile.id);
     }
     return undefined;
   }
@@ -1369,9 +1371,14 @@ export class DesktopWindowManager {
       return { ok: false, error: "配置已删除" };
     }
     if (this.focusProfileWindow(profile.id)) {
+      if (opts?.sideBySide) {
+        const anchor = this.getMostRecentHostKey(profile.id);
+        if (anchor) this.tileProfileWindows(anchor, profile.id);
+      }
       if (!opts?.newWindow) this.closeHubWindow();
       return { ok: true };
     }
+    const anchor = opts?.sideBySide ? this.getMostRecentHostKey(profile.id) : undefined;
     const url = profile.url ?? "";
     let parsed: URL;
     try {
@@ -1387,8 +1394,6 @@ export class DesktopWindowManager {
     if (!res.ok) return res;
     this.store.touchProfile(profile.id);
     if (opts?.sideBySide) {
-      const anchor = this.sideBySideAnchors.get(profile.id);
-      this.sideBySideAnchors.delete(profile.id);
       this.tileProfileWindows(anchor, profile.id);
     }
     if (!opts?.newWindow) this.closeHubWindow();
@@ -1429,6 +1434,8 @@ export class DesktopWindowManager {
     const name = input.name?.trim() || profile.name;
     const existing = this.relayWindows.get(profile.id);
     if (existing && !existing.window.isDestroyed()) {
+      const confirmRes = this.confirmReload(profile, existing.window, true, true);
+      if (!confirmRes.ok) return { ok: false, error: confirmRes.error };
       const res = await this.navigateRelayWindow(existing, url, profile.url);
       if (!res.ok) return res;
       existing.name = name;
@@ -1593,6 +1600,15 @@ export class DesktopWindowManager {
     const inflight = this.connectingPromises.get(profileId);
     if (inflight) {
       this.focusProfileWindow(profileId);
+      if (opts?.sideBySide) {
+        return inflight.then((res) => {
+          if (res.ok) {
+            const anchor = this.getMostRecentHostKey(profileId);
+            if (anchor) this.tileProfileWindows(anchor, profileId);
+          }
+          return res;
+        });
+      }
       return inflight;
     }
     let requested: ConnectionProfile;
@@ -1604,13 +1620,13 @@ export class DesktopWindowManager {
       return { ok: false, error: message };
     }
     if (requested.kind === "relay") {
-      if (opts?.sideBySide) {
-        const anchor = this.getMostRecentHostKey(requested.id);
-        if (anchor) this.sideBySideAnchors.set(requested.id, anchor);
-      }
       return this.openRelayProfile(requested, opts);
     }
     if (this.focusProfileWindow(profileId)) {
+      if (opts?.sideBySide) {
+        const anchor = this.getMostRecentHostKey(profileId);
+        if (anchor) this.tileProfileWindows(anchor, profileId);
+      }
       if (!opts?.newWindow) {
         this.closeHubWindow();
       }
@@ -2204,6 +2220,47 @@ export class DesktopWindowManager {
       }
       this.syncBadgeAndNotify();
     });
+  }
+
+  /// Ask before deleting a running host configuration would destroy a window
+  /// with unsaved edits (or any live Relay page whose state cannot be read).
+  confirmProfileDelete(profileId: string): { ok: boolean; error?: string } {
+    const entry = this.profileWindows.get(profileId);
+    if (entry && !entry.window.isDestroyed() && entry.hasUnsavedEdits) {
+      const choice = getElectron().dialog.showMessageBoxSync(entry.window, {
+        type: "warning",
+        title: "确认删除主机配置",
+        message: `主机「${entry.profile.name}」存在未保存的文件编辑或消息草稿`,
+        detail:
+          "删除配置会关闭该主机窗口，未保存的文件编辑和未发送的消息草稿将会丢失。建议先返回保存后再删除。",
+        buttons: ["取消并返回保存", "仍要删除"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      });
+      if (choice !== 1) {
+        this.focusProfileWindow(profileId);
+        return { ok: false, error: "该主机存在未保存的文件编辑或消息草稿，已取消删除" };
+      }
+    }
+    const relay = this.relayWindows.get(profileId);
+    if (relay && !relay.window.isDestroyed()) {
+      const choice = getElectron().dialog.showMessageBoxSync(relay.window, {
+        type: "warning",
+        title: "确认删除 Relay 主机配置",
+        message: `Relay「${relay.name}」窗口仍在运行`,
+        detail: "删除配置会关闭该 Relay 窗口，页面内尚未提交的内容可能丢失。",
+        buttons: ["取消", "仍要删除"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      });
+      if (choice !== 1) {
+        this.focusProfileWindow(profileId);
+        return { ok: false, error: "已取消删除 Relay 主机配置" };
+      }
+    }
+    return { ok: true };
   }
 
   async handleProfileDeleted(profileId: string): Promise<void> {
