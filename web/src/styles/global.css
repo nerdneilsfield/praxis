@@ -656,6 +656,7 @@ button {
     justify-content: center;
     padding: 0 8px;
   }
+  [data-phone-folded] [data-phone-action="more"] span,
   [data-phone-folded] [data-phone-action="stop"] span { display: none; }
   [data-phone-folded] [data-phone-action="stop"] svg { width: 15px; height: 15px; }
   [data-phone-folded] [data-phone-action="send"] svg { display: none; }

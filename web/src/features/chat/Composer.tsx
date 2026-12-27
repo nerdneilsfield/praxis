@@ -46,6 +46,7 @@ import type { InboxEntry, RpcMethodMap } from "../../rpc/types.generated";
 import type { DraftFile, LiveSessionState, SessionDraft } from "../../stores/app";
 import { useAppStore, useSuspendNativeBrowser } from "../../stores/app";
 import { formatDraftComments, type DraftComment } from "../../components/SelectionCommentBar";
+import { usePopoverAnchor } from "../../components/HeaderTools";
 import { ScheduleSendPopover } from "../../components/ScheduleSendPopover";
 import { ZoomLightbox } from "../../components/ZoomLightbox";
 import { SLASH_COMMANDS, acpCommandPrompt, acpSlashCommands, executeSlashOrBang, slashMatchesForToken } from "./slashCommands";
@@ -330,7 +331,11 @@ export const Composer: React.FC<ComposerProps> = ({
   const editingQueueText = queueEdit?.text ?? "";
   const currentEdit = () => conn.store.getState().drafts[sessionId]?.queueEdit;
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreButtonRef = useRef<HTMLButtonElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuStyle = usePopoverAnchor(
+    moreMenuOpen, moreButtonRef, moreMenuRef, 224, () => setMoreMenuOpen(false), "above",
+  );
   const [redirectConfirm, setRedirectConfirm] = useState<{
     text: string;
     signature: string;
@@ -391,7 +396,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const [extraOptBusyId, setExtraOptBusyId] = useState<string | null>(null);
   const [expandedEditorOpen, setExpandedEditorOpen] = useState(false);
   const [schedulePopoverOpen, setSchedulePopoverOpen] = useState(false);
-  useSuspendNativeBrowser(expandedEditorOpen || Boolean(lightboxImage));
+  useSuspendNativeBrowser(expandedEditorOpen || moreMenuOpen || Boolean(lightboxImage));
 
   const clearLongPressTimer = useCallback(() => {
     if (longPressTimerRef.current !== null) {
@@ -405,17 +410,6 @@ export const Composer: React.FC<ComposerProps> = ({
   useEffect(() => {
     if (!live.busy) setMoreMenuOpen(false);
   }, [live.busy]);
-
-  useEffect(() => {
-    if (!moreMenuOpen) return;
-    const onPointer = (e: PointerEvent) => {
-      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
-        setMoreMenuOpen(false);
-      }
-    };
-    window.addEventListener("pointerdown", onPointer, true);
-    return () => window.removeEventListener("pointerdown", onPointer, true);
-  }, [moreMenuOpen]);
 
   useEffect(() => {
     const onBlur = () => {
@@ -3554,10 +3548,13 @@ export const Composer: React.FC<ComposerProps> = ({
                       仅支持排队
                     </span>
                   )}
-                  <div ref={moreMenuRef} className="relative inline-flex shrink-0">
+                  <div className="inline-flex shrink-0">
                     <button
                       type="button"
                       aria-haspopup="menu"
+                      ref={moreButtonRef}
+                      data-phone-action="more"
+                      aria-label="更多操作"
                       aria-expanded={moreMenuOpen}
                       onClick={() => setMoreMenuOpen((v) => !v)}
                       className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] sm:h-7"
@@ -3570,12 +3567,14 @@ export const Composer: React.FC<ComposerProps> = ({
                       <MoreHorizontal size={13} />
                       <span>更多</span>
                     </button>
-                    {moreMenuOpen && (
+                    {moreMenuOpen && moreMenuStyle && createPortal(
                       <div
+                        ref={moreMenuRef}
                         role="menu"
                         aria-label="更多操作"
-                        className="absolute bottom-full right-0 z-40 mb-1 w-56 rounded-xl border p-1 text-xs"
+                        className="z-[120] rounded-xl border p-1 text-xs text-[var(--text-primary)]"
                         style={{
+                          ...moreMenuStyle,
                           background: "var(--bg-surface)",
                           borderColor: "var(--border-default)",
                           boxShadow: "var(--shadow-popover)",
@@ -3686,7 +3685,8 @@ export const Composer: React.FC<ComposerProps> = ({
                             </span>
                           </span>
                         </button>
-                      </div>
+                      </div>,
+                      document.body,
                     )}
                   </div>
                 </>
