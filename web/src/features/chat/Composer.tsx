@@ -321,6 +321,10 @@ export const Composer: React.FC<ComposerProps> = ({
   const [atIndex, setAtIndex] = useState(0);
   const [skillIndex, setSkillIndex] = useState(0);
   const [skillDismissed, setSkillDismissed] = useState(false);
+  const [queueExpanded, setQueueExpanded] = useState(
+    () => typeof window !== "undefined" && window.matchMedia("(min-width: 768px)").matches,
+  );
+  const showQueueItems = queueExpanded && queued.length > 0;
   const [editingQueueSeq, setEditingQueueSeq] = useState<number | null>(null);
   const [editingQueueText, setEditingQueueText] = useState("");
   const [editingQueueOriginalText, setEditingQueueOriginalText] = useState("");
@@ -2167,28 +2171,38 @@ export const Composer: React.FC<ComposerProps> = ({
         {/* Pending Inbox Queue Bar */}
         {(queued.length > 0 || live.paused) && (
           <div
-            className="mb-2 rounded-md border p-2 text-xs"
+            className="mb-2 rounded-md border px-2 text-xs md:py-1"
             style={{
               borderColor: "var(--border-default)",
               background: "var(--bg-surface)",
             }}
           >
-            <div className="mb-1.5 flex items-center justify-between">
-              <span className="font-medium" style={{ color: "var(--text-secondary)" }}>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={!queued.length}
+                aria-expanded={showQueueItems}
+                onClick={() => setQueueExpanded((open) => !open)}
+                className="flex min-h-11 flex-1 items-center gap-1 rounded text-left font-medium enabled:hover:bg-[var(--bg-hover)] md:min-h-7"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {queued.length > 0 && (
+                  <ChevronDown size={14} className={queueExpanded ? "" : "-rotate-90"} />
+                )}
                 收件箱待交付 ({queued.length}){live.paused ? " · 已暂停" : ""}
-              </span>
+              </button>
               <button
                 type="button"
                 onClick={() => void togglePauseQueue()}
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded px-1.5 hover:bg-[var(--bg-hover)] md:min-h-7"
                 style={{ color: "var(--accent)" }}
               >
                 {live.paused ? <Play size={12} /> : <Pause size={12} />}
                 <span>{live.paused ? "恢复队列" : "暂停队列"}</span>
               </button>
             </div>
-            <div className="max-h-36 space-y-1 overflow-y-auto overscroll-contain">
-              {queued.map((item, idx) => {
+            <div className="max-h-36 space-y-1 overflow-y-auto overscroll-contain empty:hidden mb-2 md:mb-1">
+              {showQueueItems && queued.map((item, idx) => {
                 const isDragging = dragSeq === item.seq;
                 const dropBefore = dropTarget?.seq === item.seq && dropTarget.pos === "before";
                 const dropAfter = dropTarget?.seq === item.seq && dropTarget.pos === "after";
