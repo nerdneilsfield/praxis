@@ -65,10 +65,10 @@ export function TaskCenter({ sessions, waiting }: { sessions: Session[]; waiting
   const interrupted = sessions.filter(s => s.interrupted_seq != null && !s.archived_at);
   const button = "rounded px-2 py-1 text-[var(--accent)] hover:bg-[var(--bg-hover)] disabled:opacity-50";
   if (!open) return (
-    <button type="button" className="mx-2 flex items-center gap-2 rounded px-2 py-1 text-xs hover:bg-[var(--bg-hover)]"
-      onClick={() => setOpen(true)}>
-      <ListChecks size={14} />任务中心
-      {interrupted.length > 0 && <span className="text-[var(--danger)]">中断 {interrupted.length}</span>}
+    <button type="button" className="flex min-w-0 items-center gap-1 rounded px-1 py-1 text-xs hover:bg-[var(--bg-hover)]"
+      title={interrupted.length ? `任务中心，${interrupted.length} 个中断请求` : "任务中心"} onClick={() => setOpen(true)}>
+      <ListChecks size={14} className="shrink-0" /><span className="truncate">任务中心</span>
+      {interrupted.length > 0 && <span className="text-[var(--danger)]">{interrupted.length}</span>}
     </button>
   );
 

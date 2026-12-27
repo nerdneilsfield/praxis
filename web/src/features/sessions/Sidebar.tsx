@@ -15,8 +15,6 @@ import {
   FolderPlus,
   GitBranch,
   GitFork,
-  LayoutGrid,
-  MessageSquareText,
   PanelLeftClose,
   Pencil,
   Pin,
@@ -35,7 +33,6 @@ import {
   useSuspendNativeBrowser,
   type SidebarSessionFilter,
 } from "../../stores/app";
-import { HankoMark } from "../../components/HankoMark";
 import { TaskCenter } from "./TaskCenter";
 import { workspaceDotColor } from "../../components/TabBar";
 import { copyText } from "../../utils/clipboard";
@@ -136,9 +133,6 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
   const togglePinnedSession = useAppStore((s) => s.togglePinnedSession);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
   const openNewAcpModal = useAppStore((s) => s.openNewAcpModal);
-  const viewMode = useAppStore((s) => s.viewMode);
-  const forumUnreadCount = useAppStore((s) => s.forumUnreadCount);
-  const setViewMode = useAppStore((s) => s.setViewMode);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const pushToast = useAppStore((s) => s.pushToast);
   const localDesktop =
@@ -1186,21 +1180,8 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
         background: "var(--bg-shell)",
       }}
     >
-      <TaskCenter sessions={allSessions} waiting={waitingBySession} />
-      {/* Top header */}
-      <div
-        className="flex h-11 items-center justify-between px-3"
-      >
-        <div className="flex items-center gap-2">
-          <HankoMark size={20} />
-          <span className="text-sm font-semibold tracking-tight">Praxis</span>
-          <span
-            className="mono rounded px-1.5 py-0.5 text-[10px]"
-            style={{ background: "var(--bg-surface)", color: "var(--text-muted)" }}
-          >
-            web
-          </span>
-        </div>
+      <div className="flex min-h-11 items-center justify-between gap-1 px-2">
+        <TaskCenter sessions={allSessions} waiting={waitingBySession} />
         <div className="flex items-center gap-1">
           {/* Split New-Session Button + Worktree / ACP Popover */}
           <div ref={newMenuRef} className="relative flex items-center">
@@ -1454,7 +1435,7 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
           <button
             type="button"
             onClick={() => setSidebarOpen(false)}
-            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] md:hidden"
             style={{ color: "var(--text-secondary)" }}
             title="收起左侧栏 (Cmd/Ctrl+B)"
             aria-label="收起侧栏"
@@ -1764,43 +1745,7 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
           })}
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              setViewMode("forum");
-              if (window.innerWidth < 768) setSidebarOpen(false);
-            }}
-            className="flex min-w-0 items-center justify-center gap-1 rounded-md border px-1.5 py-1 text-xs hover:bg-[var(--bg-hover)]"
-            style={{
-              borderColor: viewMode === "forum" ? "var(--signal)" : "var(--border-subtle)",
-              background: viewMode === "forum" ? "var(--signal-soft)" : "transparent",
-              color: viewMode === "forum" ? "var(--signal)" : "var(--text-secondary)",
-            }}
-          >
-            <MessageSquareText size={13} className="shrink-0" />
-            <span className="truncate">论坛</span>
-            {forumUnreadCount > 0 && (
-              <span
-                className="tabular shrink-0 rounded-full px-1 text-[10px] font-medium"
-                style={{ background: "var(--signal)", color: "var(--text-inverse)" }}
-              >
-                {forumUnreadCount > 99 ? "99+" : forumUnreadCount}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setViewMode("board");
-              if (window.innerWidth < 768) setSidebarOpen(false);
-            }}
-            className="flex min-w-0 items-center justify-center gap-1 rounded-md border px-1.5 py-1 text-xs hover:bg-[var(--bg-hover)]"
-            style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
-          >
-            <LayoutGrid size={13} className="shrink-0" />
-            <span className="truncate">看板</span>
-          </button>
+        <div className="flex">
           <button
             type="button"
             onClick={() => {

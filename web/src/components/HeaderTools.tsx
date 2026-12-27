@@ -7,6 +7,8 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronsLeftRight,
+  Bot,
+  Command,
   Clock,
   Columns2,
   FileCode2,
@@ -70,7 +72,7 @@ export function usePopoverAnchor(
   panelRef: React.RefObject<HTMLElement | null>,
   preferredWidth: number,
   onClose: () => void,
-  align: "right" | "left" = "right",
+  align: "right" | "left" | "above" = "right",
 ): React.CSSProperties | null {
   const [pos, setPos] = useState<React.CSSProperties | null>(null);
   const onCloseRef = useRef(onClose);
@@ -88,15 +90,16 @@ export function usePopoverAnchor(
       const vw = window.innerWidth;
       const vh = window.innerHeight;
       const width = Math.min(preferredWidth, vw - 16);
-      const rawLeft = align === "left" ? rect.left : rect.right - width;
+      const rawLeft = align === "right" ? rect.right - width : rect.left;
       const left = Math.max(8, Math.min(rawLeft, vw - width - 8));
       const top = Math.min(rect.bottom + 6, Math.max(8, vh - 120));
+      const above = align === "above";
       setPos({
         position: "fixed",
-        top: `${top}px`,
+        ...(above ? { bottom: vh - rect.top + 6 } : { top }),
         left: `${left}px`,
         width: `${width}px`,
-        maxHeight: `${vh - top - 8}px`,
+        maxHeight: above ? rect.top - 14 : vh - top - 8,
         overflowY: "auto",
         overscrollBehavior: "contain",
       });
@@ -139,6 +142,7 @@ export function usePopoverAnchor(
 }
 
 export interface HeaderToolsMenuProps {
+  onCommand: () => void;
   pinnedAppsCount: number;
   onOpenPrompts: () => void;
   onOpenArena: () => void;
@@ -147,6 +151,7 @@ export interface HeaderToolsMenuProps {
 }
 
 export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
+  onCommand,
   pinnedAppsCount,
   onOpenPrompts,
   onOpenArena,
@@ -166,9 +171,8 @@ export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="relative inline-flex h-7 w-7 shrink-0 items-center justify-center gap-1 rounded-md border text-xs hover:bg-[var(--bg-hover)] sm:h-6 sm:w-auto sm:px-1.5"
+        className="relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-xs hover:bg-[var(--bg-hover)]"
         style={{
-          borderColor: open ? "var(--accent-border)" : "var(--border-subtle)",
           background: open ? "var(--accent-soft)" : "transparent",
           color: open ? "var(--accent)" : "var(--text-secondary)",
         }}
@@ -176,17 +180,7 @@ export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
         aria-label="工具菜单"
         aria-expanded={open}
       >
-        <Blocks size={13} style={{ color: pinnedAppsCount > 0 || open ? "var(--accent)" : "currentColor" }} />
-        <span className="hidden sm:inline">工具</span>
-        {pinnedAppsCount > 0 && (
-          <span
-            className="mono tabular hidden rounded-full px-1 text-[10px] font-semibold leading-4 sm:inline"
-            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-          >
-            {pinnedAppsCount}
-          </span>
-        )}
-        <ChevronDown size={11} className="hidden sm:block" style={{ color: "var(--text-muted)" }} />
+        <Blocks size={16} />
       </button>
 
       {open &&
@@ -203,6 +197,10 @@ export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
               boxShadow: "var(--shadow-popover)",
             }}
           >
+            <button type="button" onClick={() => { setOpen(false); onCommand(); }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-[var(--bg-hover)]">
+              <Command size={13} />命令面板<span className="ml-auto text-[var(--text-muted)]">⌘ / Ctrl K</span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -295,15 +293,6 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
   const stageNavExpanded = useAppStore((s) => s.stageNavExpanded);
   const setStageNavExpanded = useAppStore((s) => s.setStageNavExpanded);
 
-  const [open, setOpen] = useState(false);
-  useSuspendNativeBrowser(open && !stageNavExpanded);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const panelRef = useRef<HTMLDivElement | null>(null);
-
-  const portalStyle = usePopoverAnchor(open && !stageNavExpanded, triggerRef, panelRef, 228, () =>
-    setOpen(false),
-  );
-
   const getBadge = (id: ViewMode) =>
     id === "forum" ? forumUnreadCount : id === "git" ? gitDirtyCount : 0;
 
@@ -313,187 +302,27 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
     return `${label} · ${shortcut}`;
   };
 
-  if (stageNavExpanded) {
-    return (
-      <nav
-        aria-label="主工作台视图切换"
-        className="hidden shrink-0 items-center gap-0.5 rounded-lg border p-0.5 lg:flex"
-        style={{
-          background: "var(--bg-shell)",
-          borderColor: "var(--border-default)",
-        }}
-      >
-        {STAGE_VIEWS.map((item) => {
-          const active = item.id === (hasActiveTerminalTab ? "terminal" : viewMode);
-          const badge = getBadge(item.id);
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onSelectView(item.id)}
-              title={getTooltip(item.id, item.label, item.shortcut, badge)}
-              aria-label={item.label}
-              aria-current={active ? "page" : undefined}
-              className="relative inline-flex h-7 min-w-7 gap-1 xl:px-1.5 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-hover)]"
-              style={{
-                background: active ? "var(--bg-surface)" : "transparent",
-                color: active ? "var(--signal)" : "var(--text-secondary)",
-                boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
-              }}
-            >
-              {renderStageIcon(item.id, 15)}
-              <span className="hidden xl:inline">{item.label}</span>
-              {badge > 0 && (
-                <span
-                  className="tabular pointer-events-none absolute -right-0.5 -top-0.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1 text-[9px] font-semibold leading-none"
-                  style={{
-                    background: "var(--signal)",
-                    color: "var(--text-inverse)",
-                    boxShadow: "0 0 0 1px var(--bg-shell)",
-                  }}
-                >
-                  {badge > 99 ? "99+" : badge}
-                </span>
-              )}
-            </button>
-          );
-        })}
-        <span
-          className="mx-0.5 h-3.5 w-px shrink-0"
-          style={{ background: "var(--border-subtle)" }}
-          aria-hidden="true"
-        />
-        <button
-          type="button"
-          onClick={() => setStageNavExpanded(false)}
-          className="inline-flex h-[22px] w-5 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
-          style={{ color: "var(--text-muted)" }}
-          title="收起视图切换栏"
-          aria-label="收起视图切换栏"
-        >
-          <ChevronLeft size={12} />
-        </button>
-      </nav>
-    );
-  }
-
-  const currentItem = STAGE_VIEWS.find((v) => v.id === (hasActiveTerminalTab ? "terminal" : viewMode)) ?? STAGE_VIEWS[0];
-  const totalBadge = forumUnreadCount + gitDirtyCount;
-
   return (
-    <>
-      <button
-        ref={triggerRef}
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="hidden h-6 shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors hover:bg-[var(--bg-hover)] lg:inline-flex"
-        style={{
-          background: "var(--bg-shell)",
-          borderColor: open ? "var(--signal)" : "var(--border-default)",
-          color: "var(--text-primary)",
-        }}
-        title={`当前视图：${currentItem.label}（点击切换或展开，Alt+1..6 直达）`}
-        aria-label="工作台视图切换"
-        aria-expanded={open}
-      >
-        <span style={{ color: hasActiveTerminalTab ? "var(--text-secondary)" : "var(--signal)" }}>
-          {renderStageIcon(currentItem.id, 13)}
-        </span>
-        <span className="whitespace-nowrap">{currentItem.label}</span>
-        {totalBadge > 0 && (
-          <span
-            className="tabular rounded-full px-1.5 text-[10px] font-semibold leading-4"
-            style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
-          >
-            {totalBadge > 99 ? "99+" : totalBadge}
-          </span>
-        )}
-        <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
+    <nav aria-label="主工作台视图切换" className="stage-rail hidden shrink-0 flex-col items-center lg:flex" data-expanded={stageNavExpanded}>
+      {STAGE_VIEWS.map(item => {
+        const active = item.id === (hasActiveTerminalTab ? "terminal" : viewMode);
+        const badge = getBadge(item.id);
+        return (
+          <button key={item.id} type="button" onClick={() => onSelectView(item.id)}
+            title={getTooltip(item.id, item.label, item.shortcut, badge)} aria-label={item.label}
+            aria-current={active ? "page" : undefined}>
+            {renderStageIcon(item.id, 17)}
+            {stageNavExpanded && item.label}
+            {badge > 0 && <span className="tabular">{badge > 99 ? "99+" : badge}</span>}
+          </button>
+        );
+      })}
+      <a href="#/bots" aria-label="Bots" title="Bots" className="mt-2"><Bot size={18}/>{stageNavExpanded && "Bots"}</a>
+      <button type="button" className="mt-auto" onClick={() => setStageNavExpanded(!stageNavExpanded)}
+        title={stageNavExpanded ? "收起视图名称" : "显示视图名称"} aria-expanded={stageNavExpanded}>
+        {stageNavExpanded ? <ChevronLeft size={15}/> : <ChevronsLeftRight size={15}/>}
       </button>
-
-      {open &&
-        portalStyle &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <div
-            ref={panelRef}
-            className="praxis-animate-in z-50 rounded-xl border p-1.5 text-xs"
-            style={{
-              ...portalStyle,
-              background: "var(--bg-surface)",
-              borderColor: "var(--border-strong)",
-              boxShadow: "var(--shadow-popover)",
-            }}
-          >
-            <div
-              className="mb-1 flex items-center justify-between border-b px-1.5 pb-1.5"
-              style={{ borderColor: "var(--border-subtle)" }}
-            >
-              <span className="text-[11px] font-medium" style={{ color: "var(--text-muted)" }}>
-                工作台视图
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setStageNavExpanded(true);
-                  setOpen(false);
-                }}
-                className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium hover:bg-[var(--bg-hover)]"
-                style={{
-                  borderColor: "var(--border-subtle)",
-                  color: "var(--text-secondary)",
-                }}
-                title="展开为顶栏图标分段栏"
-              >
-                <ChevronsLeftRight size={10} />
-                <span>展开到顶栏</span>
-              </button>
-            </div>
-            <div className="space-y-0.5">
-              {STAGE_VIEWS.map((item) => {
-                const active = !hasActiveTerminalTab && viewMode === item.id;
-                const badge = getBadge(item.id);
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => {
-                      onSelectView(item.id);
-                      setOpen(false);
-                    }}
-                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-                    style={{
-                      background: active ? "var(--signal-soft)" : "transparent",
-                      color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                    }}
-                  >
-                    <span className="flex items-center gap-2 font-medium">
-                      <span style={{ color: active ? "var(--signal)" : "currentColor" }}>
-                        {renderStageIcon(item.id, 13)}
-                      </span>
-                      <span>{item.label}</span>
-                    </span>
-                    <span className="flex items-center gap-1.5">
-                      {badge > 0 && (
-                        <span
-                          className="tabular rounded-full px-1.5 text-[10px] font-semibold leading-4"
-                          style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
-                        >
-                          {badge > 99 ? "99+" : badge}
-                        </span>
-                      )}
-                      <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
-                        {item.shortcut}
-                      </span>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>,
-          document.body,
-        )}
-    </>
+    </nav>
   );
 };
 
@@ -576,10 +405,9 @@ export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded border hover:bg-[var(--bg-hover)] sm:h-6 sm:w-6"
+        className="relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
         style={{
-          borderColor: open ? "var(--signal)" : "var(--border-subtle)",
-          color: "var(--text-secondary)",
+          color: open ? "var(--signal)" : "var(--text-secondary)",
         }}
         title="工具、显示与设置"
         aria-label="工具与设置"

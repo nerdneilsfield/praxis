@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, lazy, Suspense } from "react";
+import { type ReactNode, useEffect, useRef, useState, lazy, Suspense } from "react";
 import { Bot, ClipboardList, MessageSquare, QrCode, Server, X } from "lucide-react";
 import { useSuspendNativeBrowser } from "../stores/app";
 import { HankoMark } from "./HankoMark";
@@ -20,30 +20,27 @@ function Inbox({ close }: { close(): void }) {
   </dialog>;
 }
 
-export function WorkbenchNav({ bots, host, count, gateway, openHub, onChat, chrome }: {
-  bots: boolean; host: string; count: number; gateway: boolean; openHub?: () => void; onChat(): void; chrome: string;
+export function WorkbenchNav({ bots, host, count, gateway, openHub, onChat, chrome, children }: {
+  bots: boolean; host: string; count: number; gateway: boolean; openHub?: () => void; onChat(): void; chrome: string; children?: ReactNode;
 }) {
   const [panel, setPanel] = useState<"devices" | "inbox" | null>(null);
   const close = () => setPanel(null);
-  const action = "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md px-2 font-medium hover:bg-[var(--bg-hover)]";
-  const tab = `${action} aria-[current=page]:bg-[var(--signal-soft)] aria-[current=page]:text-[var(--signal)]`;
   return <>
-    <nav aria-label="工作台" className={`workbench-nav flex shrink-0 items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-shell)] text-xs text-[var(--text-secondary)] ${chrome}`}>
-      <span className="mr-3 hidden items-center gap-2 text-sm font-semibold text-[var(--text-primary)] md:flex">
-        <HankoMark size={22} /> Praxis
-      </span>
-      <a href="#" onClick={onChat} aria-current={!bots ? "page" : undefined} className={tab}><MessageSquare size={15}/>Chat</a>
-      <a href="#/bots" aria-label="Bots" aria-current={bots ? "page" : undefined} className={tab}><Bot size={16}/>Bots</a>
-      <div className="mx-1 flex min-w-0 flex-1 items-center border-l border-[var(--border-default)] pl-2 sm:mx-2 sm:pl-4">
-        {openHub ? <button className="flex min-w-0 items-center gap-1.5 hover:text-[var(--signal)]" title="连接中心" onClick={openHub}><Server size={14} className="shrink-0"/><bdi className="truncate">{host}</bdi></button>
+    <header aria-label="工作台" className={`workbench-nav relative z-10 flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-shell)] text-xs text-[var(--text-secondary)] ${chrome}`}>
+      {bots && <a href="#" onClick={onChat} className="inline-flex items-center gap-1 px-2"><MessageSquare size={15}/>Chat</a>}
+      <div className={`host-name flex min-w-0 items-center gap-1.5 ${bots ? "mr-auto" : ""}`}>
+        <HankoMark size={18} className="hidden shrink-0 lg:block" />
+        {openHub ? <button className="flex min-w-0 items-center gap-1 hover:text-[var(--signal)]" title={`连接中心 · ${host}`} onClick={openHub}><Server size={14} className="shrink-0 lg:hidden"/><bdi className="truncate">{host}</bdi></button>
           : <bdi className="truncate" title={host}>{host}</bdi>}
       </div>
-      <button className={action} onClick={() => setPanel("inbox")} title="统一待办" aria-label={count ? `统一待办，${count} 项` : "统一待办"}>
-        <ClipboardList size={16}/><span className="hidden sm:inline">待办</span>
+      {children}
+      <a href="#/bots" aria-label="Bots" title="Bots" aria-current={bots ? "page" : undefined} className={bots ? "inline-flex text-[var(--signal)]" : "inline-flex lg:hidden"}><Bot size={17}/>{bots && "Bots"}</a>
+      <button onClick={() => setPanel("inbox")} title="统一待办" aria-label={count ? `统一待办，${count} 项` : "统一待办"}>
+        <ClipboardList size={16}/>
         {count > 0 && <b className="tabular text-[var(--warn)]">{count > 99 ? "99+" : count}</b>}
       </button>
-      <button className={action} aria-label="配对" title="配对设备" onClick={() => setPanel("devices")}><QrCode size={16}/><span className="hidden sm:inline">配对</span></button>
-    </nav>
+      <button className={bots ? "" : "pair-action"} aria-label="配对" title="配对设备" onClick={() => setPanel("devices")}><QrCode size={16}/></button>
+    </header>
     {panel === "devices" && <PairDevices host={host} gateway={gateway} onClose={close}/>}
     {panel === "inbox" && <Inbox close={close}/>}
   </>;

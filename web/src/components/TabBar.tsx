@@ -281,12 +281,10 @@ export const TabBar: React.FC<TabBarProps> = ({
   const sessionWorkspaces = useAppStore((s) => s.sessionWorkspaces);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const activeTerminalTabId = useAppStore((s) => s.activeTerminalTabId);
-  const viewMode = useAppStore((s) => s.viewMode);
 
   const selectSession = useAppStore((s) => s.selectSession);
   const selectTerminalTab = useAppStore((s) => s.selectTerminalTab);
   const closeTab = useAppStore((s) => s.closeTab);
-  const setViewMode = useAppStore((s) => s.setViewMode);
   const togglePinTab = useAppStore((s) => s.togglePinTab);
   const setWorkspaceScopedTabs = useAppStore((s) => s.setWorkspaceScopedTabs);
   const closeOtherTabs = useAppStore((s) => s.closeOtherTabs);
@@ -399,9 +397,15 @@ export const TabBar: React.FC<TabBarProps> = ({
       ? sessionTabKey(activeSessionId)
       : null;
 
-  useEffect(() => {
-    activeTabRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
-  }, [activeSessionId, activeTerminalTabId, visible.length]);
+  useLayoutEffect(() => {
+    const strip = scrollContainerRef.current;
+    if (!strip) return;
+    const reveal = () => activeTabRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
+    const observer = new ResizeObserver(reveal);
+    observer.observe(strip);
+    if (activeTabRef.current) observer.observe(activeTabRef.current);
+    return () => observer.disconnect();
+  }, [activeKey, visible.length]);
 
   // Horizontal wheel scrolling on tab strip
   useEffect(() => {
@@ -441,14 +445,11 @@ export const TabBar: React.FC<TabBarProps> = ({
     (tab: TabItem) => {
       if (tab.kind === "session") {
         selectSession(tab.id);
-        if (viewMode === "board" || viewMode === "forum") {
-          setViewMode("chat");
-        }
       } else {
         selectTerminalTab(tab.id);
       }
     },
-    [selectSession, selectTerminalTab, setViewMode, viewMode],
+    [selectSession, selectTerminalTab],
   );
 
   const closeSingleTab = useCallback(
@@ -916,7 +917,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       {/* Scrollable tab strip */}
       <div
         ref={scrollContainerRef}
-        className="praxis-no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+        className="praxis-no-scrollbar desktop-no-drag flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
       >
         {visible.map((tab) => {
           const dotColor = workspaceDotColor(tab.workspace);
@@ -942,17 +943,14 @@ export const TabBar: React.FC<TabBarProps> = ({
               }}
               onMouseEnter={(e) => scheduleHoverOpen(tab, e.currentTarget)}
               onMouseLeave={scheduleHoverClose}
-              className={`desktop-no-drag group flex h-7 max-w-[132px] shrink-0 items-center gap-1 rounded-md border px-2 py-0 sm:h-6 sm:max-w-[196px] ${
+              className={`desktop-no-drag group flex h-7 max-w-[132px] shrink-0 items-center gap-1 px-2 py-0 sm:h-8 sm:max-w-[196px] ${
                 tab.active ? "praxis-tab-active" : "hover:bg-[var(--bg-hover)]"
               }`}
-              style={{
-                background: tab.active ? "var(--bg-surface)" : "transparent",
-                borderColor: tab.active ? "var(--border-default)" : "transparent",
-              }}
             >
               <button
                 type="button"
                 onClick={() => activateTab(tab)}
+                aria-current={tab.active ? "page" : undefined}
                 className="flex min-w-0 items-center gap-1.5 truncate text-left"
               >
                 <span
@@ -1023,15 +1021,14 @@ export const TabBar: React.FC<TabBarProps> = ({
       {/* Tab navigation */}
       {allSorted.length > 0 && (
         <div className="desktop-no-drag flex shrink-0 items-center">
-          {[-1, 1].map((step) => (
+          {visible.length > 1 && [-1, 1].map((step) => (
             <button
               key={step}
               type="button"
-              disabled={visible.length < 2}
               onClick={() => switchTab(step)}
               title={step < 0 ? "左侧标签 (Ctrl+Shift+[)" : "右侧标签 (Ctrl+Shift+])"}
               aria-label={step < 0 ? "左侧标签" : "右侧标签"}
-              className="flex h-7 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-6"
+              className="hidden h-7 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] xl:flex"
             >
               {step < 0 ? <ChevronLeft size={13} /> : <ChevronRight size={13} />}
             </button>
@@ -1040,15 +1037,10 @@ export const TabBar: React.FC<TabBarProps> = ({
             ref={managerBtnRef}
             type="button"
             onClick={toggleManager}
-            className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md border px-1.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] sm:h-6 sm:px-2"
+            className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md px-1.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] sm:h-6 sm:px-2"
             style={{
-              borderColor: managerOpen
-                ? "var(--signal)"
-                : workspaceScopedTabs && selectedWorkspace
-                  ? "var(--accent-border)"
-                  : "var(--border-subtle)",
               background:
-                workspaceScopedTabs && selectedWorkspace ? "var(--accent-soft)" : "transparent",
+                managerOpen || (workspaceScopedTabs && selectedWorkspace) ? "var(--accent-soft)" : undefined,
               color:
                 workspaceScopedTabs && selectedWorkspace
                   ? "var(--accent)"

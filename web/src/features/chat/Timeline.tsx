@@ -1574,7 +1574,7 @@ async function restoreForkDraft(source: string, result: SessionForkResult) {
   }
 }
 
-export function ExportChatButton({ sessionId }: { sessionId: string }) {
+export function ExportChatButton({ sessionId, menuItem }: { sessionId: string; menuItem?: boolean }) {
   const [saving, setSaving] = useState(false);
   const title = "导出整个会话为 Markdown";
   async function save() {
@@ -1597,10 +1597,9 @@ export function ExportChatButton({ sessionId }: { sessionId: string }) {
   }
   return (
     <button type="button" title={title} aria-label={title} disabled={saving} onClick={save}
-      className="inline-flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[11px] hover:bg-[var(--bg-hover)]"
-      style={{ color: "var(--text-secondary)" }}>
+      className={menuItem ? "flex w-full items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-[var(--bg-hover)]" : "inline-flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"}>
       {saving ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
-      <span className="hidden lg:inline">{saving ? "导出中…" : "导出 MD"}</span>
+      <span className={menuItem ? undefined : "hidden lg:inline"}>{saving ? "导出中…" : "导出 Markdown"}</span>
     </button>
   );
 }

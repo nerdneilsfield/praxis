@@ -219,9 +219,9 @@ export const NotificationCenter: React.FC<AttentionPopoverProps> = (props) => {
           if (!open) setTab(pending.totalCount ? "pending" : "all");
           setOpen(!open);
         }}
-        className="relative inline-flex h-7 w-7 items-center justify-center rounded border hover:bg-[var(--bg-hover)] sm:h-6 sm:w-6"
+        className="relative inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:h-6 sm:w-6"
         style={{
-          borderColor: open ? "var(--signal)" : "var(--border-subtle)",
+          background: open ? "var(--signal-soft)" : undefined,
           color: soundEnabled ? "var(--text-secondary)" : "var(--text-muted)",
         }}
         title={`通知中心 · ${pending.totalCount} 待处理 · ${unreadCount} 条未读通知`}

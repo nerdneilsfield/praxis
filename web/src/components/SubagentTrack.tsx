@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   GitBranch,
+  Users,
   Loader2,
   Send,
   ShieldAlert,
@@ -144,20 +145,10 @@ export const SubagentTrackPill: React.FC<SubagentTrackPillProps> = ({
     <button
       type="button"
       onClick={onToggle}
-      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 text-xs hover:bg-[var(--bg-hover)]"
+      aria-label={`子代理 ${counts.total}，${counts.running} 个运行中，${counts.waitingDecision} 个待批复`}
       style={{
-        borderColor: expanded
-          ? "var(--accent-border)"
-          : hasWarn
-            ? "var(--warn)"
-            : hasRunning
-              ? "var(--accent-border)"
-              : "var(--border-subtle)",
-        background: expanded
-          ? "var(--accent-soft)"
-          : hasWarn
-            ? "var(--warn-soft)"
-            : "var(--bg-surface)",
+        background: expanded ? "var(--accent-soft)" : undefined,
         color: expanded
           ? "var(--accent)"
           : hasWarn
@@ -167,12 +158,12 @@ export const SubagentTrackPill: React.FC<SubagentTrackPillProps> = ({
       title={expanded ? "收起子代理轨道" : "展开子代理轨道"}
       aria-expanded={expanded}
     >
-      <GitBranch
-        size={11}
+      <Users
+        size={14}
         className="shrink-0"
         style={{ color: hasWarn ? "var(--warn)" : "var(--accent)" }}
       />
-      <span>子代理</span>
+      <span className="hidden sm:inline lg:hidden xl:inline">子代理</span>
       <span className="mono tabular">{counts.total}</span>
       {hasRunning && (
         <span
@@ -183,7 +174,7 @@ export const SubagentTrackPill: React.FC<SubagentTrackPillProps> = ({
       )}
       {hasWarn && (
         <span className="tabular text-[10px]" style={{ color: "var(--warn)" }}>
-          · 待批复 {counts.waitingDecision}
+          · <span className="hidden xl:inline">待批复 </span>{counts.waitingDecision}
         </span>
       )}
       <ChevronDown
