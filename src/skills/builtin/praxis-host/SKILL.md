@@ -72,7 +72,7 @@ For a nonempty page, pass `before=page[0].seq` for older rows or
 
 Use `peer = praxis.session("name-or-id")` in Python. `await peer.summary()` returns the latest turn's status, call count, seq and final answer. Use `await peer.summary("folded")` for a tool list, `"light"` for commands and previews, or `"full"` for stored payloads. Scope any level with `turn_id=` and an exclusive `after=` seq. Spawned agents and `praxis.parent` have the same API.
 
-The daemon sends a short reminder for unread results. Successful `praxis host agent wait`, Python agent waits and reading the terminal answer through summary/history consume that reminder. A timeout or progress check preserves it. Python `spawn`, session and group `send` accept `notify="auto"` (default), `True` (always send full reply) or `False` (silent). See `praxis-agents` for background examples.
+The daemon retains unread child summaries and ordinary child-to-parent queue messages without waking the parent. Request an explicit callback with `notify=True` when the parent should resume. Successful `praxis host agent wait`, Python agent waits and reading the terminal answer through summary/history consume that reminder. A timeout or progress check preserves it. Python `spawn`, session and group `send` accept `notify="auto"` (default), `True` (always send full reply) or `False` (silent). See `praxis-agents` for background examples.
 
 ## Handoffs
 

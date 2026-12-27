@@ -7633,7 +7633,7 @@ fn duplicate_send(
     send: &AgentSend<'_>,
     turn_id: Option<&str>,
 ) -> Result<Option<Posted>> {
-    if let Some(seq) = history::duplicate_pending(
+    if let Some((seq, retained)) = history::duplicate_pending(
         &svc.state,
         id,
         send.from,
@@ -7645,7 +7645,7 @@ fn duplicate_send(
         return Ok(Some(Posted {
             seq,
             duplicate: true,
-            retained: false,
+            retained,
             turn_id: None,
             poke: None,
         }));
@@ -7861,7 +7861,17 @@ fn post_queue_inner(
         }
         return Ok(noop_posted());
     }
-    if (!is_quota_park && guard.user_paused) || (!auto && depth_blocked(svc, send)) {
+    // A child can address its parent by alias, id or group. Keep reports out of
+    // the parent's turn queue, including while the parent is busy. Questions,
+    // explicit callbacks and watches retain their own delivery semantics.
+    let child_report = send.question_id.is_none()
+        && send.claim_due_schedule.is_none()
+        && !auto
+        && (!send.callback || !send.sender_turn.is_empty())
+        && history::identity(&svc.state, send.from)?
+            .is_some_and(|(parent, _)| parent.as_deref() == Some(id));
+    if child_report || (!is_quota_park && guard.user_paused) || (!auto && depth_blocked(svc, send))
+    {
         return retain_send(svc, &slot, &mut guard, send, depth);
     }
     ensure_not_foreground(&svc.state, id, &guard)?;
@@ -8346,9 +8356,7 @@ pub(crate) fn read_result(svc: &Service, caller: &str, target: &str, turn: &str)
     {
         let _events = holder.event_lock.lock().unwrap();
         let mut guard = holder.entry.lock().unwrap();
-        if guard.queue.iter().any(|m| m.seq == seq) {
-            let _ = abandon(svc, &holder, &mut guard, seq, None, None);
-        }
+        let _ = abandon(svc, &holder, &mut guard, seq, None, None);
     }
 }
 

@@ -2964,7 +2964,10 @@ impl Tab {
     }
 
     pub fn pending_count(&self) -> usize {
-        self.inbox.iter().filter(|item| !item.delivered).count()
+        self.inbox
+            .iter()
+            .filter(|item| !item.delivered && !item.paused)
+            .count()
     }
 
     // ---- daemon -----------------------------------------------------------

@@ -1069,6 +1069,7 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
             InboxEntry {
                 seq: event.seq,
                 sender_managed: event.payload["sender_managed"] == true,
+                retained: event.payload["paused"] == true,
                 order_seq: ranks
                     .get(&event.seq)
                     .copied()
@@ -1363,12 +1364,13 @@ pub struct Summary {
     pub archived_at: Option<i64>,
 }
 
-fn pending_inbox_count_on(db: &Connection, session: &str) -> Result<usize> {
+fn pending_inbox_count_on(db: &Connection, session: &str, include_retained: bool) -> Result<usize> {
     let count: i64 = db
         .prepare_cached(
             "SELECT COUNT(*) FROM events
              WHERE session_id=?1
                AND kind IN ('inbox_queued','inbox_steered','inbox_redirected')
+               AND (?2 OR payload->>'paused' IS NOT 1)
                AND seq NOT IN (
                  SELECT CAST(json_extract(payload,'$.source_seq') AS INTEGER)
                  FROM events
@@ -1377,7 +1379,7 @@ fn pending_inbox_count_on(db: &Connection, session: &str) -> Result<usize> {
                    AND json_extract(payload,'$.source_seq') IS NOT NULL
                )",
         )?
-        .query_row(params![session], |r| r.get(0))?;
+        .query_row(params![session, include_retained], |r| r.get(0))?;
     Ok(usize::try_from(count).unwrap_or_default())
 }
 
@@ -1473,7 +1475,7 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
                 _,
                 _,
             )| {
-                let pending = pending_inbox_count_on(&db, &id)?;
+                let pending = pending_inbox_count_on(&db, &id, false)?;
                 Ok(Summary {
                     id,
                     workspace,
@@ -1535,7 +1537,7 @@ pub fn list_summaries(
             continue;
         }
         let unattended = unattended.max(0) as u32;
-        let pending = pending_inbox_count_on(&db, &id)?;
+        let pending = pending_inbox_count_on(&db, &id, false)?;
         let brief = brief_on(&db, &id, include_archived)?;
         let depth = turn_depth_on(&db, &id)?;
         let limited = max_unattended_wakes.is_some_and(|limit| unattended >= limit)
@@ -2627,7 +2629,7 @@ pub fn duplicate_pending(
     how: &str,
     text: &str,
     target_turn: Option<&str>,
-) -> Result<Option<i64>> {
+) -> Result<Option<(i64, bool)>> {
     if sender_turn.is_empty() {
         return Ok(None);
     }
@@ -2667,7 +2669,7 @@ pub fn duplicate_pending(
             && payload["sender_turn"] == sender_turn
             && target_turn.is_none_or(|id| payload["target_turn"] == id)
         {
-            return Ok(Some(seq));
+            return Ok(Some((seq, payload["paused"] == true)));
         }
     }
     Ok(None)
@@ -2808,7 +2810,7 @@ pub fn recover_reminders(
     drop_cancelled_holder_notifies(&tx)?;
     let rows = {
         let mut stmt=tx.prepare(
-            "SELECT n.holder,n.target,n.turn_id,min(n.depth),s.name,s.worktree_branch,s.worktree_base,s.workspace,
+            "SELECT n.holder,n.target,n.turn_id,min(n.depth),s.name,s.worktree_branch,s.worktree_base,s.workspace,s.parent_session IS n.holder,
                coalesce((SELECT nullif(r.payload->>'summary','') FROM events r
                 WHERE r.session_id=n.target AND r.turn_id=n.turn_id AND r.kind='agent_report'
                 ORDER BY r.seq DESC LIMIT 1), e.payload->>'text','')
@@ -2825,12 +2827,13 @@ pub fn recover_reminders(
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, String>(7)?,
-                r.get::<_, String>(8)?,
+                r.get::<_, bool>(8)?,
+                r.get::<_, String>(9)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (holder, target, turn, depth, name, branch, base, workspace, body) in rows {
+    for (holder, target, turn, depth, name, branch, base, workspace, child_report, body) in rows {
         let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='inbox_queued' AND payload->>'from'=?2 AND payload->>'reminder_turn'=?3)",params![holder,target,turn],|r|r.get(0))?;
         if exists {
             tx.execute(
@@ -2838,7 +2841,7 @@ pub fn recover_reminders(
                 params![holder, target, turn],
             )?;
         } else {
-            // Inject on the next user turn. Restarting the daemon must not start model work.
+            // Preserve quiet child reports across restarts. Peer reminders wait for the next turn.
             let mut preview = body.chars().take(240).collect::<String>();
             if preview.len() < body.len() {
                 preview.push('…');
@@ -2853,7 +2856,8 @@ pub fn recover_reminders(
                 "inbox_queued",
                 &json!({
                   "text":format!("已完成 · {preview}"),"from":target,"from_name":name,"depth":depth+1,
-                  "sender_turn":turn,"reminder_turn":turn,"how":"inject","target_turn":"inbox"
+                  "sender_turn":turn,"reminder_turn":turn,"how":if child_report {"queue"} else {"inject"},
+                  "paused":child_report,"target_turn":"inbox"
                 }),
             )?;
         }
@@ -3838,7 +3842,7 @@ pub fn restartable_auto_sessions(state: &Path) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     for id in stmt.query_map([], |row| row.get::<_, String>(0))? {
         let id = id?;
-        if pending_inbox_count_on(&db, &id)? == 0 {
+        if pending_inbox_count_on(&db, &id, true)? == 0 {
             ids.push(id);
         }
     }

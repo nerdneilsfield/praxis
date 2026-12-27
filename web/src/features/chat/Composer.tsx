@@ -240,6 +240,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const removeDraftFile = useAppStore((s) => s.removeDraftFile);
   const removeDraftComment = useAppStore((s) => s.removeDraftComment);
   const consumeSubmittedDraft = useAppStore((s) => s.consumeSubmittedDraft);
+  const queued = live.pending.filter((item) => !item.retained);
+  const retained = live.pending.filter((item) => item.retained);
   const setPendingQueue = useAppStore((s) => s.setPendingQueue);
   const setBtwOpen = useAppStore((s) => s.setBtwOpen);
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile);
@@ -1179,7 +1181,7 @@ export const Composer: React.FC<ComposerProps> = ({
     const rawText = submittedText.trim();
     const remotePrompt = acpCommands ? acpCommandPrompt(submittedText, acpCommands) : null;
     const queuedSteer = isAcp && live.busy && mode === "auto" && remotePrompt === null
-      ? acpQueuedSteer(rawText, live.pending)
+      ? acpQueuedSteer(rawText, queued)
       : null;
     if (queuedSteer && !queuedSteer.text) {
       pushToast("warn", queuedSteer.replaces === undefined
@@ -1598,7 +1600,7 @@ export const Composer: React.FC<ComposerProps> = ({
     setDragSeq(null);
     setDropTarget(null);
     if (dragged === null || dragged === targetSeq) return;
-    const list = live.pending;
+    const list = queued;
     const fromIdx = list.findIndex((x) => x.seq === dragged);
     const targetIdx = list.findIndex((x) => x.seq === targetSeq);
     if (fromIdx < 0 || targetIdx < 0) return;
@@ -1881,8 +1883,29 @@ export const Composer: React.FC<ComposerProps> = ({
         {/* Inline Pending Approval & Question Dock */}
         <InlineDecisionDock sessionId={sessionId} onRefreshSession={onRefreshSession} />
 
+        {retained.length > 0 && (
+          <details className="mb-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+            <summary className="cursor-pointer py-1">
+              已保留 ({retained.length}) · 不会自动发送
+            </summary>
+            <div className="max-h-36 space-y-1 overflow-y-auto overscroll-contain">
+              {retained.map((item) => (
+                <div key={item.seq} className="flex items-start gap-2 rounded px-2 py-1" style={{ background: "var(--bg-elevated)" }}>
+                  <span className="mono shrink-0" style={{ color: "var(--text-muted)" }}>#{item.seq}</span>
+                  <button type="button" className="min-w-0 flex-1 whitespace-pre-wrap break-words text-left hover:underline" title="载入输入框编辑" onClick={() => startEditQueueItem(item)}>
+                    {item.text}
+                  </button>
+                  <button type="button" className="shrink-0" style={{ color: "var(--accent)" }} onClick={() => void dismissQueueItem(item.seq)}>
+                    移除
+                  </button>
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
+
         {/* Pending Inbox Queue Bar */}
-        {(live.pending.length > 0 || live.paused) && (
+        {(queued.length > 0 || live.paused) && (
           <div
             className="mb-2 rounded-md border p-2 text-xs"
             style={{
@@ -1892,7 +1915,7 @@ export const Composer: React.FC<ComposerProps> = ({
           >
             <div className="mb-1.5 flex items-center justify-between">
               <span className="font-medium" style={{ color: "var(--text-secondary)" }}>
-                收件箱待交付 ({live.pending.length}){live.paused ? " · 已暂停" : ""}
+                收件箱待交付 ({queued.length}){live.paused ? " · 已暂停" : ""}
               </span>
               <button
                 type="button"
@@ -1905,7 +1928,7 @@ export const Composer: React.FC<ComposerProps> = ({
               </button>
             </div>
             <div className="max-h-36 space-y-1 overflow-y-auto overscroll-contain">
-              {live.pending.map((item, idx) => {
+              {queued.map((item, idx) => {
                 const isDragging = dragSeq === item.seq;
                 const dropBefore = dropTarget?.seq === item.seq && dropTarget.pos === "before";
                 const dropAfter = dropTarget?.seq === item.seq && dropTarget.pos === "after";
@@ -2027,20 +2050,20 @@ export const Composer: React.FC<ComposerProps> = ({
                       {idx > 0 && (
                         <button
                           type="button"
-                          onClick={() => void moveQueueItem(item.seq, live.pending[idx - 1].seq)}
+                          onClick={() => void moveQueueItem(item.seq, queued[idx - 1].seq)}
                           className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"
                           title="上移"
                         >
                           <ArrowUp size={12} />
                         </button>
                       )}
-                      {idx < live.pending.length - 1 && (
+                      {idx < queued.length - 1 && (
                         <button
                           type="button"
                           onClick={() =>
                             void moveQueueItem(
                               item.seq,
-                              idx + 2 < live.pending.length ? live.pending[idx + 2].seq : null,
+                              idx + 2 < queued.length ? queued[idx + 2].seq : null,
                             )
                           }
                           className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"

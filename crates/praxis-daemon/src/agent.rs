@@ -1344,7 +1344,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             "capabilities": crate::host::capabilities(access, &effective.sandbox, &self.mcp.servers(), &web_caps),
             "last_seq": self.history.last_seq(),
             "last_turn": last_turn,
-            "pending": crate::history::pending_inbox(&self.history.state, self.id())?.len(),
+            "pending": crate::history::pending_inbox(&self.history.state, self.id())?.iter().filter(|entry| !entry.retained).count(),
             "goal": goal,
             "auto": auto,
             "todos": todos,

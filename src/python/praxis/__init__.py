@@ -1346,10 +1346,10 @@ class Session:
         return answer if isinstance(answer, str) else ""
 
     async def send(self, text, *, how="queue", notify="auto"):
-        """向该会话发消息。how 是 queue、steer、redirect 或 inject，返回 seq。
+        """向该会话发消息。子会话发给父会话的 queue 消息只保留，不触发回合。返回 seq。
 
         inject 在会话忙碌时等价于 steer，空闲时仅持久化待注入上下文而不唤醒会话。
-        auto 只提醒未读结果。True 始终回传全文，False 不通知。
+        auto 对子任务成功结果只保留未读摘要，不唤醒父会话。True 回传全文，False 不通知。
         """
         result = await _call(
             "session.send",
@@ -1713,7 +1713,7 @@ async def spawn(
 
     profile 指定时派生已配置的外部 ACP Agent 会话（来自 [agents.profiles.<name>]）。
     ACP 连接、对话空闲、命令目录与压缩空闲超时以秒计，0 关闭，省略使用配置。
-    auto 只提醒未读结果。True 始终回传全文，False 不通知。
+    auto 对子任务成功结果只保留未读摘要，不唤醒父会话。True 回传全文，False 不通知。
     worktree 为真时，子会话在 state/worktrees/<id> 的新分支上工作。
     group 省略时，子会话加入当前会话所在的组；没有组则不加入。
     """

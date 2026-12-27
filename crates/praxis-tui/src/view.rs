@@ -1493,7 +1493,7 @@ fn inline_popup(
             let mut last_group: Option<&'static str> = None;
             for (index, item) in items.iter().enumerate() {
                 let group = if item.paused {
-                    "已暂停"
+                    "已保留"
                 } else if item.kind == super::state::InboxKind::Steer {
                     "当前回合"
                 } else {

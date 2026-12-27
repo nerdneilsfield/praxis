@@ -689,6 +689,7 @@ export class SessionSyncManager {
         ev.kind === "inbox_dismissed" ||
         ev.kind === "inbox_order" ||
         ev.kind === "inbox_pause" ||
+        ev.kind === "turn_cancelled" ||
         ev.kind === "user_message"
       ) {
         const gen = this.attachGen;

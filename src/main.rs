@@ -5212,13 +5212,14 @@ fn session_command(
                     out("no pending messages")?;
                 } else {
                     for entry in res.pending {
+                        let status = if entry.retained { "[retained] " } else { "" };
                         match entry.target_turn.filter(|turn| turn != "inbox") {
                             Some(turn) => out(format!(
-                                "seq {} · {} ({turn}) · {}",
+                                "{status}seq {} · {} ({turn}) · {}",
                                 entry.seq, entry.kind, entry.text
                             ))?,
                             None => out(format!(
-                                "seq {} · {} · {}",
+                                "{status}seq {} · {} · {}",
                                 entry.seq, entry.kind, entry.text
                             ))?,
                         }

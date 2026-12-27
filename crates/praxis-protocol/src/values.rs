@@ -281,6 +281,8 @@ pub struct InboxEntry {
     pub order_seq: i64,
     #[serde(default)]
     pub sender_managed: bool,
+    #[serde(default)]
+    pub retained: bool,
     pub kind: String,
     pub text: String,
     pub target_turn: Option<String>,

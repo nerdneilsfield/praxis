@@ -964,6 +964,7 @@ export interface InboxEntry {
   seq: number;
   order_seq?: number;
   sender_managed?: boolean;
+  retained?: boolean;
   kind: string;
   text: string;
   target_turn?: string | null;

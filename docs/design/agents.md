@@ -28,7 +28,7 @@ Praxis 将子会话做成一等会话，只提供几项正交的原语：派生�
 
 答复直接取自子会话 `turn_finished` 事件的正文，不额外设立结果通道，因此等待被中断后仍能从事件历史或 `events()` 重新取回。`agent.status` 与 `agent.list` 单项结构一致（含 `session_id`、`name`、`status`、`turn_id`、`usage`，Daemon 运行中另含 `progress`），回合进行中时 `status` 为 `running`，否则依最近一次结束事件记为 `failed`、`cancelled` 或 `idle`。`events(after=seq)` 与 `session/subscribe` 一样先注册实时接收端再补读历史。
 
-Agent 侧结果消费与用户侧 `sessions.read_through` 游标相互独立：`daemon::read_result` 仅在 `agent/wait` 收到 `turn_finished` 或 `session/peerHistory`（`summary()`、`history()`、`report()`）读到 `turn_finished` 时，删除该调用方在 `notifies` 表中对应目标回合的自动提醒，并撤回仍停留在 `queue` 队列中的提醒消息（不撤回已启动的回合，也不影响显式 `notify=true` 或手动 `watch`）。`read_through` 只由用户侧 `mark_read` 推进，用来统计用户未读的完成回合；`agent.wait`、`summary()`、`history()`、`report()`、`calls()` 和 `recap()` 均不修改 `read_through`。
+Agent 侧结果消费与用户侧 `sessions.read_through` 游标相互独立：`daemon::read_result` 仅在 `agent/wait` 收到 `turn_finished` 或 `session/peerHistory`（`summary()`、`history()`、`report()`）读到 `turn_finished` 时，删除该调用方在 `notifies` 表中对应目标回合的自动提醒，并撤回已保留或仍在队列中的自动提醒（不撤回已启动的回合，也不影响显式 `notify=true` 或手动 `watch`）。`read_through` 只由用户侧 `mark_read` 推进，用来统计用户未读的完成回合；`agent.wait`、`summary()`、`history()`、`report()`、`calls()` 和 `recap()` 均不修改 `read_through`。
 
 Python 提供 `praxis.delegate(prompt)` 作为 `spawn(..., notify=False)` 后立即 `wait()` 的组合封装，协程被取消时会向子会话发取消后再向上抛出取消异常；Bash 中直接使用 `praxis host agent spawn` 与 `praxis host agent wait` 组合完成。
 
@@ -62,7 +62,7 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 | `agent.send` | `session_id`、`turn_id?`、`text`、`how`、`notify` | `{session_id, seq, duplicate, state, turn_id, replaced_by}` |
 | `agent.cancel` | `session_id`、`turn_id?` | `{}` |
 
-省略 `notify` 使用自动提醒。成功等待或通过 `summary()`、`history()`、`report()` 读取 `turn_finished`，会取消该发送方对应回合尚未交付的自动提醒，但不推进用户的 `read_through`。未读时发送至多 240 字的答复预览（优先使用 `report.submit` / `submit_report(summary, *, validation: str | None = None, blockers: str | None = None, data: Any = None)` 记录的最后一次交接；结构化 `data` 一并保存于 `agent_report` 供 `report()`、`agent/wait` 读取，另有 `publish(..., data=...)` 支持在发布结果时附带结构化负载），失败和待决定事项照常提醒。显式 `true` 始终回传全文，`false` 静默。子会话通过 `session_id = "parent"` 向父会话发送消息。在 Daemon JSON-RPC 层，`agent/*`、`session/peers`、`session/peerStatus`、`session/peerHistory`、`session/callOutput`、`session/inbox`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/peerCancel`、`session/peerControl` 与 `session/watch` 等宿主代理方法均启用 `deny_unknown_fields` 拒绝多余字段（包括禁止传入 `origin`）。
+省略 `notify` 使用自动提醒。成功等待或通过 `summary()`、`history()`、`report()` 读取 `turn_finished`，会取消该发送方对应回合尚未交付的自动提醒，但不推进用户的 `read_through`。子会话向父会话发送的普通 `queue` 消息和成功完成后的自动摘要只保留在收件箱，`session/pending` 返回 `retained=true`，不计入待交付，也不会触发模型回合。父会话显式设置 `notify=true` 可在子任务结束时唤醒。未读时生成至多 240 字的答复预览（优先使用 `report.submit` / `submit_report(summary, *, validation: str | None = None, blockers: str | None = None, data: Any = None)` 记录的最后一次交接；结构化 `data` 一并保存于 `agent_report` 供 `report()`、`agent/wait` 读取，另有 `publish(..., data=...)` 支持在发布结果时附带结构化负载），失败和待决定事项照常提醒。显式 `true` 始终回传全文，`false` 静默。子会话通过 `session_id = "parent"` 向父会话发送消息。在 Daemon JSON-RPC 层，`agent/*`、`session/peers`、`session/peerStatus`、`session/peerHistory`、`session/callOutput`、`session/inbox`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/peerCancel`、`session/peerControl` 与 `session/watch` 等宿主代理方法均启用 `deny_unknown_fields` 拒绝多余字段（包括禁止传入 `origin`）。
 
 ## Daemon 职责与视图整合
 

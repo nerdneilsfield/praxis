@@ -96,7 +96,7 @@ Do not use short fixed timeouts (such as 30s or 60s) when waiting on a subagent.
 
 - Quick lookup or single-file inspection: ~120–180s (or `None`).
 - Multi-file investigation, editing, or test verification: ~300–600s (or `None`).
-- Heavy, multi-minute work (large refactors, full builds/test suites, deep research): launch a **background subagent** with `detach=True, notify="auto"` instead of blocking synchronously in one tool call. An unread completion produces a short reminder, and you can check progress anytime with `await agent.status()` or `agent.events()`.
+- Heavy, multi-minute work (large refactors, full builds/test suites, deep research): launch a **background subagent** with `detach=True, notify="auto"` instead of blocking synchronously in one tool call. An unread completion leaves a quiet summary in the parent inbox, and you can check progress anytime with `await agent.status()` or `agent.events()`.
 
 Note the units: `wait(timeout=...)` and `ask(..., timeout=...)` take **seconds**, whereas tool `timeout_ms` and `praxis host agent wait --timeout` take **milliseconds**. An outer `timeout_ms` kill restarts the interpreter, and ending the turn cancels any child without `detach=True`.
 
@@ -120,7 +120,7 @@ await agent.control("set_effort", effort="high")   # also set_model, fold, unfol
 await praxis.reply(question_id, "yes")             # answer a question another session asked me
 ```
 
-A child talks to its owner through `praxis.parent` (`None` at the top level): `await praxis.parent.send("blocked on X", how="steer")`.
+Use `await praxis.submit_report(summary)` for routine results. A child’s `await praxis.parent.send(text)` and its default success summary are retained without queuing a parent turn. Use `notify=True` on spawn or reuse for an explicit completion wake. Reserve `how="steer"` for a change the parent needs during its active turn.
 
 ## Groups
 

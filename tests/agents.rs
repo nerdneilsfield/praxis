@@ -1732,7 +1732,7 @@ print(await peer.summary())"#
 }
 
 #[test]
-fn timed_out_wait_preserves_the_background_reminder() -> Result<()> {
+fn child_reports_are_retained_without_starting_another_parent_turn() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;
     let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
@@ -1757,16 +1757,34 @@ except TimeoutError:
     }
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(python(
-        "await praxis.submit_report('finished later', validation='passed')",
+        "await praxis.parent.send('progress', how='queue')\nawait praxis.submit_report('finished later', validation='passed')",
     ))?;
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(final_answer("long answer"))?;
-    let reminder = gateway.request(Duration::from_secs(10))?;
-    assert!(has_user(
-        &reminder,
-        "已完成 · finished later\n验证 · passed"
-    ));
-    gateway.respond(final_answer("noted"))?;
+    let parent = parent_id(&layout.state)?;
+    let child = &children(&layout.state)?[0].0;
+    wait_idle(&layout.state, child)?;
+    expect_quiet(&mut gateway)?;
+    let pending = || {
+        rpc_request(
+            &layout.state,
+            "session/pending",
+            json!({"session_id": parent}),
+        )
+    };
+    let entries = pending()?;
+    let reports = entries["pending"].as_array().unwrap();
+    assert_eq!(reports.len(), 2, "{entries}");
+    assert!(reports.iter().all(|entry| entry["retained"] == true));
+    assert_eq!(reports[0]["text"], "progress");
+    assert_eq!(reports[1]["text"], "已完成 · finished later\n验证 · passed");
+    assert_eq!(payloads(&layout.state, &parent, "turn_started")?.len(), 1);
+    rpc_request(
+        &layout.state,
+        "session/peerHistory",
+        json!({"session_id": parent, "target": child, "limit": 20, "calls": false}),
+    )?;
+    assert_eq!(pending()?["pending"], json!([reports[0]]));
     drop(daemon);
     Ok(())
 }
