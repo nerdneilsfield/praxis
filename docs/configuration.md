@@ -9,7 +9,7 @@
 配置值按以下优先级由高到低生效：
 
 1. 命令行选项：`--workspace`、`--config`、`--state-dir`、`--model`、`--effort`、`--base-url`
-2. 环境变量：`PRAXIS_CONFIG`、`PRAXIS_STATE_DIR`、`PRAXIS_MODEL`、`PRAXIS_BASE_URL`、`PRAXIS_LOG`、`PRAXIS_LOG_FILE_LEVEL`、`PRAXIS_LOG_STDERR`、`PRAXIS_LOG_STDOUT`、`PRAXIS_LOG_FILE`、`RUST_LOG`，以及 Web 网关环境变量 `PRAXIS_WEB_TOKEN`、`PRAXIS_WEB_NO_AUTH`、`PRAXIS_WEB_UNSAFE_NO_AUTH`、`PRAXIS_WEB_TRUST_PROXY`、`PRAXIS_WEB_TRUST_PROXIES`、`PRAXIS_WEB_TRUST_CLIENT` / `PRAXIS_WEB_TRUST_CLIENTS`
+2. 环境变量：`PRAXIS_CONFIG`、`PRAXIS_STATE_DIR`、`PRAXIS_MODEL`、`PRAXIS_BASE_URL`、`PRAXIS_REMOTE`、`PRAXIS_DELIVERY_LISTEN`（开启跨主机 Bot 投递监听的地址与端口）、`PRAXIS_RELAY_REGISTRATION_TOKEN`（注册 Relay 时使用）、`PRAXIS_LOG`、`PRAXIS_LOG_FILE_LEVEL`、`PRAXIS_LOG_STDERR`、`PRAXIS_LOG_STDOUT`、`PRAXIS_LOG_FILE`、`RUST_LOG`，以及 Web 网关环境变量 `PRAXIS_WEB_TOKEN`、`PRAXIS_WEB_NO_AUTH`、`PRAXIS_WEB_UNSAFE_NO_AUTH`、`PRAXIS_WEB_TRUST_PROXY`、`PRAXIS_WEB_TRUST_PROXIES`、`PRAXIS_WEB_TRUST_CLIENT` / `PRAXIS_WEB_TRUST_CLIENTS`
 3. 配置文件：`models.json` 与 `config.toml`
 4. 状态目录缓存：`catalog.cache`
 5. 内置模型目录
@@ -22,7 +22,7 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 
 | 环境变量 | 对应参数与说明 |
 | --- | --- |
-| `PRAXIS_WEB_TOKEN` | 对应 `--token`，指定 Web 访问令牌/密码；省略时自动生成并打印一次性配对码 |
+| `PRAXIS_WEB_TOKEN` | 对应 `--token`，指定 Web 访问令牌/密码；启用认证且未提供令牌时自动生成口令。直连登录码在 30 分钟内可重复使用，见[配对说明](relay.md#直连登录与-relay-配对怎么选) |
 | `PRAXIS_WEB_NO_AUTH` | 设为真值（等效 `--no-auth`）时关闭鉴权，仅允许绑定回环地址（`127.0.0.1` / `::1`） |
 | `PRAXIS_WEB_UNSAFE_NO_AUTH` | 设为真值（等效 `--unsafe-no-auth`）时在非回环地址上也关闭鉴权（不安全） |
 | `PRAXIS_WEB_TRUST_PROXY` | 设为真值（等效 `--trust-proxy`）时信任任意反向代理传入的 `X-Forwarded-*` 请求头 |
@@ -186,7 +186,7 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `[sandbox].approval` | `"auto"` | 需要在沙箱外运行时，`"auto"` 自动允许，`"on-request"` 询问用户，`"never"` 直接拒绝 |
 | `[workspaces."<abs_path>"].memory_dir` | 无 | 覆写对应绝对路径工作区的项目记忆目录（工作区内相对路径，不含 `..`） |
 | `[tui].fullscreen` | `true` | TUI 启动即进入备用屏幕并在整个会话期间捕获鼠标；设为 `false` 使用 inline 模式，把记录写入终端回滚区并保留终端原生选择，见 [TUI 交互](cli-and-tui.md#tui-交互) |
-| `[tui].theme` | `"auto"` | TUI 配色：`"auto"` 在启动时（进入原始模式前）用 OSC 11 查询终端背景色，终端不应答或无法判断时用深色；`"dark"` / `"light"` 强制指定。文字配色取自日本传统色，深色终端用浅色调（白群、藤紫、若竹、芥子、今様色），浅色终端用深色调（納戸、菫、常磐、琥珀、臙脂）；代码块底色和语法高亮主题（`src/tui/theme/*.tmTheme`）同样分两套 |
+| `[tui].theme` | `"auto"` | TUI 配色：`"auto"` 在启动时（进入原始模式前）用 OSC 11 查询终端背景色，终端不应答或无法判断时用深色；`"dark"` / `"light"` 强制指定。文字配色取自日本传统色，深色终端用浅色调（白群、藤紫、若竹、芥子、今様色），浅色终端用深色调（納戸、菫、常磐、琥珀、臙脂）；代码块底色和语法高亮主题（`crates/praxis-tui/src/theme/*.tmTheme`）同样分两套 |
 | `[tui].images` | `"auto"` | TUI 图片渲染协议：`"auto"` 自动探测终端，也可设为 `"halfblocks"`、`"kitty"`、`"sixel"`、`"iterm2"` 或 `"off"` |
 | `[tui].max_width` | `0` | 对话记录（正文、代码块、表格、图、工具调用详情）的最大宽度，单位列。`0` 不限制，对话占满终端；其他取值允许 40–200，超出范围时加载配置报错。对话列靠左，从第 3 列开始，左右各至少留 2 列空白。顶部标签栏，以及底部的状态行、信息栏、输入框和提示行不受它限制，占满终端宽度并在两侧各留 2 列；Overview 浮在对话列右侧的空白里，放不下时盖在对话列右上角 |
 | `[tui].density` | `"auto"` | 界面留白密度：`"auto"` 在不超过 24 行的终端使用 `"compact"`，否则用 `"normal"`；`"compact"` 输入框与消息之间不留空行，`"normal"` 输入框在文字上下各留一行 |
@@ -208,6 +208,7 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `[decisions.auto].timeout` | 未设置 | 模型请求开启自主模式（`praxis.auto.start`）等待用户批准的时长 |
 | `[decisions.auto].on_timeout` | `"deny"` | 自主模式开启请求超时后的自动结论，取 `"accept"` 或 `"deny"`；默认 `"deny"`，无人应答不会开始消耗预算 |
 | `[decisions.question].timeout` | 未设置 | `praxis.ask_user` 等待用户回答的超时时长；未设置时一直等到用户回答或回合取消。超时一律按拒绝结案（`accepted=false`），这一节没有 `on_timeout` |
+| `[relay].app_url` | 无 | `praxis relay pair` 与工作台「配对与设备」的默认可信 Hosted Web 站点来源（HTTPS 或回环 HTTP），见 [配对、Relay 与多主机部署](relay.md) |
 | `[[remote]].channel` | 必填 | 允许的远程渠道标识（如 `"feishu"`、`"telegram"`） |
 | `[[remote]].user` | 必填 | 该渠道允许接入的用户标识 |
 | `[[remote]].allow` | `[]` | 权限集合，元素可为 `"read"`、`"message"`、`"control"`、`"decide"`；可操作的工作区为本机经 `praxis trust allow` 信任且仍存在的全部项目 |
@@ -223,7 +224,7 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 
 已有配置中显式写入的 `approval = "never"` 或 `"on-request"` 会继续生效。要让后续新会话使用自动模式，将全局配置的 `[sandbox].approval` 设为 `"auto"`，并将 `mode` 设为 `"workspace-write"`。
 
-`[execution]`、`[goal]`、`[web]`、`[sandbox]` 与 `[tui]` 仅存于全局配置。会话创建时记录 `[execution]` 与 `[sandbox]`；修改 `[sandbox]` 后，已有会话在 `/reload` 后改用新策略，常驻解释器随之重启，下一次执行结果带 `stateReset`（`/reload` 同时更新项目信任、入口快照、技能、`mcp.json` 与钩子，不重新读取 `[execution]` 与 `[goal]`）。会话级权限设置（`mode`、`approval` 与可选的 `network`、`gpu`、`writable_roots`）写入 `sandbox_changed` 事件而不修改全局配置：`praxis --permissions <PRESET>` 为命令新建的会话设置，`praxis session <ID> permissions <PRESET>`、TUI `/permissions` 或带 `control` 权限的远程 `control/apply` 修改已有会话；有效权限优先级为 plan 模式强制 `read-only` 与 `approval = "never"`、会话级覆盖、`[sandbox]` 默认配置（其中 `network`、`gpu` 与 `writable_roots` 在会话未显式覆盖时沿用全局配置）。策略变化后下一次执行会重建解释器；fork 与派生子会话继承该设置。模型自身调用无权直接修改 sandbox。远程 `[[remote]]` 请求须在对应工作区经 `praxis trust allow` 信任且具备匹配的 `allow` 权限：`control` 可调用 `SetPermissions`、`session/revert` 与 `session/discard`，`message` 可调用 `session/fork`，`read` 可调用 `auth/status`；而 `daemon/logs`、`workspace/trust`、`daemon/stop` 以及覆盖 `config`/`base_url` 仍只允许本机或 SSH 发起。`[[hooks]]` 在全局与项目配置中都可声明，项目文件的条目只在项目受信任时加载，排在全局条目之后运行。`[tui]` 由 TUI 进程在本机读取，修改后重新打开 TUI 即生效；使用 `--remote` 时同样读取本机配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改 `[[bridge]]` 后需执行 `praxis daemon restart`。`[[remote]]`、`[decisions]` 和 `[agents]` 支持热更新。Daemon 在处理远程请求和发送订阅通知前读取当前授权。删除用户或撤销 `read` 后，已有订阅会在下次发送前终止，包括历史回放。配置解析失败时保留上一份有效授权，请修正配置后确认撤销生效。
+`[execution]`、`[goal]`、`[web]`、`[sandbox]` 与 `[tui]` 仅存于全局配置。会话创建时记录 `[execution]` 与 `[sandbox]`；修改 `[sandbox]` 后，已有会话在 `/reload` 后改用新策略，常驻解释器随之重启，下一次执行结果带 `stateReset`（`/reload` 同时更新项目信任、入口快照、技能、`mcp.json` 与钩子，不重新读取 `[execution]` 与 `[goal]`）。会话级权限设置（`mode`、`approval` 与可选的 `network`、`gpu`、`writable_roots`）写入 `sandbox_changed` 事件而不修改全局配置：`praxis --permissions <PRESET>` 为命令新建的会话设置，`praxis session <ID> permissions <PRESET>`、TUI `/permissions` 或带 `control` 权限的远程 `control/apply` 修改已有会话；有效权限优先级为 plan 模式强制 `read-only` 与 `approval = "never"`、会话级覆盖、`[sandbox]` 默认配置（其中 `network`、`gpu` 与 `writable_roots` 在会话未显式覆盖时沿用全局配置）。策略变化后下一次执行会重建解释器；fork 与派生子会话继承该设置。模型自身调用无权直接修改 sandbox。远程 `[[remote]]` 请求须在对应工作区经 `praxis trust allow` 信任且具备匹配的 `allow` 权限：`control` 可调用 `SetPermissions`、`session/revert` 与 `session/discard`，`message` 可调用 `session/fork`，`read` 可调用 `auth/status`，`decide` 可调用 `decision/answer`（但不允许设置 `remember = true` 写入本会话长期免审）；而 `bot/*`、`relay/manage`、`daemon/logs`、`workspace/trust`（写操作）、`daemon/stop`、`terminal/*`、`workspace/fileWrite`、`workspace/gitAction` 以及覆盖 `config`/`base_url` 仍只允许本机或已配对 Owner 发起。`[[hooks]]` 在全局与项目配置中都可声明，项目文件的条目只在项目受信任时加载，排在全局条目之后运行。`[tui]` 由 TUI 进程在本机读取，修改后重新打开 TUI 即生效；使用 `--remote` 时同样读取本机配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改 `[[bridge]]` 后需执行 `praxis daemon restart`。`[[remote]]`、`[decisions]` 和 `[agents]` 支持热更新。Daemon 在处理远程请求和发送订阅通知前读取当前授权。删除用户或撤销 `read` 后，已有订阅会在下次发送前终止，包括历史回放。配置解析失败时保留上一份有效授权，请修正配置后确认撤销生效。
 
 > 警告：将 `[decisions.write].on_timeout`、`[decisions.undo].on_timeout` 或 `[decisions.auto].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入、撤销或开启自主模式，可能导致未审核的变更落盘或在无人值守时消耗模型预算；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向本机任一受信任项目提交任务或审批写入。配置前核对 `<state_dir>/trust.toml` 中受信任的项目，并按最小权限原则设置 `allow`；对无人值守的待决定事项保持默认的 `"deny"`。
 

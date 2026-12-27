@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 590" width="1080" height="590" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">一次模型请求如何影响当前上下文和累计用量</title>
+  <desc id="desc">Native 会话依据本会话最近有效的输入实测和之后新增的估算量判断是否需要压缩。模型用量按请求记录，累计查询包括子代理。ACP 的上下文由后端单独报告。</desc>
+  <defs>
+    <marker id="next" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#25675e"/></marker>
+    <marker id="down" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#96502d"/></marker>
+    <style>
+      text{font-family:system-ui,'PingFang SC','Microsoft YaHei',sans-serif;fill:#203337;font-size:21px}
+      .h{font-size:32px;font-weight:700}.label{font-size:24px;font-weight:650}.note{font-size:19px;fill:#49595a}
+      .context{fill:#155e55}.usage{fill:#884322}.line{fill:none;stroke:#25675e;stroke-width:2.5;marker-end:url(#next)}
+    </style>
+  </defs>
+  <rect width="1080" height="590" rx="20" fill="#faf9f5"/>
+  <text x="40" y="57" class="h">当前上下文与累计用量</text>
+  <text x="1040" y="54" text-anchor="end" class="note">Native 会话</text>
+  <g transform="translate(40 91)">
+    <rect width="292" height="122" rx="13" fill="#e0f0ea"/>
+    <text x="22" y="40" class="label context">本次请求</text>
+    <text x="22" y="75">本会话的指令、工具</text>
+    <text x="22" y="103">和当前有效的对话历史</text>
+  </g>
+  <path class="line" d="M340 152H388"/>
+  <g transform="translate(396 91)">
+    <rect width="288" height="122" rx="13" fill="#e0f0ea"/>
+    <text x="22" y="40" class="label context">模型响应</text>
+    <text x="22" y="75">记录本次请求的用量</text>
+    <text x="22" y="103">有输入实测时更新基准</text>
+  </g>
+  <path class="line" d="M692 152H740"/>
+  <g transform="translate(748 91)">
+    <rect width="292" height="122" rx="13" fill="#e0f0ea"/>
+    <text x="22" y="40" class="label context">下一次请求前</text>
+    <text x="22" y="75">计入新增消息与工具结果</text>
+    <text x="22" y="103">检查自动压缩阈值</text>
+  </g>
+  <path class="line" d="M894 220V256"/>
+  <path d="M540 220V239H272V256" fill="none" stroke="#96502d" stroke-width="2.5" marker-end="url(#down)"/>
+  <g transform="translate(40 265)">
+    <rect width="486" height="213" rx="14" fill="#f9ece3"/>
+    <text x="24" y="43" class="label usage">累计用量 · 整棵会话树</text>
+    <text x="24" y="87">汇总本会话和子代理的请求记录。</text>
+    <text x="24" y="122">可查看输入、输出和可估算的费用。</text>
+    <path d="M24 147H462" stroke="#dfc4b5"/>
+    <text x="24" y="183" class="note">压缩历史后，已发生的用量仍保留。</text>
+  </g>
+  <g transform="translate(554 265)">
+    <rect width="486" height="213" rx="14" fill="#e0f0ea"/>
+    <text x="24" y="43" class="label context">上下文占用 · 当前会话</text>
+    <text x="24" y="87">最近有效的输入实测 ＋ 新增内容估算。</text>
+    <text x="24" y="122">没有有效基准时，使用本地估算。</text>
+    <path d="M24 147H462" stroke="#b3d5ca"/>
+    <text x="24" y="183" class="note">折叠、压缩或更换模型后重新判断基准。</text>
+  </g>
+  <text x="40" y="529" class="label">ACP</text>
+  <text x="115" y="528">上下文占用由外部后端报告。单次计费输入不能用来推算当前占用。</text>
+  <text x="115" y="561" class="note">未报告和报告为零是两种不同的状态。</text>
+</svg>

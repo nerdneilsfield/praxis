@@ -19,12 +19,14 @@ CI 在夜里提交“找出发布流程中最耗时的步骤”。脚本要拿�
 ```text
 praxis [--session ID | --last] [PROMPT]     终端里打开 TUI，可带首条消息
 praxis --list-sessions | --list-workspaces  列出已知会话或工作区后退出
+praxis bots                                 打开或创建全局 Bot 或当前工作区 Bot
 praxis chat [OPTIONS] [<QUESTION>...]       以 inline 模式打开快速对话
 praxis grill [OPTIONS] <TOPIC>...           打开 TUI，先调研再逐轮提问澄清方案
 praxis exec [--session ID | --last] [--json] [--foreground] [--yes] [PROMPT | -]
+praxis external list | open | import | resume <codex|agy> ...
 praxis groups
 praxis group <NAME> create | show | send [--to TO] [--how HOW] <TEXT> | cancel
-praxis sessions [--all] [--json]
+praxis sessions [--all] [--archived] [--json]
 praxis session <ID> <操作>
 praxis import-preview <SOURCE> [--workspace DIR] [--json]
 praxis import <SOURCE> [--workspace DIR] [-y|--yes] [--json]
@@ -39,14 +41,18 @@ praxis handoff create [SESSION] [--through-seq N] [--before N] [--after N] [--fi
 praxis handoff show <ID> [--session ID] [--json]
 praxis agent list [--json] | create <PROFILE> [--json]
 praxis artifacts read <REF> [--session ID] [--output PATH] [--json]
+praxis forum list | show | post | reply | update | delete
+praxis memory list | search | add | mode | pin | unpin | delete | digest
+praxis ports forward | list | close
 praxis mcp [--json] | serve --session <SESSION_ID>
-praxis trust status | allow | deny              信任按项目配置的摘要记录，配置改动后需重新 allow
+praxis trust status | allow | deny              信任记录在 state/trust.toml（仅允许或拒绝，不再对项目配置做摘要校验）
 praxis config show [--sources] [--json]
 praxis daemon start | stop | restart | status [--json] | run | proxy | schema
 praxis logs [-n|--lines N] [-f|--follow] [--level LEVEL] [-g|--grep TEXT]... [-v|--exclude TEXT]... [-t|--target MODULE] [--since TIME] [--until TIME] [--bridge NAME | --stderr] [--path]   （别名 `log`）
 praxis schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] <PROMPT | -> | list [--session ID] [--json] | rm <ID>
 praxis doctor [--json]
 praxis init [--global] [--update]           创建项目/全局配置；--update 增量合并新增默认配置项而不覆盖已有编辑
+praxis relay [--site SITE] enable | connect | pair | status | devices | revoke | disable
 praxis web [--bind <ADDR>] [--token TOKEN] [--no-auth] [--unsafe-no-auth] [--open] [--trust-proxy] [--trust-proxies LIST]... [--trust-clients|--trust-client LIST]... [--allowed-origin ORIGIN]... [--dev-origin ORIGIN] [--allow-daemon-stop] [--no-qr]
 praxis acp
 praxis open <PATH> [--preview]              直接打开工作区文件（支持 `:LINE`），不创建会话
@@ -159,7 +165,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 人类可读的 CLI 输出（`--help`、`daemon status`、`sessions`/`--list-sessions`、`--list-workspaces`、`session show`/`usage`/`context`/`goal`/`jobs`/`artifacts`、`schedule list`、`doctor`、`auth status`、`models`/`skills`/`mcp`/`config show`、`trust`/`init`、运行进度、确认、告警与错误）在 TTY 下使用克制的 ANSI 层次：标题与表头加粗，命令与关键 ID 高亮，成功、等待与错误分色，次要信息弱化；列宽按可见宽度先排版后上色，不对用户正文、日志原文或代码盲目上色。
 
-`stdout` 与 `stderr` 各自独立检测 `is_terminal()`，并尊重非空 `NO_COLOR` 与 `TERM=dumb`。管道或重定向、`--json`/JSONL、`--raw`、日志原文、`daemon proxy`、ACP 以及共享 `src/rpc/format.rs`、TUI 与 RPC 文本保持纯文本、无 ANSI 转义序列。交互 TTY 下，`sessions`、`--list-workspaces`、`session jobs`、`session artifacts` 与 `schedule list` 使用对齐表格；非 TTY 或无色模式下保留原制表符或紧凑脚本格式。
+`stdout` 与 `stderr` 各自独立检测 `is_terminal()`，并尊重非空 `NO_COLOR` 与 `TERM=dumb`。管道或重定向、`--json`/JSONL、`--raw`、日志原文、`daemon proxy`、ACP 以及共享 `crates/praxis-daemon/src/rpc/format.rs`、TUI 与 RPC 文本保持纯文本、无 ANSI 转义序列。交互 TTY 下，`sessions`、`--list-workspaces`、`session jobs`、`session artifacts` 与 `schedule list` 使用对齐表格；非 TTY 或无色模式下保留原制表符或紧凑脚本格式。
 
 ## 宿主命令
 

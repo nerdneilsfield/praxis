@@ -72,7 +72,7 @@ Daemon 要求确认写文件（例如 `refine`）、撤销修改（`undo`）、�
 
 ## ACP Client Sessions（外部 ACP Agent 作为正式会话）
 
-除 `praxis acp`（Praxis 作为 ACP Agent 服务端）外，Daemon 还内置持久化的 ACP v1 进程客户端（[`src/acp_client.rs`](../../src/acp_client.rs)），可将外部 ACP Agent 接入为普通 Praxis 会话（`sessions.backend = 'acp'`、`backend_profile`、`acp_session_id`）：
+除 `praxis acp`（Praxis 作为 ACP Agent 服务端）外，Daemon 还内置持久化的 ACP v1 进程客户端（[`crates/praxis-acp-backend/src/lib.rs`](../../crates/praxis-acp-backend/src/lib.rs)），可将外部 ACP Agent 接入为普通 Praxis 会话（`sessions.backend = 'acp'`、`backend_profile`、`acp_session_id`）：
 
 - **命名 Profile 与默认权限适配**：外部进程的启动配置来自全局 `[agents.profiles.<name>]` 和 daemon 自动探测的本机工具。同名时全局配置优先，设置 `[agents]` 下的 `discover_acp = false` 可关闭探测，模型与 RPC 客户端只能通过 `profile` 名称启动，不能传任意 shell 命令、环境变量或凭据；`agents/profiles` RPC 不暴露 `env`，远程 `origin` 创建 ACP 会话需要 `Permission::Control`。本地新建 ACP 会话默认设置为 `full-access`，并通过 `AcpAgentKind` 将 Praxis 权限预设映射到各外部 Agent 的原生权限或模式选项（如 Codex `agent-full-access`、Claude `bypassPermissions`、Gemini/Qwen/Kimi `yolo`、Factory Droid `skip-permissions-unsafe`、OpenCode/Kilo 合成 `Permission`、`agy` 合成 `Skip Permissions` 并在切出时发送伴随更新）；`SetMode(Plan)` 与 `agent/spawn` 派生子会话时同步将有效权限（`plan` 下强制 `read-only`）下发给外部进程。
 - **Daemon 持有长生命周期进程**：每个活跃 ACP 会话在 Daemon 内维护一条长连接子进程，TUI / Bridge / Feishu 断开仅撤销订阅，不中断外部 Agent；Daemon 退出时统一关闭。
@@ -80,4 +80,11 @@ Daemon 要求确认写文件（例如 `refine`）、撤销修改（`undo`）、�
 - **事件、图片、子代理与用量映射**：ACP 文本/思考增量、工具调用与状态更新、plan、用量和配置选项统一写入 Praxis 事件流与 `history.db`；`extract_acp_subagent` 识别 Codex collab（`spawnAgent`/`wait`/`sendInput`/`closeAgent`/`resumeAgent`）与 Antigravity（`invoke_subagent`/`send_message`/`manage_subagents`/`define_subagent`/`swarm`）子代理调用并在事件 payload 中附带结构化 `subagent` 元数据供 TUI 与 Web 展示。回合发送的附件经 `AcpImage` 转为 `ContentBlock::Image` 透传给外部 Agent；外部 Agent 返回的 `PromptResponse.usage`（`AcpTurnUsage`，含 `input_tokens`、`output_tokens` 与 `cached_read_tokens`）结合流式 `usage_update` 一并持久化为 `model_usage`。`session/request_permission` 经现有 `Decider::ask`（`kind = "acp_permission"`）走多端 `decision/answer`，或在 `full-access` 模式下按策略自动响应。
 - **控制与配置项**：`control/apply` 支持 `ControlOp::SetTodo`、`SetPermissions`，并将 `SetMode`、`SetModel`、`SetEffort` 与 `SetAcpConfig { config_id, value }` 映射到外部 Agent 的 `session/set_config_option`（若外部 Agent 仅声明旧版 `modes`，自动合并为兼容项并经 `SetSessionModeRequest` 更新，支持 `AcpAgentKind::augment_config_options` 按 Agent 增补缺失权限项并反向同步 Praxis 权限预设）；ACP 回合运行中拒绝 `SetPermissions` 与 `SetMode` 并返回 `busy`，不支持的原生控制（如 `StartAuto`、`Compact`）显式拒绝。
 - **MCP Bridge 与论坛工具**：`[agents.profiles.<name>].inject_mcp` 默认为 `true`（自动探测到的 Factory Droid 和 ZCode 默认 `false`），Daemon 通过 `enrich_acp_launch_spec` 自动注入 `praxis mcp serve --session <session_id>` 作为 stdio MCP server（同时补充 `PRAXIS_SESSION` / `PRAXIS_STATE_DIR` / `PRAXIS_WORKSPACE` / `PRAXIS_BIN` 环境变量）。内置 MCP 工具除技能、子会话、历史、产物、交接、Todo 与 `ask_user` 外，还包含全局论坛工具 `praxis_forum_list`、`praxis_forum_get`、`praxis_forum_post` 与 `praxis_forum_reply`。若支持 `mcpServers` 的外部 Agent 在 `session/new` 或 `session/load` 时因参数不兼容返回非连接中断/非取消类错误，客户端会自动去掉 `mcpServers` 降级重试。
-- **v1 非目标**：第一版不实现 ACP v2 草案、客户端文件系统代理或终端代理。
+
+### 外部 Agent 请求文件与终端操作
+
+当 Praxis 作为 ACP 客户端托管外部进程时，初始化会根据是否能读取权限决定是否声明文件和终端能力。声明能力后，每次回调仍要核对当前会话与权限。回放历史不会启动终端。
+
+- [文件服务](../../crates/praxis-acp-backend/src/acp_fs.rs)要求请求属于活跃会话。启用沙箱时路径限于工作区，拒绝越界路径、符号链接和多重硬链接，且只读模式拒绝写入。关闭沙箱后，文件操作受主机账户权限约束。
+- [终端服务](../../crates/praxis-acp-backend/src/acp_terminal.rs)要求请求属于当前活动回合，且有效沙箱模式为 `off`。仅选择自动审批仍不允许创建 ACP 终端。取消时清理本回合的终端和等待者。
+- ACP 上下文由外部进程上报。只收到计费输入时保留已有的上下文读数。没有读数时显示未报告，不使用 Native 的自动压缩阈值。

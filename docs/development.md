@@ -1,13 +1,16 @@
 # 开发指南
 
-## 构建环境与源码安装
+本文面向 Praxis 贡献者与二次开发者，涵盖 Rust Cargo workspace 结构、Web 与 Desktop 前端开发、测试与 CI 检查、资源受限机器构建脚本、基准测试与发布打包。
 
-Praxis 使用稳定版 Rust（edition `2024`），依赖由 Cargo 管理并锁定在 [Cargo.lock](../Cargo.lock)。开发环境需要安装以下工具：
+## 构建环境与源码编译
+
+Praxis 使用稳定版 Rust（edition `2024`），依赖由 Cargo 管理并锁定在 [Cargo.lock](../Cargo.lock)。基础开发环境需要：
 
 - 稳定版 Rust 工具链（含 `rustfmt` 与 `clippy`）
-- 运行与测试依赖：`git`、`ripgrep`、`bash`、`sqlite3`、`python3`
+- 运行与集成测试依赖：`git`、`ripgrep`（`rg`）、`bash`、`sqlite3`、`python3`
+- 构建 Web UI、Desktop 或运行 stdio MCP 集成测试夹具：`bun`
 
-在 Ubuntu / Debian 上配置构建与运行环境：
+Ubuntu / Debian 环境准备示例：
 
 ```bash
 sudo apt-get update
@@ -19,97 +22,144 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
       -c rustfmt -c clippy
 . "$HOME/.cargo/env"
 
-# 运行 stdio MCP 集成测试夹具时安装 Bun
 curl -fsSL https://bun.sh/install | bash
 export PATH="$HOME/.bun/bin:$PATH"
 ```
 
-SQLite 由 `rusqlite` 的 `bundled` 特性静态编入二进制，无需系统 `libsqlite3`；HTTP 与 TLS 使用 `rustls`，不链接 OpenSSL。编译与本地安装：
+SQLite 由 `rusqlite` 的 `bundled` 特性静态编入，无需系统 `libsqlite3`；HTTP 与 TLS 使用 `rustls`，不链接 OpenSSL。非 macOS 平台默认启用 `mimalloc` 分配器；macOS 使用系统分配器以降低混合 Native/ACP 短生命周期线程下的常驻内存占用（见 [`src/main.rs`](../src/main.rs)）。
+
+### 编译完整版与瘦客户端
+
+完整版与 `praxis-remote` 均通过 `rust-embed` 嵌入 `web/dist/`，编译 Rust 二进制前需先构建 Web 静态资源：
 
 ```bash
-# 构建嵌入静态资源的 Web UI（完整版与 praxis-remote 均需提前构建 web/dist/）
+# 1. 构建嵌入式 Web UI 静态资源
 (cd web && bun install --frozen-lockfile && bun run build)
+
+# 2. 编译并安装完整版 praxis（默认特性 local + web）
 cargo build --release --locked
 cargo install --path . --locked
 
-# 只编译连接远端 Daemon 的瘦客户端 praxis-remote（含本地 Web UI 网关，不编入本机执行引擎、SQLite 与 Daemon）
+# 3. 仅编译 SSH 瘦客户端 praxis-remote（含本地 Web UI 网关，不含 SQLite、本地执行核心与 Daemon）
 cargo build --release --no-default-features --features web --locked
 ```
 
-### Web UI 前端开发
+## Web UI 与 Desktop 前端开发
 
-前端源码位于 `web/`，常用脚本定义在 [`web/package.json`](../web/package.json)：
+### Web 工作台（`web/`）
+
+前端基于 Bun + Vite + React 19 + TypeScript + Tailwind CSS v4，脚本定义在 [`web/package.json`](../web/package.json)：
 
 ```bash
 cd web
-bun run dev        # 启动 Vite 开发服务器
-bun run typecheck  # 运行 tsc -b --noEmit 类型检查
-bun run build      # 类型检查并构建 web/dist/ 静态资源
-bun run gen:types  # 从 praxis daemon schema 生成 TypeScript 类型
+bun install --frozen-lockfile
+bun run dev        # 启动 Vite 热更新开发服务器
+bun run typecheck  # tsc -b --noEmit 类型检查
+bun run build      # 类型检查并生成 web/dist/
+bun run gen:types  # 从 praxis daemon schema 重新生成 src/rpc/types.generated.ts
 bun test           # 运行前端 Bun 测试
 ```
 
-## 测试、基准与静态检查
+前后端分离热更新调试时，同时启动本机网关与 Vite（`praxis web --bind 127.0.0.1:3847 --dev-origin http://localhost:5173 --no-auth`）。改动 RPC 协议后，先构建根包，再到 `web/` 运行 `PRAXIS_BIN=../target/debug/praxis bun run gen:types`。
 
-持续集成检查命令与 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 一致：
+### Praxis Desktop（`desktop/`）
+
+桌面端基于 Electron + TypeScript，脚本定义在 [`desktop/package.json`](../desktop/package.json)：
 
 ```bash
-cargo fmt --all -- --check
-cargo build --locked -p praxis
-cargo test --locked -p praxis -p 'praxis-*'
-cargo clippy --locked -p praxis -p 'praxis-*' --all-targets -- -D warnings
+cd desktop
+bun install --frozen-lockfile
+bun run typecheck     # TypeScript 类型检查
+bun run test          # 运行桌面端 Bun 测试
+bun run check:bridge  # 校验 desktop 与 web 之间的桥接类型定义是否同步
+bun run gen:bridge    # 重新生成桥接类型定义
+bun run dev           # 构建并启动 Electron 开发实例
 ```
 
-`tests/` 下的集成测试会在临时目录启动子进程、连接 `127.0.0.1` 回环模拟网关，并运行 `tests/skills_mcp.rs` 与 `tests/reconnect.rs` 中的 Bun stdio MCP 测试夹具；运行全量测试需环境允许本地回环监听、子进程创建和 `bun`。在 macOS 上另设 `macos-sandbox` 任务执行 `cargo test --locked --test sandbox` 验证 Seatbelt 沙盒行为（Linux 下的 Landlock 与 seccomp 测试随默认 `cargo test` 运行）。
+## 测试、静态检查与资源受限构建脚本
 
-在内存有限的 Linux 开发机上，用 [`scripts/cargo-slot.sh`](../scripts/cargo-slot.sh) 代替直接运行 `cargo`，例如 `scripts/cargo-slot.sh test -j2 -- --test-threads=2`。脚本用文件锁保证整台机器同一时间只有一个 cargo 在运行，把它放进上限 6 GB、不使用 swap 的 systemd scope（需要 `flock` 与用户级 systemd），以 `nice -n 10` 降低优先级，并在 cargo 退出后杀掉 scope 内遗留的测试 Daemon 进程，结束时打印本次运行的内存峰值。在 macOS 上使用 [`scripts/cargo-slot-macos.sh`](../scripts/cargo-slot-macos.sh)（通过 `flock` 与 `nice -n 10` 在多个 worktree 间串行化 `cargo` 调用，并行度由 Cargo 自行决定，不适用 Linux 的 systemd scope 与 `-j2` 限制）。开发构建只保留行号调试信息以控制 `target/` 体积，并通过 `sccache`（需要已安装，端口默认 4227）在多个 worktree 之间共享编译好的依赖；设置 `RUSTC_WRAPPER=` 为空可以关闭 sccache。只编 `--lib` 跑单测前，先用 `scripts/cargo-slot.sh build -j2` 编出 `target/debug/praxis`，否则沙盒启动器找不到二进制，依赖程序副作用的用例会一直挂起。
+完整 CI 检查与 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 一致：
 
-长会话恢复与上下文预算基准测试位于 [`benches/session_resume.rs`](../benches/session_resume.rs)，通过构造 512 轮历史的 SQLite 会话测量 `Session::resume` 与 `Session::context_stats` 耗时：
+```bash
+# 1. 格式、Python SDK 单测与 Clippy
+cargo fmt --all -- --check
+python3 -m unittest discover -s tests/python
+cargo clippy --locked -p praxis -p 'praxis-*' --all-targets -- -D warnings
+
+# 2. 四组特性与核心 crate 编译矩阵检查
+cargo check --locked -p praxis --no-default-features
+cargo check --locked -p praxis --no-default-features --features local
+cargo check --locked -p praxis --no-default-features --features web
+cargo check --locked -p praxis-client -p praxis-core -p praxis-protocol
+
+# 3. 全量第一方 Rust 测试（含集成测试，需允许本地 127.0.0.1 监听、子进程与 bun）
+cargo test --locked -p praxis -p 'praxis-*'
+```
+
+- macOS 上另设 `macos-sandbox` 任务运行 `cargo test --locked --test sandbox` 校验 Seatbelt 沙箱行为；Linux 下的 Landlock 与 seccomp 测试随默认 `cargo test` 运行。
+- 单独验证纯回合状态机逻辑可运行 `cargo test --locked -p praxis-core`。
+
+### macOS 与 Linux 的 `cargo-slot` 包装脚本
+
+- **macOS**：使用 [`scripts/cargo-slot-macos.sh`](../scripts/cargo-slot-macos.sh)，通过 `flock` 与 `nice -n 10` 在多个 worktree 间串行化 Cargo 调用，同一时间只跑 1 个 Cargo，编译并行度由 Cargo 自行决定。
+- **Linux（低内存开发机）**：使用 [`scripts/cargo-slot.sh`](../scripts/cargo-slot.sh) 并加 `-j2`（测试加 `-- --test-threads=2`），例如 `scripts/cargo-slot.sh test -j2 -- --test-threads=2`。脚本在单一槽位内启动 6 GB 内存上限、禁用 swap 的 systemd scope，退出时清理遗留测试 Daemon 并打印内存峰值。
+- **新 worktree 跑单测前先编二进制**：仅编 `--lib` 跑单测前，先编出 `target/debug/praxis`（Linux：`scripts/cargo-slot.sh build -j2`；macOS：`scripts/cargo-slot-macos.sh build`），否则 `praxis sandbox` 启动器找不到二进制会退回测试二进制，导致依赖程序副作用的用例挂起。
+- 开发 profile 仅保留行号调试信息（`debug = "line-tables-only"`）以控制 `target/` 体积；如安装了 `sccache` 可在多 worktree 间共享编译缓存，设 `RUSTC_WRAPPER=` 可临时关闭。
+
+### 基准测试
+
+长会话恢复与上下文预算基准测试位于 [`benches/session_resume.rs`](../benches/session_resume.rs)，通过构造 512 轮历史的 SQLite 会话测量 `Session::resume` 与 `Session::context_stats`：
 
 ```bash
 cargo bench --bench session_resume
 ```
 
-## 代码结构
+## 代码结构（Cargo Workspace）
 
-从 [`src/main.rs`](../src/main.rs) 进入 CLI。根包 `praxis` 组装终端和后台服务，`crates/praxis-daemon/build.rs` 为客户端和后台服务生成共同的构建标识。`local` 启用本地执行，`web` 启用 Web 网关。只改终端渲染时，Cargo 可以复用后台服务的编译结果。
+根清单 [`Cargo.toml`](../Cargo.toml) 声明工作区成员 `relay` 与 `crates/praxis-*`。CLI 入口位于 [`src/main.rs`](../src/main.rs)，由根包 `praxis` 按 `local` / `web` 特性组装终端与后台服务；[`crates/praxis-daemon/build.rs`](../crates/praxis-daemon/build.rs) 生成客户端与 Daemon 共用的构建标识。
 
-下表中的库位于 [`crates/`](../crates)。独立中继服务位于 [`relay/`](../relay)。
-
-| 库 | 代码职责 |
-| --- | --- |
-| `praxis-protocol` | RPC 值、方法、版本和可选的 Schema 生成 |
-| `praxis-client` | 客户端传输、订阅和重连 |
-| `praxis-core` | 回合推进、工具调用排序、去重与中断恢复 |
-| `praxis-context` | 输入预算、检查点与上下文统计 |
-| `praxis-provider` | 模型请求、历史投影、配额与冷却 |
-| `praxis-acp-backend` | 外部 ACP 客户端、文件和终端回调 |
-| `praxis-runtime` | 持久化解释器内核 |
-| `praxis-execution` | 取消、沙箱、PTY 和端口转发 |
-| `praxis-tools` | 技能、Hook、MCP 客户端、网页抓取 |
-| `praxis-workspace` | Git worktree、文件快照和撤销恢复 |
-| `praxis-store` | SQLite 连接、[迁移](../migrations)、事件、投递和查询 |
-| `praxis-schedule` | 时间表达式解析、首次与后续触发时间 |
-| `praxis-config` | 配置、模型目录、账户与权限选项 |
-| `praxis-policy` | 身份、Owner 与远程授权规则 |
-| `praxis-logging` | 结构化日志、轮转、过滤与脱敏 |
-| `praxis-daemon` | 会话和队列、RPC 分发、宿主工具、存储及模型适配、跨机投递 |
-| `praxis-tui` | 终端交互、渲染和会话状态 |
-| `praxis-web` | 静态资源、WebSocket、登录和网关路由 |
-
-要检查纯回合行为，可以单独运行 `cargo test --locked -p praxis-core`。要追踪工具执行，从 `crates/praxis-daemon/src/agent.rs` 进入 `praxis_core::turn::Turn`，再回到宿主的 `runtime.rs` 调用解释器。Python SDK 和内置技能分别在 `src/python/` 和 `src/skills/`。改动协议后，先构建根包，再到 `web/` 运行 `PRAXIS_BIN=../target/debug/praxis bun run gen:types`。
-
-### 协议与运行时扩展入口
-
-| 扩展接口 | 使用入口 | 规范文档 |
+| 包 | 路径 | 职责 |
 | --- | --- | --- |
-| Bash 宿主接口 | 回合内运行 `praxis host --help`，如 `praxis host history read --after 12` | [核心设计](design/core.md) |
-| 内嵌 Python `praxis` 库 | Python 解释器自动将 [`src/python/praxis/__init__.py`](../src/python/praxis/__init__.py) 注入 `sys.path` 并预导入 | [Python 库设计](design/python.md) |
-| Daemon JSON-RPC Schema | 运行 `praxis daemon schema` 输出全部方法、参数与通知类型的 JSON Schema | [RPC 规范](design/rpc.md) |
+| `praxis` | [`src/`](../src) | 根二进制、CLI 参数解析、进程组装与特性路由 |
+| `praxis-protocol` | [`crates/praxis-protocol`](../crates/praxis-protocol) | JSON-RPC 值类型、方法定义、协议版本与可选 Schema 生成 |
+| `praxis-client` | [`crates/praxis-client`](../crates/praxis-client) | 客户端传输、重连、订阅与协议握手 |
+| `praxis-core` | [`crates/praxis-core`](../crates/praxis-core) | 纯回合推进、工具调用排序、去重与中断恢复 |
+| `praxis-context` | [`crates/praxis-context`](../crates/praxis-context) | 上下文输入预算、检查点与统计 |
+| `praxis-provider` | [`crates/praxis-provider`](../crates/praxis-provider) | 原生模型请求、历史投影、重试、冷却与配额缓存 |
+| `praxis-acp-backend` | [`crates/praxis-acp-backend`](../crates/praxis-acp-backend) | 外部 ACP 客户端会话、文件与终端回调 |
+| `praxis-runtime` | [`crates/praxis-runtime`](../crates/praxis-runtime) | 持久化 Bash/Python 解释器内核 |
+| `praxis-execution` | [`crates/praxis-execution`](../crates/praxis-execution) | 取消信号、OS 沙箱、PTY 终端与端口转发 |
+| `praxis-tools` | [`crates/praxis-tools`](../crates/praxis-tools) | 技能、钩子、MCP 客户端、网页抓取与搜索 |
+| `praxis-workspace` | [`crates/praxis-workspace`](../crates/praxis-workspace) | Git 操作、worktree、文件快照与撤销恢复 |
+| `praxis-store` | [`crates/praxis-store`](../crates/praxis-store) | SQLite 连接、[迁移](../migrations)（`001`–`033`，v35）、事件、投递与检索 |
+| `praxis-schedule` | [`crates/praxis-schedule`](../crates/praxis-schedule) | 时间表达式解析与触发时间计算 |
+| `praxis-config` | [`crates/praxis-config`](../crates/praxis-config) | 配置解析、模型目录、元数据缓存、账户认证与权限选项 |
+| `praxis-policy` | [`crates/praxis-policy`](../crates/praxis-policy) | 传输主体（`Principal`）、Owner 帧净化与远程 Bridge 授权规则 |
+| `praxis-logging` | [`crates/praxis-logging`](../crates/praxis-logging) | 结构化日志、轮转、过滤与敏感信息脱敏 |
+| `praxis-daemon` | [`crates/praxis-daemon`](../crates/praxis-daemon) | 会话与收件箱协调、RPC 服务与处理、宿主工具、Relay 连接器、跨机投递 |
+| `praxis-tui` | [`crates/praxis-tui`](../crates/praxis-tui) | 终端状态机、渲染、主题、图表与快照测试 |
+| `praxis-web` | [`crates/praxis-web`](../crates/praxis-web) | 嵌入静态资源、WebSocket 代理、认证、媒体与端口反代 |
+| `praxis-relay` | [`relay/`](../relay) | 独立部署的 Relay v2 密文中继服务，不依赖主机业务 crate |
 
-## 交叉编译与打包
+仓库其余主要目录：
 
-在 Ubuntu 上交叉编译静态链接的 `linux-x86_64` 与 `linux-aarch64` 归档（`*-unknown-linux-musl`）需安装 `Zig`（[`.github/workflows/release.yml`](../.github/workflows/release.yml) 固定版本为 `0.17.1`）与 `cargo-zigbuild`（`0.25.0`），并复用 [`.cargo/config.toml`](../.cargo/config.toml) 中的 `zig-linux` 别名：
+- [`src/python/praxis/__init__.py`](../src/python/praxis/__init__.py)：内嵌异步 Python SDK（单测位于 [`tests/python/`](../tests/python)）。
+- [`src/skills/builtin/`](../src/skills/builtin)：10 个随二进制发布的内置技能。
+- [`web/`](../web)：嵌入式 Web 工作台与 Hosted Web 前端源码。
+- [`desktop/`](../desktop)：Electron 桌面客户端与连接中心源码。
+
+### 扩展接口与架构记录
+
+| 入口 | 用途 | 规范与记录 |
+| --- | --- | --- |
+| Bash 宿主接口 | 回合内执行 `praxis host --help` | [核心设计](design/core.md#哪些能力仍然需要宿主) |
+| 内嵌 Python `praxis` 库 | 解释器自动注入 `sys.path` 并预导入 | [Python 库设计](design/python.md) |
+| Daemon JSON-RPC Schema | `praxis daemon schema` 导出完整接口契约 | [RPC 规范](design/rpc.md) |
+| 全系统重构主计划（历史架构依据） | Workspace 拆分原则、调用链分析与验收反例 | [2026-12-26-workspace.md](plans/2026-12-26-workspace.md) |
+
+## 交叉编译与发布打包
+
+在 Ubuntu 上交叉编译静态链接的 `linux-x86_64` 与 `linux-aarch64` 归档（`*-unknown-linux-musl`）需安装 `Zig`（[`.github/workflows/release.yml`](../.github/workflows/release.yml) 固定版本 `0.17.1`）与 `cargo-zigbuild`（`0.25.0`），并复用 [`.cargo/config.toml`](../.cargo/config.toml) 中的 `zig-linux` 别名：
 
 ```bash
 cargo install cargo-zigbuild --version 0.25.0 --locked
@@ -119,7 +169,7 @@ cargo zig-linux
 ./scripts/package-release.sh aarch64-unknown-linux-musl
 ```
 
-在 macOS 上交叉编译并打包两个 Apple Silicon 与 Intel 架构归档：
+在 macOS 上交叉编译并打包 Apple Silicon 与 Intel 归档：
 
 ```bash
 rustup target add x86_64-apple-darwin aarch64-apple-darwin
@@ -130,4 +180,4 @@ cargo zigbuild --release --locked \
 ./scripts/package-release.sh aarch64-apple-darwin
 ```
 
-[`scripts/package-release.sh`](../scripts/package-release.sh) 将 `target/<triple>/release/praxis`（省略参数时取 `target/release/praxis`）、`LICENSE` 与 `README.md` 打包为 `praxis-<version>-<os>-<arch>.tar.gz`；传入 `--remote` 时将 `--no-default-features --features web` 构建的二进制打包为 `praxis-remote-<version>-<os>-<arch>.tar.gz`（Windows 下生成含 `praxis-remote.exe` 的 `.zip`）。标签格式 `v*` 推送或工作流手动触发时，由 `.github/workflows/release.yml` 统一构建四种 Unix 架构的完整版与瘦客户端归档以及 `x86_64-pc-windows-msvc` 的 `praxis-remote` 归档并生成 `SHA256SUMS` 发布到 GitHub Releases。每个架构的完整版与瘦客户端分在并行的 job 中构建，并用 `Swatinem/rust-cache` 缓存依赖；标签运行读不到其他标签保存的缓存，只能读默认分支的缓存，所以 `master` 推送时同一套构建也会运行（只构建、不发布）来保存缓存。随后 `homebrew` 任务用 [`scripts/homebrew-cask.sh`](../scripts/homebrew-cask.sh) 与 [`scripts/scoop-manifest.sh`](../scripts/scoop-manifest.sh) 按 `SHA256SUMS` 生成 `Casks/praxis.rb`、`Casks/praxis-remote.rb` 与 `bucket/praxis-remote.json`，推送到 [nerdneilsfield/homebrew-apps](https://github.com/nerdneilsfield/homebrew-apps)；推送使用仓库 secret `TAP_GITHUB_TOKEN`。
+[`scripts/package-release.sh`](../scripts/package-release.sh) 打包完整版 `praxis-<version>-<os>-<arch>.tar.gz`；传入 `--remote` 时打包 `--no-default-features --features web` 产物为 `praxis-remote-<version>-<os>-<arch>.tar.gz`（Windows 为 `.zip`）。推送 `v*` 标签或手动触发 `.github/workflows/release.yml` 时，工作流会统一构建各平台归档与 `SHA256SUMS` 发布至 GitHub Releases，并由 [`scripts/homebrew-cask.sh`](../scripts/homebrew-cask.sh) 与 [`scripts/scoop-manifest.sh`](../scripts/scoop-manifest.sh) 自动更新 [nerdneilsfield/homebrew-apps](https://github.com/nerdneilsfield/homebrew-apps)。Relay 与 Hosted Web 容器镜像由独立工作流按 `relay-v*` / `web-v*` 标签发布，见[配对、Relay 与多主机部署](relay.md#本地构建与发布容器镜像)。

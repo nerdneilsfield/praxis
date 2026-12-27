@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 612" width="1080" height="612" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">本人连接与 Bot 跨主机委派</title>
+  <desc id="desc">本人通过已配对浏览器，经 Relay 与目标主机连接器建立 Owner 连接。Bot 通过独立的定向授权向目标 Chat 发起操作，目标主机检查权限并返回回执。接手时使用本人在目标主机的连接。</desc>
+  <defs>
+    <marker id="teal" viewBox="0 0 10 10" refX="9" refY="5" orient="auto" markerWidth="7" markerHeight="7"><path d="M0 0 10 5 0 10Z" fill="#25675e"/></marker>
+    <marker id="rust" viewBox="0 0 10 10" refX="9" refY="5" orient="auto" markerWidth="7" markerHeight="7"><path d="M0 0 10 5 0 10Z" fill="#96502d"/></marker>
+    <style>
+      text{font-family:system-ui,'PingFang SC','Microsoft YaHei',sans-serif;fill:#203337;font-size:21px}
+      .h{font-size:32px;font-weight:700}.label{font-size:24px;font-weight:650}.note{font-size:19px;fill:#49595a}
+      .device{fill:#155e55}.bot{fill:#884322}.access{stroke:#25675e;marker-end:url(#teal)}.command{stroke:#96502d;marker-end:url(#rust)}
+      path.access,path.command{fill:none;stroke-width:2.5}
+    </style>
+  </defs>
+  <rect width="1080" height="612" rx="20" fill="#faf9f5"/>
+  <text x="40" y="56" class="h">谁在操作目标主机？</text>
+  <text x="40" y="109" class="label device">本人访问 · 设备配对</text>
+  <g text-anchor="middle">
+    <rect x="40" y="137" width="270" height="102" rx="12" fill="#e0f0ea"/>
+    <text x="175" y="178" class="label">已配对浏览器</text>
+    <text x="175" y="212" class="note">使用本机设备凭证</text>
+    <path d="M320 188H395" class="access"/>
+    <rect x="406" y="137" width="268" height="102" rx="12" fill="#e9edeb"/>
+    <text x="540" y="178" class="label">Relay</text>
+    <text x="540" y="212" class="note">转发加密消息</text>
+    <path d="M684 188H759" class="access"/>
+    <rect x="770" y="137" width="270" height="102" rx="12" fill="#e0f0ea"/>
+    <text x="905" y="178" class="label">目标主机连接器</text>
+    <text x="905" y="212" class="note">验证设备，接入 Owner</text>
+  </g>
+  <text x="40" y="278">首次配对时在目标主机核对设备指纹。撤销设备授权会断开对应连接。</text>
+  <path d="M40 311H1040" stroke="#d4d9d5"/>
+  <text x="40" y="359" class="label bot">Bot 委派 · 按目标授权</text>
+  <g text-anchor="middle">
+    <rect x="40" y="384" width="270" height="105" rx="12" fill="#f9ece3"/>
+    <text x="175" y="426" class="label">来源主机的 Bot</text>
+    <text x="175" y="461" class="note">指定目标和投递编号</text>
+    <path d="M320 436H395" class="command"/>
+    <rect x="406" y="384" width="268" height="105" rx="12" fill="#f9ece3"/>
+    <text x="540" y="426" class="label">目标主机</text>
+    <text x="540" y="461" class="note">核对 Bot、目标及权限</text>
+    <path d="M684 436H759" class="command"/>
+    <rect x="770" y="384" width="270" height="105" rx="12" fill="#f9ece3"/>
+    <text x="905" y="426" class="label">目标 Chat</text>
+    <text x="905" y="461" class="note">接收获准的操作</text>
+    <path d="M540 498V534H175V498" class="command" stroke-dasharray="7 5"/>
+    <text x="358" y="524" class="note bot">投递回执</text>
+  </g>
+  <text x="40" y="582">本人接手需要目标主机上的个人连接。Bot 的委派授权不授予 Owner 权限。</text>
+</svg>

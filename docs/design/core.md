@@ -95,7 +95,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 网页抓取由宿主直接发出 HTTP 请求：只发 GET，跟随重定向，30 秒超时，只接受 http 和 https。请求不经过解释器所在的进程，所以不受解释器的网络限制。正文最多读取 `[execution].result_bytes` 的 256 倍（默认 4 MiB），余下部分丢弃；`Content-Type` 不是文本类（`text/*`、JSON、XML、JavaScript、YAML）时返回 `invalid`，不做有损解码。HTML 用 htmd 转成 Markdown，正文写入产物存储；返回值里的 `text` 只带前 `[execution].result_bytes` 字节，完整内容用 `output lines <outputId>` 读取，页面被截断或被丢弃时 `truncated` 为真。
 
-宿主所有网页请求共用统一的 HTTP 请求头画像（`src/web.rs::apply_profile`）：`User-Agent` 默认为 `Mozilla/5.0 (compatible; Praxis/<version>)`，可在 `[web].user_agent` 中覆盖；`Accept` 按请求类型选用 `PAGE_ACCEPT`（HTML/文档抓取）或 `API_ACCEPT`（JSON/文本搜索后端）；`Accept-Language` 默认为 `en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7`。接口不接受模型传入自定义 HTTP 请求头。
+宿主所有网页请求共用统一的 HTTP 请求头画像（`crates/praxis-tools/src/web.rs`）：`User-Agent` 默认为 `Mozilla/5.0 (compatible; Praxis/<version>)`，可在 `[web].user_agent` 中覆盖；`Accept` 按请求类型选用 `PAGE_ACCEPT`（HTML/文档抓取）或 `API_ACCEPT`（JSON/文本搜索后端）；`Accept-Language` 默认为 `en-US,en;q=0.9,zh-CN;q=0.8,zh;q=0.7`。接口不接受模型传入自定义 HTTP 请求头。
 
 统一网络搜索按 `RouteKey`（provider、endpoint、API、model、auth kind）缓存能力，而非只按模型名。`[web].mode` 取 `auto | hosted | mcp | praxis | off`（默认 `auto`）：兼容 Responses 协议且能力未被标为 `Unsupported` 时声明 Provider Hosted `web_search`（失败即按该 route 缓存 `Unsupported`，不在同一请求内静默替换工具集重放），Provider 执行的调用标记 `provider_executed=true` 且不进入本地 runtime；其余情况通过宿主 `web.search` 按 MCP/Magpie -> Praxis 配置后端（`serper`、`tavily`、`brave`、`github` 或自定义 HTTP endpoint，含 SearXNG）执行，密钥经 `web.api_key_env` 读取并受 `env_references` 保护。MCP 工具发现（`discover_mcp_tool`）同时支持直连工具（如 `web_search`、`search_web`、`crw_search`、`firecrawl_search`、`crw_scrape`、`firecrawl_scrape`、`crw_map`、`firecrawl_map`、`crw_crawl`、`firecrawl_crawl` 及对应状态查询工具）以及经 `call_tool` 网关暴露的嵌套工具（如 Magpie，从 schema 的 `const`/`enum`/`oneOf`/`anyOf`/`properties` 或 description 解析目标工具名与 `name_param`/`args_param`）。`parse_search_results` 统一归一化 MCP `CallToolResult`、Serper、Tavily、Brave、Firecrawl/CRW、SearXNG 与 GitHub（`html_url`/`full_name`/`description`）的返回结构。`web.mode="off"` 拒绝 `backend` 覆盖。结构化结果与引用持久化为 `web_search_started`、`web_search_call`、`web_search_result`、`web_search_finished` 与 `web_search_failed`。
 
@@ -115,7 +115,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 有效权限（sandbox 模式加 `approval`）按以下顺序计算：plan 模式强制 `read-only` 并禁用越权（`approval = "never"`）；否则会话若通过 `ControlOp::SetPermissions` 设置了 `sandbox_changed` 事件就用它的 `mode` 与 `approval`，以及可选覆盖的 `network`、`gpu` 与 `writable_roots`（未传则沿用配置里的 `[sandbox]`）；否则全部使用配置里的 `[sandbox]`。策略变化后（配置 reload、plan 模式切换或会话设置变化），下一次执行重建解释器，结果带 `stateReset`。fork 复制 `sandbox_changed`，派生子会话继承父会话的设置。用户设置 sandbox 后，下一次模型请求末尾追加一条说明当前有效模式的 note。带 `origin` 的远程渠道需要 `control` 权限才能调用 `SetPermissions`，本地 `--remote` 客户端与终端一样可以设置；模型自身通过 `session.control` / `session/peerControl` 也无法修改任何会话的 sandbox。自主模式在有效 `sandbox = off` 时同样允许开启。
 
-宿主不在自身进程里施加限制，而是经隐藏子命令 `praxis sandbox [--mode M] [--network] [--unix-sockets] [--gpu] [--writable PATH]... -- 程序` 启动解释器：子命令先限制自己，再 `exec` 目标程序，此后程序派生的所有子进程都继承同一限制。Linux 用 Landlock 限制写入（读取不受限），未启用 `--unix-sockets` 时用 seccomp 限制 Unix socket 和 io_uring，禁网时也限制其他协议族；`socketpair` 不受影响，宿主通道依赖它。macOS 调用 `/usr/bin/sandbox-exec`，Seatbelt 规则改编自 OpenAI Codex（Apache-2.0，见 `src/sandbox/*.sbpl`）。内核不支持 Landlock 时，解释器拒绝启动并提示可以把 `mode` 设为 `"off"`，不静默降级。这个子命令也可以直接在终端里用来检查策略，例如 `praxis sandbox -- sh -c 'touch ~/x'` 会失败。
+宿主不在自身进程里施加限制，而是经隐藏子命令 `praxis sandbox [--mode M] [--network] [--unix-sockets] [--gpu] [--writable PATH]... -- 程序` 启动解释器：子命令先限制自己，再 `exec` 目标程序，此后程序派生的所有子进程都继承同一限制。Linux 用 Landlock 限制写入（读取不受限），未启用 `--unix-sockets` 时用 seccomp 限制 Unix socket 和 io_uring，禁网时也限制其他协议族；`socketpair` 不受影响，宿主通道依赖它。macOS 调用 `/usr/bin/sandbox-exec`，Seatbelt 规则改编自 OpenAI Codex（Apache-2.0，见 `crates/praxis-execution/src/sandbox/`）。内核不支持 Landlock 时，解释器拒绝启动并提示可以把 `mode` 设为 `"off"`，不静默降级。这个子命令也可以直接在终端里用来检查策略，例如 `praxis sandbox -- sh -c 'touch ~/x'` 会失败。
 
 `auto` 在开启网络时允许访问 Unix socket，支持连接本机 Daemon 和开发工具。低权限和只读模式仍限制 Unix socket。能连接 `daemon.sock` 的程序可调用 `decision/answer`，自行批准正在等待用户确认的命令。
 
@@ -189,9 +189,15 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 ### 折叠、压缩与用户原话
 
-用户通过 TUI 的 `/fold [seq]` 或 CLI 的 `praxis session <ID> fold`、模型通过 `praxis host session fold --through SEQ` 将指定序号及之前的工具结果换成紧凑引用；展开使用 `/unfold`、`praxis session <ID> unfold` 或 `praxis host session unfold`。折叠替换工作视图中的工具输出，第一次替换的位置也可能成为下一次前缀缓存失效的位置。`session context` 分开列出稳定前缀、对话和工具输出占用，并列出占用较大的结果及 `seq`，方便用户与模型据此选择折叠范围。用量统计来自正常请求，折叠本身没有模型调用。
+本地预算不把工具调用的 `thought_signatures` 当作可见文本计数。历史与后续请求仍保留供应商需要的签名。正常回合的 `model_usage` 记录模型标识、上下文版本与发送时估算，用于会话重开后的校准。折叠或压缩改变上下文版本，更换模型会改变可用的测量基准。压缩请求本身的用量计入累计统计，不会替代下一次正常请求的输入测量。
 
-模型调用 `praxis.context.compact(instructions=None)`（或 `praxis host session compact [--instructions TEXT]`）时，程序运行中不能改写上下文，Core 只写入 `context_compact_requested`，在同一回合下一次模型请求前执行压缩：回合之前已结算的回合换成摘要，当前回合原样保留，`instructions` 附在交接请求末尾；同一边界前多次调用以最后一次为准。模型也可调用只读 `praxis.context.status()`（或 `praxis host session context-status`）查询窗口、估算/实测输入、自动阈值、剩余空间、配置最大输出、当前动态输出预算与上次压缩。此外，`[context].auto_compact` 按总上下文窗口计算主动压缩阈值 `context_window - max(round(context_window * auto_compact), min(16384, context_window / 4))`（默认 `0.1`，如 400K 窗口约 360K）；设为 `0` 时关闭主动阈值压缩，但 ContextOverflow 恢复仍有效。触发主动阈值前优先参考实测输入估算：同一模型且上下文 `epoch` 未变时，取 `measured_input + delta`（上次上游实测输入 tokens 加上新增估算差值），并与纯估算值取较大者；达到阈值后，Core 先调用 `fold_older_unfolded_outputs` 尝试折叠更早回合及当前回合最近一次模型输出之前的未折叠工具输出，仅当折叠后仍高于阈值时才执行摘要压缩。遇到上游上下文超长（`ContextOverflow` / HTTP 413）时执行三阶段恢复：第 1 阶段直接调用模型生成摘要；第 2 阶段先折叠全部未折叠工具输出再尝试模型摘要；第 3 阶段执行紧急本地摘要并关闭本回合后续主动压缩。`reserve_output_tokens` 兼容既有配置，语义是单次请求最大输出上限；支持 `max_tokens` 的 API 按 `min(configured_max_output, max(4096, context_window - input - headroom))` 动态收缩输出（其中使用估算输入或 `delta > 0` 时额外扣除 5% 输入估算安全余量 `input / 20`，compact 摘要请求独立封顶 32K），不支持 `max_tokens` 的 API（如 Codex Responses）保持原请求形状。模型返回空回复且未超主动阈值时按连续 3 次空回复上限追加提示重试；若此时已超过 `auto_compact_threshold`，仍先调用 `compact_or_fold_on_overflow` 压缩上下文后再重试。每次模型请求动态附加短 `context_status`（不写历史、不进 compact 输入、不伪造 `measured_input`）。压缩事件 `reason` 区分 `threshold`、`model_request`、`context_overflow`、`manual`，TUI 按原因显示不同文案。
+![当前上下文占用与整棵会话树累计用量关系图](../assets/session-lifecycle.svg)
+
+*Native 会话依据本会话最近有效的输入实测与新增估算判断是否触发压缩，ACP 上下文占用由外部后端单独报告；累计用量按请求记录并包含子代理。*
+
+用户通过 TUI 的 `/fold [seq]` 或 CLI 的 `praxis session <ID> fold`、模型通过 `praxis host session fold --through SEQ` 将指定序号及之前的工具结果换成紧凑引用；展开使用 `/unfold`、`praxis session <ID> unfold` 或 `praxis host session unfold`。`session context` 分开列出稳定前缀、对话和工具输出占用，并列出占用较大的结果及 `seq`，方便用户与模型据此选择折叠范围。用量统计来自正常请求，折叠本身没有模型调用。
+
+模型调用 `praxis.context.compact(instructions=None)`（或 `praxis host session compact [--instructions TEXT]`）时，程序运行中不能改写上下文，Core 只写入 `context_compact_requested`，在同一回合下一次模型请求前执行压缩：回合之前已结算的回合换成摘要，当前回合原样保留，`instructions` 附在交接请求末尾；同一边界前多次调用以最后一次为准。模型也可调用只读 `praxis.context.status()`（或 `praxis host session context-status`）查询窗口、估算/实测输入、自动阈值、剩余空间、配置最大输出、当前动态输出预算与上次压缩。此外，`[context].auto_compact` 按总上下文窗口计算主动压缩阈值（`crates/praxis-context/src/budget.rs`）：预留空间取 `round(context_window * auto_compact)` 与最小保留下限 `min(16384, context_window / 4)` 中的较大值（默认 `0.1`，如 400K 窗口约 360K，小窗口按四分之一窗口封顶），输入达到 `context_window - 预留空间` 时触发；设为 `0` 时关闭主动阈值压缩，但 ContextOverflow 恢复仍有效。触发主动阈值前优先参考本会话实测输入：仅当同一模型且上下文 `epoch` 未变时，取 `measured_input + delta`（上次上游实测输入 tokens 加上新增估算差值），其中 `delta == 0` 视为实测、`delta > 0` 或基准失效视为估算；达到阈值后，Core 先调用 `fold_older_unfolded_outputs` 尝试折叠更早回合及当前回合最近一次模型输出之前的未折叠工具输出，仅当折叠后仍高于阈值时才执行摘要压缩。遇到上游上下文超长（`ContextOverflow` / HTTP 413）时执行三阶段恢复：第 1 阶段直接调用模型生成摘要；第 2 阶段先折叠全部未折叠工具输出再尝试模型摘要；第 3 阶段执行紧急本地摘要并关闭本回合后续主动压缩。`reserve_output_tokens` 兼容既有配置，语义是单次请求最大输出上限；支持 `max_tokens` 的 API 按 `min(configured_max_output, max(4096, context_window - input - headroom))` 动态收缩输出（其中使用估算输入或 `delta > 0` 时额外扣除 `input / 20` 即 5% 估算余量，收缩下限 `OUTPUT_MIN = 4096` 受已配置最大值约束，compact 摘要请求独立封顶 `SUMMARY_MAX_OUTPUT_TOKENS = 32768`），不支持 `max_tokens` 的 API（如 Codex Responses）保持原请求形状。模型返回空回复且未超主动阈值时按连续 3 次空回复上限追加提示重试；若此时已超过 `auto_compact_threshold`，仍先调用 `compact_or_fold_on_overflow` 压缩上下文后再重试。每次模型请求动态附加短 `context_status`（不写历史、不进 compact 输入、不伪造 `measured_input`）。压缩事件 `reason` 区分 `threshold`、`model_request`、`context_overflow`、`manual`，TUI 按原因显示不同文案。
 
 显式 `compact` 使用当时可见的工作视图，把交接请求附到历史末尾，保留最近完整回合，不会改写原始历史。若压缩响应因输出上限被截断、意外发出工具调用或仅返回空白内容，Core 把原因写回输入让模型继续重写，直到产出可用摘要。交接摘要保留已折叠部分的来源范围；新检查点生效后，摘要覆盖区内的旧折叠边界随旧窗口结束，最近保留的完整回合按原文恢复。例如折叠到 20，压缩覆盖 1–10、保留 11–20 时，新视图中 1–10 由摘要表示，11–20 恢复原始结果；后续展开只作用于新窗口，早期原文仍可按 `seq` 查询。
 
@@ -217,7 +223,7 @@ Responses（`openai-responses`）、Chat Completions（`openai-completions`）�
 
 执行还原时，每次读写与复查都通过 `lstat` 逐级检验父目录；在发出人工确认前以及用户确认之后，系统两次将磁盘现状与记录的 `after` 状态比对。只要任一路径的内容、权限或文件类型在回合结束后被外部改动，或如今已落入忽略列表与符号链接之下，整次撤销直接在写入前全部中止，避免静默覆盖用户的后续编辑或留下一半被还原的工作区。校验全部通过后，Praxis 通过同目录临时文件写入与原子重命名还原字节和权限位，并删除本回合新建文件，从不改动历史事件、产物日志或调用 `git reset`/`git checkout`。
 
-G2 变更对比与冲突预览（`src/undo.rs`，服务于 `session/diff` 与 `session/peerHistory` 的 `diff` 参数）按 `min(seq)` 排列回合，计算 `from_turn..=to_turn`（可选 `path` 过滤）的净变更：缺少 `workspace_changed` 的回合或快照侧与 `status`（`added`/`deleted`）不符的路径写入 `missing`（同时记录逐文件 `summaries` 并从净变更中剔除，避免把后续保留版本误当成被淘汰区间的起点），前后版本不连续处写入 `gaps`。随后在不改动磁盘的前提下复用撤销同一套 `conflicts` 检查（符号链接、硬链接、大小、忽略规则、状态目录与当前内容比对），返回 `turns`、`complete`、`missing`、`gaps`、`source: "unknown"`、`conflicts`、`can_revert`、`files`（字段为 `kind` 而非 `status`）与 `summaries`。仅当 `complete` 为真、`conflicts` 为空、单回合且未指定 `path`，同时该回合正是最近一个有完整快照的可撤销回合时，`can_revert` 才为真。
+G2 变更对比与冲突预览（`crates/praxis-daemon/src/undo.rs`，服务于 `session/diff` 与 `session/peerHistory` 的 `diff` 参数）按 `min(seq)` 排列回合，计算 `from_turn..=to_turn`（可选 `path` 过滤）的净变更：缺少 `workspace_changed` 的回合或快照侧与 `status`（`added`/`deleted`）不符的路径写入 `missing`（同时记录逐文件 `summaries` 并从净变更中剔除，避免把后续保留版本误当成被淘汰区间的起点），前后版本不连续处写入 `gaps`。随后在不改动磁盘的前提下复用撤销同一套 `conflicts` 检查（符号链接、硬链接、大小、忽略规则、状态目录与当前内容比对），返回 `turns`、`complete`、`missing`、`gaps`、`source: "unknown"`、`conflicts`、`can_revert`、`files`（字段为 `kind` 而非 `status`）与 `summaries`。仅当 `complete` 为真、`conflicts` 为空、单回合且未指定 `path`，同时该回合正是最近一个有完整快照的可撤销回合时，`can_revert` 才为真。
 
 ## 交付给其他模块的事实
 
@@ -254,7 +260,7 @@ G2 变更对比与冲突预览（`src/undo.rs`，服务于 `session/diff` 与 `s
 | `auto_stopped` | 生命周期 | `reason`（分叉时不复制） |
 | `quota_parked` | 生命周期 | `resume_at`、`reason`、`schedule_id`、`park_count`（限流停放并登记一次性 `quota-park` 定时唤醒） |
 | `mode_changed` | 生命周期 | `mode`（`build` 或 `plan`） |
-| `sandbox_changed` | 生命周期 | `mode`（`workspace-write`、`read-only` 或 `off`）、`approval`（`on-request` 或 `never`），可选 `network`、`gpu`、`writable_roots`；plan 模式强制 `read-only` 与 `approval = never` |
+| `sandbox_changed` | 生命周期 | `mode`（`workspace-write`、`read-only` 或 `off`）、`approval`（`auto`、`on-request` 或 `never`），可选 `network`、`gpu`、`writable_roots`；plan 模式强制 `read-only` 与 `approval = never` |
 | `process_started` | 生命周期 | `id`（产物编号）、`command`、`started_at`（Unix 毫秒时间戳）；`process.start` 启动后台进程时写入（分叉时不复制） |
 | `process_exited` | 生命周期 | `id`、`exitCode`（整数或 `null`）、`ended_at`（Unix 毫秒时间戳），可选 `unknown`（崩溃恢复补写为 `true`）；后台进程退出、被停止或回合结束清理时写入（分叉时不复制） |
 | `job_started` | 生命周期 | `id`、`name`、`command`、`cwd`、`pid`、`outputId`、`wake`、`started_at`；`jobs.start` 启动跨回合持久作业时写入（分叉时不复制） |
@@ -286,9 +292,9 @@ G2 变更对比与冲突预览（`src/undo.rs`，服务于 `session/diff` 与 `s
 | `workspace_snapshot_unavailable` | 撤销异常 | `error` |
 | `hook_output` | 钩子 | `event`、`text`；回合结束时钩子的输出，或没有模型读取的钩子输出，只展示给用户 |
 
-### 状态库结构（v25）
+### 状态库结构（v35）
 
-`history::connect` 将 `history.db` 经 `migrations/001.sql`–`023.sql` 迁移至 `PRAGMA user_version = 25`，并在连接期幂等补齐运行期扩展列（如 `watches.inject`）。近期迁移 `migrations/012.sql`–`023.sql` 对应的表与列变更如下：
+`history::connect` 将 `history.db` 经 `migrations/001.sql`–`033.sql` 迁移至 `PRAGMA user_version = 35`，并在连接期幂等补齐运行期扩展列（如 `watches.inject`）。近期迁移 `migrations/012.sql`–`033.sql` 对应的表与列变更如下：
 
 | 版本 | 迁移文件 | 变更 |
 | --- | --- | --- |
@@ -304,8 +310,18 @@ G2 变更对比与冲突预览（`src/undo.rs`，服务于 `session/diff` 与 `s
 | 23 | `021.sql` | `sessions` 新增 `backend`（默认 `'native'`）、`backend_profile` 与 `acp_session_id` 列；`history::connect` 另经 `ensure_watches_inject_column` 在运行期按需为 `watches` 幂等补齐 `inject` 列（`INTEGER NOT NULL DEFAULT 0`） |
 | 24 | `022.sql` | `sessions` 新增 `archived_at` 列（可空 Unix 秒时间戳），用于会话归档并在默认 `sessions/list` 中隐藏 |
 | 25 | `023.sql` | 新增全局多智能体论坛表 `forum_posts` 与 `forum_replies`（含 `parent_reply_id` 级联删除及 `idx_forum_posts_updated`、`idx_forum_posts_category`、`idx_forum_replies_post` 索引） |
+| 26 | `024.sql` | 新增 Route A 持久记忆表 `memories`、`memories_fts` 与设置表 |
+| 27 | `025.sql` | 新增 `workspace_redo` 表保存可重做工作区状态 |
+| 28 | `026.sql` | `sessions` 新增 `bot_instructions` 列（非 `NULL` 标识 Bot 会话） |
+| 29 | `027.sql` | `sessions` 新增 `workspace_bot` 列区分工作区 Bot 与全局 Bot |
+| 30 | `028.sql` | 新增 `decision_receipt` 唯一索引与 `decision_request` 索引，固化待决定事项的终态回执 |
+| 31 | `029.sql` | 新增文件恢复状态表，支持识别和恢复中断的工作区文件还原 |
+| 32 | `030.sql` | 新增跨机 Bot 投递密钥与账本表：`delivery_keys`、`delivery_grants`、`delivery_targets`、`delivery_outbox`、`delivery_inbox` |
+| 33 | `031.sql` | `schedules` 新增 `purpose`（分离 `'user'` 计划与 `'quota-park'` 系统恢复唤醒）、`version` 与 `claimed_at` |
+| 34 | `032.sql` | `delivery_*` 表新增 `target_version` 列，校验跨机目标版本一致性 |
+| 35 | `033.sql` | `delivery_grants` / `delivery_targets` / `delivery_outbox` 新增 `scopes`、`parent_grant`、`op` 与 `parent_id`，支持跨机引导、停止、审阅与子授权级联撤销 |
 
-`src/forum.rs` 提供跨会话、跨工作区共享的全局论坛存储层：支持 `open` / `resolved` / `archived` 状态流转、置顶、分类与标签过滤、关键词检索、唯一短前缀 ID 解析及楼层引用回复（`parent_reply_id`），作者类型区分 `user`、`agent` 与 `system`。`src/history/recap.rs` 提供只读视图 `recap`（目标、Todo、各关键事件最新一条与最近活动时间）与 `compactions`（按 `seq < before` 取最近 `limit` 条 `context_compact`、`compact_failed`、`compact_skipped` 并按正序返回，`limit` 限 `1..=100`）；`src/history/search.rs` 基于 `events_fts`（`unicode61 remove_diacritics 2` + `tokenize_for_fts`）在 `user_message`（`question`）、`turn_finished`（`answer`）、`agent_report`（`report`）、`turn_failed` 与 `execution_finished` 错误前 512 字符（`error`）上做全文检索，支持多词/短语/`-exclude`/行内过滤、BM25 相关性排序（`relevance`）与时间倒序（`recent`）及命中片段高亮，排除 `compact-*`，且不触发对端完成确认。
+`crates/praxis-daemon/src/forum.rs` 提供跨会话、跨工作区共享的全局论坛存储层：支持 `open` / `resolved` / `archived` 状态流转、置顶、分类与标签过滤、关键词检索、唯一短前缀 ID 解析及楼层引用回复（`parent_reply_id`），作者类型区分 `user`、`agent` 与 `system`。`crates/praxis-daemon/src/history/recap.rs` 提供只读视图 `recap`（目标、Todo、各关键事件最新一条与最近活动时间）与 `compactions`（按 `seq < before` 取最近 `limit` 条 `context_compact`、`compact_failed`、`compact_skipped` 并按正序返回，`limit` 限 `1..=100`）；`crates/praxis-store/src/store/` 与 `crates/praxis-daemon/src/history.rs` 基于 `events_fts`（`unicode61 remove_diacritics 2` + `tokenize_for_fts`）在 `user_message`（`question`）、`turn_finished`（`answer`）、`agent_report`（`report`）、`turn_failed` 与 `execution_finished` 错误前 512 字符（`error`）上做全文检索，支持多词/短语/`-exclude`/行内过滤、BM25 相关性排序（`relevance`）与时间倒序（`recent`）及命中片段高亮，排除 `compact-*`，且不触发对端完成确认。
 
 ### 标识约定
 

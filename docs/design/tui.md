@@ -22,11 +22,11 @@ inline 模式（`[tui] fullscreen = false`）把已闭合的记录写进终端�
 
 inline 模式工作在终端主屏幕下，按顺序将已闭合的记录写入终端回滚区，退出 TUI 后完整记录仍留在终端上方。屏幕底部保留一块高度动态变化的区域（自上而下依次为标签栏、当前实时输出/运行区、内联弹窗、可选动态行、状态行、输入框与提示行），每次绘制只重算底部区域，帧耗时不随历史会话变长而增加。
 
-因为 `ratatui` 内建的 `Viewport::Inline` 在创建时高度固定且仅支持在该固定视口内调用 `insert_before`，而 Praxis 底部区高度随多行草稿、待交付队列和补全/确认弹窗实时变化，因此 [`Term`](../../src/tui/term.rs) 自行维护底部区域边界并在上方直接输出已完成行，仅借用 `ratatui` 的 `Buffer` 差分与 `CrosstermBackend` 完成高效局域重绘。
+因为 `ratatui` 内建的 `Viewport::Inline` 在创建时高度固定且仅支持在该固定视口内调用 `insert_before`，而 Praxis 底部区高度随多行草稿、待交付队列和补全/确认弹窗实时变化，因此 [`Term`](../../crates/praxis-tui/src/term.rs) 自行维护底部区域边界并在上方直接输出已完成行，仅借用 `ratatui` 的 `Buffer` 差分与 `CrosstermBackend` 完成高效局域重绘。
 
 inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区里已经写出的旧折行不会自动重排，TUI 会以内存中的记录列表为唯一数据源清空并按新宽度重写，正在进行的流式文本则待该段结束后补齐重排；仅改变终端高度时不重排回滚区。`praxis chat`（`WorkerConfig.quick = true` 且 inline）是例外：为保留进入会话前的用户终端历史与已输出的答案，`Ctrl+O` 切换详情档位、窗口 resize、切换标签页与退出看板均不调用 `Term::clear_all`（不发 `CSI 2J` / `CSI 3J`），也不重置 `tab.printed`，仅清重画 Praxis 自身占用的底部区域；因此 `Ctrl+O` 仅影响后续新输出和底部实时区，宽度变化不重排已写入回滚区的旧行（需要按当前宽度查看完整展开记录时使用 `Ctrl+T`）。完整记录（`Ctrl+T`）、工作区差异（`/diff`）、会话选择器（`Ctrl+P`）、命令面板（`Ctrl+X k`）、多会话看板（`Ctrl+G`）与快捷键帮助（`F1` / `?`）在 inline 模式下临时切入备用屏幕并启用鼠标滚轮捕获，离开时关闭鼠标捕获并返回 inline 模式，立刻恢复终端原生文本选择。
 
-所有交互 TUI（全屏、inline 与 `praxis chat`，无论空闲还是忙碌）在正常退出并恢复终端后，只要存在有效 `session_id`，都在 `stderr` 打印醒目的“继续会话”与独立一行 POSIX 单引号转义、可直接粘贴执行的续聊命令（`praxis`、`praxis chat` 或远端精简版 `praxis-remote`，保留 `--workspace`、`--remote` 与显式 `--config`、`--state-dir`、`--model`，绝不含 `--base-url` 或密钥；无会话不打印无效命令；忙碌时 `turn continues in background` 仅打印一次）。此外，共享 `src/rpc/format.rs` 以及 TUI 与 RPC 文本保持纯文本，不混入 CLI 的 ANSI 样式控制序列。
+所有交互 TUI（全屏、inline 与 `praxis chat`，无论空闲还是忙碌）在正常退出并恢复终端后，只要存在有效 `session_id`，都在 `stderr` 打印醒目的“继续会话”与独立一行 POSIX 单引号转义、可直接粘贴执行的续聊命令（`praxis`、`praxis chat` 或远端精简版 `praxis-remote`，保留 `--workspace`、`--remote` 与显式 `--config`、`--state-dir`、`--model`，绝不含 `--base-url` 或密钥；无会话不打印无效命令；忙碌时 `turn continues in background` 仅打印一次）。此外，共享 `crates/praxis-daemon/src/rpc/format.rs` 以及 TUI 与 RPC 文本保持纯文本，不混入 CLI 的 ANSI 样式控制序列。
 
 ## 底部区域
 
@@ -34,7 +34,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 
 输入框上方是单行状态行，再上方是仅在有活动或瞬时提示时出现的单行动态行（`dynamic_line`）：依次承载 `Ctrl+X` 前缀提示、正文选择提示、未读新内容计数（`N 条新内容 · ^X G 回到底部`）、唤醒来源（`由 <来源> 唤醒`）、操作提示、限流冷却倒计时、其他会话等待决定提醒（`<标题> 等待决定 · Ctrl+P`）、运行中后台任务计数（`后台 N`）、旁路对话折叠态提示（`btw 思考中 · ^X b` / `btw 输出中 · ^X b` / `btw 出错 · ^X b 重试` / `btw 新回复 · ^X b 查看`），以及队列编辑或待交付预览。
 
-状态行在全屏且显示侧栏时只保留运行状态（如 `整理上下文中 · 可输入排队`、`阻塞 · <原因>` 等）、待交付数、权限、`auto k/N`、`plan`，并在最右端显示 `Ctrl+O` 详情档位（模型、用量与费用已在侧栏）；否则依次显示运行状态与计时（如 `执行 Python · 12s`、`生成 · 3s`、`生成工具调用 · 3s`、`思考 · 3s`、`等待模型 · 3s`、`整理上下文中 · 可输入排队`、`阻塞 · <原因>`）、待交付数、模型与推理强度、权限徽章（`RO` / `RW` / `AUTO` / `FULL` / `SBX`，开启时附 `·网` / `·GPU` / `·+N`）、`plan`、`↻k/N`（自主模式）、上下文用量条（宽度 ≥ 90 列画 8 格进度条，否则 `◧`）、`↑输入 ↓输出` Token 与缓存命中率、费用、Todo 进度点（inline 模式）、远端主机名以及工作区目录名与 git 分支；窄屏时按优先级依次省略工作区与分支、费用与 Todo、再省略自主/上下文/Token。分支由驱动层在启动和每个回合结束时用 `git branch --show-current` 在后台读取（远程模式不读）；用量、费用与自主状态随历史回放与新事件更新，不逐帧查询。侧栏、会话选择器与看板在上下文压缩或目标受阻时也会分别展示 `整理上下文` 与 `阻塞 · <原因>`。
+状态行在全屏且显示侧栏时只保留运行状态（如 `整理上下文中 · 可输入排队`、`阻塞 · <原因>` 等）、待交付数、权限、`auto k/N`、`plan`，并在最右端显示 `Ctrl+O` 详情档位（模型、用量与费用已在侧栏）；否则依次显示运行状态与计时（如 `执行 Python · 12s`、`生成 · 3s`、`生成工具调用 · 3s`、`思考 · 3s`、`等待模型 · 3s`、`整理上下文中 · 可输入排队`、`阻塞 · <原因>`）、待交付数、模型与推理强度、权限徽章（`RO` / `LOW` / `AUTO` / `FULL` / `SBX`，开启时附 `·网` / `·GPU` / `·+N`）、`plan`、`↻k/N`（自主模式）、上下文用量条（宽度 ≥ 90 列画 8 格进度条，否则 `◧`）、`↑输入 ↓输出` Token 与缓存命中率、费用、Todo 进度点（inline 模式）、远端主机名以及工作区目录名与 git 分支；窄屏时按优先级依次省略工作区与分支、费用与 Todo、再省略自主/上下文/Token。分支由驱动层在启动和每个回合结束时用 `git branch --show-current` 在后台读取（远程模式不读）；用量、费用与自主状态随历史回放与新事件更新，不逐帧查询。侧栏、会话选择器与看板在上下文压缩或目标受阻时也会分别展示 `整理上下文` 与 `阻塞 · <原因>`。
 
 输入框下方的提示行按状态列出当前有用的按键（空闲、回合运行中、补全菜单、弹窗、展开的输入框），行首 `F1 / ? 帮助` 使用普通次要文字色；裁剪时保留完整的 `按键 · 动作` 单元，终端高度低于 7 行时最先隐藏提示行。`praxis chat` 的紧凑 inline 模式默认隐藏常驻提示行，快捷键提示改为按需通过 `dynamic_line` 出现（如 `Ctrl+X` 前缀、操作提示、队列预览、正文选择）；`Popup::Ask` 在高度允许时仍保留按键提示行，其余内联弹窗自带按键说明。
 
@@ -58,7 +58,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 
 回合运行期间，未闭合的流式答复和正在运行的程序留在底部实时区。答复文本使用 `pulldown-cmark` 识别闭合块：已经闭合的段落、列表、表格和代码块即刻写入上方回滚区，未闭合尾部留在底部持续刷新，确保代码块与表格整体闭合后才写入、不会被切开（表格在分隔线之后仍可能接收正文行，所以只有走到表格之后的块才提交）。程序开始即带计时器显示，完成后进入回滚区：`Ctrl+O` 随时在精简（默认）、折叠、轻度展开（前 12 行代码、后 20 行结果，diff 保留前 40 行并着色）和完全展开（全部代码和结果，被截断时附上 `outputId`）之间循环。精简模式把连续的思考与成功执行合并为一行 `▸ N 次调用 · 最近 <语言>   <耗时>`（运行中为 `▸ N 次调用 · 正在执行 <语言>   <秒>s`，回合进行中且可能继续增长的尾部组留在实时区），仅有思考且不接执行时渲染为 `▸ 思考 · N 字`；失败的执行单列且最多两行：标题加提取的短原因（依次取结构化 JSON `error`、Python traceback 末条异常、Rust panic 与位置、HTTP 4xx/5xx 状态与短消息或末条非空行，截断至 200 字符）。折叠模式中成功的执行只有一行标题，失败的执行另带结果最后 3 行。
 
-全屏模式下按 `Ctrl+X v` 进入正文选择（`↑↓` 在可展开记录间移动、`Enter` 切换当前项、`Esc` 返回输入且不取消回合；输入文字、`Ctrl+V` 等任意 `↑`/`↓`/`Enter`/`Esc` 之外的按键都会自动退出正文选择），或直接单击时间线记录（拖动选择不触发；`Timeline::cell_at` 按 `Timeline::spans` 定位，点击折叠组行展开其最后一次调用，打开的成员各自拥有行范围）。单次执行以 `(seq, call_id)` 为键记录在 `tab.exec_open`，单独展开后忽略全局档位按 `Detail::Light` 显示；`Cell::Reasoning` 与 `Cell::Changes` 以记录索引记录在 `tab.cell_open`，单独展开后忽略全局档位按 `Detail::Full` 显示；点击非空 `Cell::WebSearch` 直接打开 `/sources` 来源弹窗。选中项每行左侧 `┃` 或 `▸` 变为 `›`，状态在重绘、改尺寸和切标签页时保留，切换 `Ctrl+O` 全局档位时清空（`tab.exec_open` 与 `tab.cell_open` 一并重置）。inline 模式可用 `/expand [n]` 在分页器中查看倒数第 `n` 次执行的轻度展开，不改动草稿。回合改过文件时，最后一次执行之后有一张由 `workspace_changed` 事件生成的改动卡片：精简为单行 `✎ 改动 N 个文件  +a −b`，折叠附文件名，轻度展开每个文件显示前 40 行着色 diff，完全展开显示全部 diff，`Ctrl+T` 总是完整 diff。完整记录同样可在 `Ctrl+T` 浏览。思维链在答复正文开始前留在底部实时区，正文第一段增量或该次回复的 `model_output` 到达时写入回滚区，排在答复之前；已经实时显示过的思维链不再从 `model_output` 重复写入。`Ctrl+O` 的详情档位作用于所有标签页，状态只保存在本次 TUI 运行的内存里；普通 inline 模式切换后按记录列表重写回滚区，`praxis chat` 紧凑 inline 模式为保留用户终端历史而不清屏重写，仅影响后续新输出和底部实时区。Markdown 渲染通过 `tui-markdown` 开启代码高亮，隐藏原始 `#`、`>` 和围栏符号；代码块内部不自动折行，超宽行可在 `Ctrl+T` 横向滚动查看。已提交的 `Cell::Assistant` 正文（流式 `tail` 保持文本渲染避免半截公式抖动）在支持 `Kitty`/`Sixel`/`Iterm2` 的全屏终端里复用后台 `vector_diagram` worker 和 `Pictures` 缓存渲染顶层块公式（受隔离的本地 `latex` + `dvipng --nogs`：禁 shell escape、禁用危险原语、剥离 `TEX*` 环境变量、`openin_any=p`/`openout_any=p`、限时与进程组终止）及 `mermaid`/`vega-lite` 矢量 PNG，图片槽位按 `>=2x` 自然尺寸占位并通过 `Pictures::revision` 触发 `Timeline` 锚点稳定重排；`Halfblocks`/`Off`、渲染中或失败时退回跟随主题透明背景的 Unicode/文本图（块公式超宽退回单行避免分数线折断），再退回源码。选中图片占位区或完整选中回退公式时复制原始 LaTeX/图表源码。公式与图表输出格式规范仅放在内置技能 `praxis-charts`，`src/context.rs` 的 `BASE` 不写格式规则。
+全屏模式下按 `Ctrl+X v` 进入正文选择（`↑↓` 在可展开记录间移动、`Enter` 切换当前项、`Esc` 返回输入且不取消回合；输入文字、`Ctrl+V` 等任意 `↑`/`↓`/`Enter`/`Esc` 之外的按键都会自动退出正文选择），或直接单击时间线记录（拖动选择不触发；`Timeline::cell_at` 按 `Timeline::spans` 定位，点击折叠组行展开其最后一次调用，打开的成员各自拥有行范围）。单次执行以 `(seq, call_id)` 为键记录在 `tab.exec_open`，单独展开后忽略全局档位按 `Detail::Light` 显示；`Cell::Reasoning` 与 `Cell::Changes` 以记录索引记录在 `tab.cell_open`，单独展开后忽略全局档位按 `Detail::Full` 显示；点击非空 `Cell::WebSearch` 直接打开 `/sources` 来源弹窗。选中项每行左侧 `┃` 或 `▸` 变为 `›`，状态在重绘、改尺寸和切标签页时保留，切换 `Ctrl+O` 全局档位时清空（`tab.exec_open` 与 `tab.cell_open` 一并重置）。inline 模式可用 `/expand [n]` 在分页器中查看倒数第 `n` 次执行的轻度展开，不改动草稿。回合改过文件时，最后一次执行之后有一张由 `workspace_changed` 事件生成的改动卡片：精简为单行 `✎ 改动 N 个文件  +a −b`，折叠附文件名，轻度展开每个文件显示前 40 行着色 diff，完全展开显示全部 diff，`Ctrl+T` 总是完整 diff。完整记录同样可在 `Ctrl+T` 浏览。思维链在答复正文开始前留在底部实时区，正文第一段增量或该次回复的 `model_output` 到达时写入回滚区，排在答复之前；已经实时显示过的思维链不再从 `model_output` 重复写入。`Ctrl+O` 的详情档位作用于所有标签页，状态只保存在本次 TUI 运行的内存里；普通 inline 模式切换后按记录列表重写回滚区，`praxis chat` 紧凑 inline 模式为保留用户终端历史而不清屏重写，仅影响后续新输出和底部实时区。Markdown 渲染通过 `tui-markdown` 开启代码高亮，隐藏原始 `#`、`>` 和围栏符号；代码块内部不自动折行，超宽行可在 `Ctrl+T` 横向滚动查看。已提交的 `Cell::Assistant` 正文（流式 `tail` 保持文本渲染避免半截公式抖动）在支持 `Kitty`/`Sixel`/`Iterm2` 的全屏终端里复用后台 `vector_diagram` worker 和 `Pictures` 缓存渲染顶层块公式（受隔离的本地 `latex` + `dvipng --nogs`：禁 shell escape、禁用危险原语、剥离 `TEX*` 环境变量、`openin_any=p`/`openout_any=p`、限时与进程组终止）及 `mermaid`/`vega-lite` 矢量 PNG，图片槽位按 `>=2x` 自然尺寸占位并通过 `Pictures::revision` 触发 `Timeline` 锚点稳定重排；`Halfblocks`/`Off`、渲染中或失败时退回跟随主题透明背景的 Unicode/文本图（块公式超宽退回单行避免分数线折断），再退回源码。选中图片占位区或完整选中回退公式时复制原始 LaTeX/图表源码。公式与图表输出格式规范仅放在内置技能 `praxis-charts`，`crates/praxis-daemon/src/context.rs` 的 `BASE` 不写格式规则。
 
 ## 事件循环与交互协议
 
@@ -78,7 +78,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 取消活动回合 | `turn/cancel` |
 | 打开或切换会话 | `session/subscribe`（先订阅再补读） |
 
-只读查询（`/context`、`/usage`、会话列表）由 Daemon 通过只读 WAL 连接立即返回，不等待正在写入的回合。每个窗口额外持有按 `project` 过滤的 `events/watch` 长订阅（见 [Bridge 支撑能力](bridge.md#全局生命周期订阅-eventswatch)），即使某会话处在后台标签或终端刚空闲，也能即时获知收件箱、回合起止及需要用户批准的 `decision_opened`；待决定确认框弹出后由先到 `decision/answer` 生效并关闭其他终端的同编号弹窗。`kind="question"` 的事项弹出提问框（[`popup.rs`](../../src/tui/popup.rs) 的 `Ask`），每页一题，全部答完后发出带 `answers` 的 `decision/answer`，`Esc` 发出 `accepted=false`；无选项无表单字段的纯文本题直接进入编辑框，`type="form"` 表单支持 `text`、`number`、`select` 字段（必填标 `*`，预填默认值，校验失败就地提示而不关闭或清空输入，`↑↓`/`Tab`/`Shift+Tab` 切字段、`←→`/`Space` 切换 `select`、`Enter` 下一项或提交、`Ctrl+S` 直接提交）；全屏模式绘制时记下每个选项或表单行所在位置，点击据此选中或触发。`kind="escalate"` 弹出确认框，标题为“允许在 sandbox 外运行一次 · <理由>”，正文展示完整程序源码，按 `Ctrl+C` 与写入审批一样会拒绝并同时取消回合。
+只读查询（`/context`、`/usage`、会话列表）由 Daemon 通过只读 WAL 连接立即返回，不等待正在写入的回合。每个窗口额外持有按 `project` 过滤的 `events/watch` 长订阅（见 [Bridge 支撑能力](bridge.md#全局生命周期订阅-eventswatch)），即使某会话处在后台标签或终端刚空闲，也能即时获知收件箱、回合起止及需要用户批准的 `decision_opened`；待决定确认框弹出后由先到 `decision/answer` 生效并关闭其他终端的同编号弹窗。`kind="question"` 的事项弹出提问框（[`popup.rs`](../../crates/praxis-tui/src/popup.rs) 的 `Ask`），每页一题，全部答完后发出带 `answers` 的 `decision/answer`，`Esc` 发出 `accepted=false`；无选项无表单字段的纯文本题直接进入编辑框，`type="form"` 表单支持 `text`、`number`、`select` 字段（必填标 `*`，预填默认值，校验失败就地提示而不关闭或清空输入，`↑↓`/`Tab`/`Shift+Tab` 切字段、`←→`/`Space` 切换 `select`、`Enter` 下一项或提交、`Ctrl+S` 直接提交）；全屏模式绘制时记下每个选项或表单行所在位置，点击据此选中或触发。`kind="escalate"` 弹出确认框，标题为“允许在 sandbox 外运行一次 · <理由>”，正文展示完整程序源码，按 `Ctrl+C` 与写入审批一样会拒绝并同时取消回合。
 
 ## 输入与按键路由
 
@@ -145,15 +145,15 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 自主模式 | `/auto [unlimited] [turns=20\|0\|none\|unlimited\|inf] [time=1h\|0\|none\|unlimited\|inf] [cost=<美元\|none\|unlimited\|inf>] [<目标>]`、`/auto off`（除预算耗尽、目标完成、用户/Daemon 停止外，目标无 `--check` 且 Todo 全部完成时以 `all todos done` 停止，或触发 `goal_blocked` 时以 `blocked: <reason>` 停止） |
 | Todo | `/todo`：打开编辑弹窗（`a` 新增、`e`/`Enter` 编辑、`p` 设置阶段、`d` 删除、`Space` 切换状态、`Shift+↑/↓` 移动、`Esc` 关闭） |
 | 模式 | `/plan`：切换 build / plan 模式；`/plan <任务>`（含 `/plan重构认证` 等无空格非 ASCII 写法）直接切入 plan 模式并立即发送（若已在 plan 模式且忙碌则入队排队，在 build 模式忙碌时报错）；状态栏（及侧栏）在 plan 模式下显示 `plan` |
-| 权限 | `/permissions`（别名 `/permission`）：打开选择框选择 `只读` / `默认` / `自动` / `完全访问` 并标出当前值（选 `自动` 可勾选网络、GPU 与额外可写目录），也支持 `/permissions <名称> [--network\|--no-network] [--gpu\|--no-gpu] [--writable <path>]`；状态栏与侧栏显示当前有效预设及扩展授权，切换后同步刷新会话能力与上下文窗口 |
-| 项目信任 | `/trust` 打开选择框，`/trust on`、`/trust off` 直接设置；项目配置变化后状态为 `changed`，需要重新信任 |
+| 权限 | `/permissions`（别名 `/permission`）：打开选择框选择 `只读` / `低权限模式` / `自动` / `完全访问` 并标出当前值（选 `自动` 可勾选网络、GPU 与额外可写目录），也支持 `/permissions <名称> [--network\|--no-network] [--gpu\|--no-gpu] [--writable <path>]`；状态栏与侧栏显示当前有效预设及扩展授权，切换后同步刷新会话能力与上下文窗口 |
+| 项目信任 | `/trust` 打开选择框，`/trust on`、`/trust off` 直接设置；信任状态保存在 `<state_dir>/trust.toml`（修改项目配置文件不自动失效） |
 | 只读环境状态 | `/config`、`/skills`、`/mcp` |
 
 ## 代码分层与测试
 
-TUI 代码拆分为三层：状态层（[`state.rs`](../../src/tui/state.rs)、[`app.rs`](../../src/tui/app.rs)、[`board.rs`](../../src/tui/board.rs)）纯内存处理终端输入与 RPC 帧并产出渲染数据与副作用清单；渲染层（[`view.rs`](../../src/tui/view.rs)、[`cell.rs`](../../src/tui/cell.rs)、[`term.rs`](../../src/tui/term.rs)）将记录增量写入终端回滚区并绘制底部区域，或绘制全屏布局与全屏视图；驱动层（[`driver.rs`](../../src/tui/driver.rs)）运行异步事件循环并管理终端模式与 RPC 连接。端到端测试固定使用 inline 模式（它们读取回滚区）；全屏布局的点击、选择复制由状态层测试直接驱动。
+TUI 代码拆分为三层：状态层（[`state.rs`](../../crates/praxis-tui/src/state.rs)、[`app.rs`](../../crates/praxis-tui/src/app.rs)、[`board.rs`](../../crates/praxis-tui/src/board.rs)）纯内存处理终端输入与 RPC 帧并产出渲染数据与副作用清单；渲染层（[`view.rs`](../../crates/praxis-tui/src/view.rs)、[`cell.rs`](../../crates/praxis-tui/src/cell.rs)、[`term.rs`](../../crates/praxis-tui/src/term.rs)）将记录增量写入终端回滚区并绘制底部区域，或绘制全屏布局与全屏视图；驱动层（[`driver.rs`](../../crates/praxis-tui/src/driver.rs)）运行异步事件循环并管理终端模式与 RPC 连接。端到端测试固定使用 inline 模式（它们读取回滚区）；全屏布局的点击、选择复制由状态层测试直接驱动。
 
-自动化测试（[`src/tui/tests.rs`](../../src/tui/tests.rs) 与 [`tests/tui/`](../../tests/tui)）直接驱动状态层并借助 `vt100` 仿真终端校验屏幕行与回滚区输出，结合 `insta` 快照覆盖首帧不等待 Daemon、流式 Markdown 分块提交、执行摘要含 `outputId`、宽度变化后按新宽度重写回滚区、弹窗优先拦截 `Esc`、后台收件箱状态同步以及 `tui-tabs/` 按 `project` 恢复等核心场景。
+自动化测试（[`crates/praxis-tui/src/tests.rs`](../../crates/praxis-tui/src/tests.rs) 与 [`tests/tui/`](../../tests/tui)）直接驱动状态层并借助 `vt100` 仿真终端校验屏幕行与回滚区输出，结合 `insta` 快照覆盖首帧不等待 Daemon、流式 Markdown 分块提交、执行摘要含 `outputId`、宽度变化后按新宽度重写回滚区、弹窗优先拦截 `Esc`、后台收件箱状态同步以及 `tui-tabs/` 按 `project` 恢复等核心场景。
 
 ## ACP Agent 标签页
 

@@ -36,7 +36,7 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 
 ## 消息与信封
 
-跨会话通信直接复用收件箱，不额外维护另一套邮箱。任意会话都可对其他会话（子会话对父会话、兄弟之间、顶层会话之间）发送 `queue`、`steer`、`redirect` 或 `inject`，语义与用户终端及 Daemon 收件箱一致：`queue` 在忙碌时排队、空闲时启动新回合；`steer` 插入活动回合下一次推理，目标空闲时转入 `retained`；`redirect` 取消活动回合并改向开启新回合（目标空闲时失败）；`inject` 在目标回合活跃且可接收 `steer` 时内联插入，空闲或不可接收时持久化进待注入上下文（`Entry.injected`）而在下次任意回合启动时带入，不唤醒新回合。触及唤醒深度或无人值守上限时，`queue` 与 `redirect` 同样转为 `retained`，见 [防止循环](#防止循环)。
+跨会话通信直接复用收件箱，不额外维护另一套邮箱。有权访问目标的会话可以发送 `queue`、`steer`、`redirect` 或 `inject`，语义与用户终端及 Daemon 收件箱一致：普通 `queue` 在忙碌时排队、空闲时启动新回合。子会话向自己的父会话发送普通 `queue` 是例外，消息静默保留，使用父会话 ID 或 `parent` 别名结果相同；`steer` 插入活动回合下一次推理，目标空闲时转入 `retained`；`redirect` 取消活动回合并改向开启新回合（目标空闲时失败）；`inject` 在目标回合活跃且可接收 `steer` 时内联插入，空闲或不可接收时持久化进待注入上下文（`Entry.injected`）而在下次任意回合启动时带入，不唤醒新回合。触及唤醒深度或无人值守上限时，`queue` 与 `redirect` 同样转为 `retained`，见 [防止循环](#防止循环)。
 
 `--foreground` 模式下没有 Daemon 跨会话调度，子会话向父会话发送的 `steer` 与 `queue` 仅写入父会话历史（`turn_id = "inbox"`，带 `from`），留待用户查看而不中断当前父回合，`redirect` 返回 `invalid`。
 
@@ -74,7 +74,7 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 
 ### 跨会话能力与一次回调
 
-任意会话均可对其他会话执行 `session.send`（`how` 取 `queue`、`steer`、`redirect`、`inject`，默认 `queue`）、`session.cancel` 与 `session.control`（支持 `set_model`、`set_effort`、`fold`、`unfold`、`pin`、`unpin`；不支持 `redirect` 与 `revert`）。`session.send` 与 `agent.spawn` 的自动通知和 `notify=true` 都会在 `notifies` 表中登记一次性回合绑定回调，不占用持续性 `watches` 配额；仅当本次投递开启或绑定目标回合时生效（进入 `retained` 或空闲状态下以 `how="inject"` 缓存而未开启回合则不登记，排在当前忙碌回合后面也不会错绑到前一个正在跑的回合）。
+调用方在其有权访问的会话范围内可执行 `session.send`（`how` 取 `queue`、`steer`、`redirect`、`inject`，默认 `queue`）、`session.cancel` 与 `session.control`（支持 `set_model`、`set_effort`、`fold`、`unfold`、`pin`、`unpin`；不支持 `redirect` 与 `revert`）。`session.send` 与 `agent.spawn` 的自动通知和 `notify=true` 都会在 `notifies` 表中登记一次性回合绑定回调，不占用持续性 `watches` 配额；仅当本次投递开启或绑定目标回合时生效（进入 `retained` 或空闲状态下以 `how="inject"` 缓存而未开启回合则不登记，排在当前忙碌回合后面也不会错绑到前一个正在跑的回合）。
 
 ### 防止循环
 

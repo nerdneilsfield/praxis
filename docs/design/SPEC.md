@@ -109,6 +109,6 @@ Praxis 是一个面向编程智能体的通用运行环境。它让模型能把�
 | [Python 库](python.md) | 模型的程序怎样直接调用运行时能力 |
 | [Agents](agents.md) | 模型怎样派生、等待和控制子智能体 |
 | [Orchestration](orchestration.md) | 怎样像 orca 一样用 worktree、提问、组、标签页和看板协调多个会话 |
-| [Bridge](bridge.md) | 飞书等远程渠道怎样接入 Daemon，谁能做什么 |
+| [Bridge](bridge.md) | 飞书、Telegram 等远程渠道怎样接入 Daemon，谁能做什么 |
 
-[Starter Kit](starter-kit/Praxis-v0.3.md) 保留最初的问题、原型与设计背景。
+全部用户文档、运维指南与现行设计规范的索引见[文档目录](../README.md)。[Starter Kit](starter-kit/Praxis-v0.3.md) 与 [`docs/plans/`](../plans/2026-12-26-workspace.md) 保留最初原型与阶段重构计划，仅作历史参考。

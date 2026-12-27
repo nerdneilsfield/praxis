@@ -67,6 +67,9 @@
 | `praxis artifacts read <REFERENCE> [--session <SESSION>] [--output <FILE>] [--json]` | 按 ID 或引用读取归档产物完整内容（不截断）或保存到本地文件 |
 | `praxis import-preview <SOURCE> [--workspace <DIR>] [--json]` | 预览导入便携式会话归档包，不创建会话 |
 | `praxis import <SOURCE> [--workspace <DIR>] [--yes] [--json]` | 将便携式会话归档包导入为新会话（默认先预览并交互确认，`--yes` 跳过确认） |
+| `praxis bots` | 打开或创建全局 Bot 或当前工作区 Bot，见 [Bots 使用指南](bots.md) |
+| `praxis external list\|open\|import\|resume <codex\|agy> ...` | 列出、分页阅读、导入副本或在 TUI 续接本机外部 Codex / Antigravity 会话 |
+| `praxis relay [--site <SITE>] enable\|connect\|pair\|status\|devices\|revoke\|disable` | 注册加密 Relay 站点、签发 Owner 配对邀请、管理已配对设备与跨站点撤销，见 [配对、Relay 与多主机部署](relay.md) |
 | `praxis groups` | 列出所有会话组及其创建者和成员数量 |
 | `praxis group <NAME> create` | 创建指定名称的组 |
 | `praxis group <NAME> show` | 列出组成员 ID、名称及运行状态 |
@@ -101,7 +104,7 @@
 | `model [--json] [NAME]` / `effort [--json] [LEVEL]` | 查询或切换该会话的模型与推理强度 |
 | `goal [--json] [--check <COMMAND>] [<TEXT>\|clear\|--clear]` | 查看、设置或清除会话目标；`--check` 指定 `goal.done` 的检查命令，省略文本时查看当前目标，`clear` 或 `--clear` 清除 |
 | `auto [--overnight] [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启、调整预算或关闭自主模式（也可传 `--off` 关闭；默认不限轮次、时长和费用；`--turns 0`、`--time 0\|none\|unlimited`、`--cost 0` 可分别解除对应预算限制；CLI 不接受 `--unlimited` 或 `goal=<TEXT>`，这两项仅在 TUI `/auto` 中支持；已开启时可原地追加或修改预算；允许在 `sandbox = off` 下启动；目标没有检查命令时，以当前目标之后的 Todo 全部完成为结束条件）；开启后会话空闲时立即排入第一轮续跑消息 |
-| `compact` | 压缩较早的对话回合 |
+| `compact [INSTRUCTIONS]` | 压缩较早的对话回合；可选传入保留说明交由摘要模型参考 |
 | `refine [--global] [--yes]` | 整理项目或全局记忆并展示 diff，确认后写入 |
 | `distill [--global] [--yes] <GOAL>` | 提取可复用的脚本或技能并展示 diff，确认后写入（默认写入当前项目 `.agents/skills/`；传入 `--global` 时直接写入全局 `<config_dir>/skills/<skill-name>/SKILL.md` 及辅助脚本，无需项目信任） |
 | `fork` | 从已提交历史分叉产生新会话 |
@@ -110,7 +113,7 @@
 | `archive [--json]` / `unarchive [--json]` | 归档当前会话（从默认会话列表中隐藏）或取消归档恢复显示 |
 | `watches` / `unwatch <WATCH>` | 列出或删除该会话登记的跨会话回调 |
 | `worktree show` / `worktree remove [--force]` | `show` 查看子会话 worktree 检出路径、自创建起的改动、未合并提交与活动作业；`remove` 删除子会话的 Git worktree 目录并保留分支（忙碌时拒绝；移除后该会话及从它分叉的会话保留只读历史，不再受理新回合） |
-| `todo show [--json]` / `todo set [<TEXT>...]` / `todo update <ID> [--status <STATUS>] [--text <TEXT>]` | 查看或替换该会话的 Todo 列表；`set` 把每个参数作为 `pending` 项，`update` 修改指定项的 `status` 或文本 |
+| `todo show [--json]` / `todo set [<TEXT>...]` / `todo update <ID> [--status <STATUS>] [--text <TEXT>] [--notes <TEXT>]` | 查看或替换该会话的 Todo 列表；`set` 把每个参数作为 `pending` 项，`update` 修改指定项的 `status`、文本或验收说明（传空字符串清除） |
 | `plan [build\|plan]` | 切换会话的 build / plan 模式；省略模式时按当前模式切换（空闲时立即写入，回合进行中随下次模型请求写入） |
 | `permissions <PRESET>` | 设置会话的权限预设：`read-only`、`low`、`auto` 或 `full-access`（经 `control/apply` 的 `set_permissions`；回合进行中也可用，下一次模型请求会收到说明） |
 
@@ -153,7 +156,7 @@
 
 人类可读的 CLI 输出（`--help`、`daemon status`、`sessions`/`--list-sessions`、`--list-workspaces`、`session show`/`usage`/`context`/`goal`/`jobs`/`artifacts`、`schedule list`、`doctor`、`auth status`、`models`/`skills`/`mcp`/`config show`、`trust`/`init`、运行进度、确认、告警与错误）在 TTY 下使用克制的 ANSI 视觉层次：标题与表头加粗，命令与关键 ID 高亮，成功、等待与错误分色，次要信息弱化；列宽按可见宽度先排版再上色，不对用户正文、日志原文或代码盲目上色。
 
-`stdout` 与 `stderr` 各自独立检测 `is_terminal()`，并尊重非空 `NO_COLOR` 与 `TERM=dumb`。管道或重定向、`--json`/JSONL、`--raw`、日志原文、`daemon proxy`、ACP 以及共享 `src/rpc/format.rs`、TUI 与 RPC 文本保持纯文本、不含 ANSI 转义序列。交互 TTY 下，`sessions`、`--list-workspaces`、`session jobs`、`session artifacts` 与 `schedule list` 使用对齐表格；非 TTY 或无色模式下保留原制表符或紧凑脚本格式。
+`stdout` 与 `stderr` 各自独立检测 `is_terminal()`，并尊重非空 `NO_COLOR` 与 `TERM=dumb`。管道或重定向、`--json`/JSONL、`--raw`、日志原文、`daemon proxy`、ACP 以及共享 `crates/praxis-daemon/src/rpc/format.rs`、TUI 与 RPC 文本保持纯文本、不含 ANSI 转义序列。交互 TTY 下，`sessions`、`--list-workspaces`、`session jobs`、`session artifacts` 与 `schedule list` 使用对齐表格；非 TTY 或无色模式下保留原制表符或紧凑脚本格式。
 
 ## 文件撤销（`revert`）
 
@@ -191,7 +194,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 对话记录以卡片显示：用户消息、答复与程序执行各带一条彩色竖条和角色标签（`你`、`助手`、`Shell` / `Python`），执行卡片的标题行附带耗时，失败时另带退出码（成功的执行不重复 `exit 0`），钩子的输出（`hook_output` 事件）以普通文本行显示在时间线里。标签栏显示会话绰号，没有绰号时用首条用户消息，再没有则显示「新会话」，窄屏仍截短。
 
-屏幕从底往上依次是按键提示行、输入框、固定状态行，有变化时在状态行上方多一行动态行，其余全部交给时间线。固定状态行从左到右是运行状态（连接、空闲、执行中的语言与耗时、整理上下文时的 `整理上下文中 · 可输入排队`、目标受阻事件 `goal_blocked` / `praxis.goal.block` 触发的 `阻塞 · <reason>`，以及待交付数；`/auto` 在 `goal_blocked` 时随之暂停，直到用户发送新消息或目标更新/完成/清除后解除）、权限预设（`RO`、`RW`、`AUTO`、`FULL` 等，带沙箱、网络、GPU 与可写目录的角标）、`plan`、模型与推理强度、上下文用量、会话累计 `↑输入 ↓输出` Token（提供商上报缓存时追加 `⚡缓存命中 命中率`）、Todo 进度点、费用与工作区目录、分支；远端连接时主机名单独保留。宽度不够时先去掉费用与 Todo，再去掉上下文与 Token，模型名从中间缩略并保留尾部版本号，权限与运行状态始终保留。右侧有侧栏时，模型、用量与费用由侧栏显示，状态行右端只放当前 `Ctrl+O` 档位。动态行按待决定、重试或冷却、后台任务、队列排序，能合并就合并；队列编辑时显示 `编辑队列 i/n · #seq · Enter 保存 · Esc 返回`，不写进输入值。终端不足 7 行时先去掉按键提示行。
+屏幕从底往上依次是按键提示行、输入框、固定状态行，有变化时在状态行上方多一行动态行，其余全部交给时间线。固定状态行从左到右是运行状态（连接、空闲、执行中的语言与耗时、整理上下文时的 `整理上下文中 · 可输入排队`、目标受阻事件 `goal_blocked` / `praxis.goal.block` 触发的 `阻塞 · <reason>`，以及待交付数；`/auto` 在 `goal_blocked` 时随之暂停，直到用户发送新消息或目标更新/完成/清除后解除）、权限预设（`RO`、`LOW`、`AUTO`、`FULL` 等，带沙箱、网络、GPU 与可写目录的角标）、`plan`、模型与推理强度、上下文用量、会话累计 `↑输入 ↓输出` Token（提供商上报缓存时追加 `⚡缓存命中 命中率`）、Todo 进度点、费用与工作区目录、分支；远端连接时主机名单独保留。宽度不够时先去掉费用与 Todo，再去掉上下文与 Token，模型名从中间缩略并保留尾部版本号，权限与运行状态始终保留。右侧有侧栏时，模型、用量与费用由侧栏显示，状态行右端只放当前 `Ctrl+O` 档位。动态行按待决定、重试或冷却、后台任务、队列排序，能合并就合并；队列编辑时显示 `编辑队列 i/n · #seq · Enter 保存 · Esc 返回`，不写进输入值。终端不足 7 行时先去掉按键提示行。
 
 输入框没有边框，底色铺满编辑区，最左两列是提示符 `›`。自适应高度等于文字的折行数（空输入 1 行），最多 10 行；`[tui].density = "normal"`（或 `auto` 在超过 24 行的终端）在文字上下各留一个空行，最少 3 行。`Alt+E` / `Ctrl+X z` 切到半屏或全屏后输入框带边框，便于分辨。按键提示行按完整的「快捷键 动作」单元排布，放不下就少显示几项，不截半个词；`F1 帮助` 用普通次要文字，两种模式下都可按 `F1`（或在输入框为空时按 `?`）打开，全屏模式下也可点击；帮助列出全部按键、鼠标操作与斜杠命令。
 
@@ -243,7 +246,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 | 弹窗或视图 | 触发入口 | 操作按键与行为 |
 | --- | --- | --- |
-| 选择框 | `/login`、`/model`、`/schedule`、`/permissions`、`/trust`、`Ctrl+P` | `↑` / `↓` 移动，`PgUp` / `PgDn` 翻页（标题显示 `第 n/m 页 · k 项`），`Enter` 选中，`Esc` 关闭，顶部搜索行按输入做模糊匹配并按得分排序（多个词须全部匹配；`/` 命令菜单同样模糊匹配，名称前缀匹配者在前）；输入 `@` 打开工作区文件（递归 `workspace/complete`）与历史会话（`@session:<id>`）补全；`Ctrl+P` 会话按工作区分组，标题行不可选中；`/login` 列出已保存账户（选中即激活）、未认证 provider、`add named account` 与 `custom provider` 入口；`/schedule` 列出当前会话的定时任务并按 `d` 删除；`/permissions` 交互式选择 `只读`、`默认`、`自动`、`完全访问` 并切换会话级 `network`、`gpu`、`writable_roots` 授权（选中即发 `control/apply`）；信息栏始终显示当前有效预设（plan 模式显示 `只读`），与预设都不符的组合显示 `sandbox <mode> · <approval>`；`Ctrl+P` 列出当前 `project` 顶层会话与等待决定的子会话，并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`），按 `Ctrl+A` 切换是否显示已归档会话（标注 `[archived]`） |
+| 选择框 | `/login`、`/model`、`/schedule`、`/permissions`、`/trust`、`Ctrl+P` | `↑` / `↓` 移动，`PgUp` / `PgDn` 翻页（标题显示 `第 n/m 页 · k 项`），`Enter` 选中，`Esc` 关闭，顶部搜索行按输入做模糊匹配并按得分排序（多个词须全部匹配；`/` 命令菜单同样模糊匹配，名称前缀匹配者在前）；输入 `@` 打开工作区文件（递归 `workspace/complete`）与历史会话（`@session:<id>`）补全；`Ctrl+P` 会话按工作区分组，标题行不可选中；`/login` 列出已保存账户（选中即激活）、未认证 provider、`add named account` 与 `custom provider` 入口；`/schedule` 列出当前会话的定时任务并按 `d` 删除；`/permissions` 交互式选择 `只读`、`低权限模式`、`自动`、`完全访问` 并切换会话级 `network`、`gpu`、`writable_roots` 授权（选中即发 `control/apply`）；信息栏始终显示当前有效预设（plan 模式显示 `只读`），与预设都不符的组合显示 `sandbox <mode> · <approval>`；`Ctrl+P` 列出当前 `project` 顶层会话与等待决定的子会话，并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`），按 `Ctrl+A` 切换是否显示已归档会话（标注 `[archived]`） |
 | 登录表单 | `/login` 选中 API key provider、`add named account` 或 `custom provider` | 在 TUI 内逐项填写 provider、账户名、base URL、API 格式与 API key，key 以圆点遮盖；`Tab` / `↑` / `↓` 切换字段，`Enter` 进入下一项，在最后一项按 `Enter` 提交，`Esc` 取消。OAuth 登录不离开 TUI：授权链接与验证码显示在对话中，后台等待浏览器完成，等待期间按 `Esc` 取消。登录成功后，没有模型的标签页改用该 provider 的默认模型；provider 没有默认模型时打开模型选择框 |
 | 分页器 | `Ctrl+T`、`/diff` | `q` / `Esc` 关闭；`↑` / `k`、`↓` / `j` 逐行滚动；`PageUp`、`PageDown` / `Space` 翻页；`Home` / `g`、`End` / `G` 跳到首尾；`←` / `h`、`→` / `l` 横向滚动长代码行 |
 | 确认框 | 写入、越权与撤销审批 | `y` / `Y` 同意，`n` / `N` 或 `Esc` 拒绝，`↑` / `↓` 与 `PageUp` / `PageDown` 滚动预览内容。低权限模式的沙箱外执行确认显示完整程序，`y` 允许一次，`s` 在本会话记住同一解释器的相同命令。在写入或越权确认时按 `Ctrl+C` 会拒绝并同时取消回合；在撤销确认时按 `Ctrl+C` 仅拒绝 |
@@ -279,9 +282,9 @@ ACP 会话可以补全外部 Agent 声明的命令。与内置命令重名时，
 | 自主模式 | `/auto [unlimited] [turns=20\|0\|none] [time=1h\|0\|none] [cost=<美元>\|0\|none] [<goal>]`（开启或运行中原地更新预算；支持在参数中直接附带目标文本；允许 `sandbox = off` 下开启，且在配额暂停 `quota_park` 与 `/redirect` 期间保留 Auto 状态；目标没有检查命令时，当前目标之后的 Todo 全部完成即结束；遇到 `goal_blocked` 时自动暂停）、`/auto off`（关闭） |
 | Todo | `/todo` |
 | 模式 | `/plan [<任务>]`：无参时切换 build / plan 模式；带 `<任务>` 时直接切入 `plan` 模式并提交规划请求（支持中文等非 ASCII 无空格连写，如 `/plan重构认证`）；`plan` 模式下 sandbox 强制只读并禁用越权，回合进行中无参切换经 `mode_changed` 写入（已处于 `plan` 模式时带 `<任务>` 直接排队，处于 `build` 模式时等待回合结束后再切换） |
-| 权限 | `/permissions`（别名 `/permission`，打开交互设置框，可调整预设与会话级 `network`/`gpu`/`writable_roots`）、`/permissions <只读\|默认\|自动\|完全访问\|read-only\|default\|auto\|full-access> [--network\|--no-network] [--gpu\|--no-gpu] [--writable <DIR>]...`（直接设置）：`只读` 为 read-only + on-request，`默认` 为 workspace-write + on-request，`自动` 为 workspace-write + never，`完全访问` 为 off；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `sandbox_changed`，并追加当前有效策略说明 |
-| 环境只读查询 | `/settings` | 在本机编辑 ACP、Hook、Shell 和目标检查的默认超时（毫秒，0 关闭） |
-| `/config`、`/skills`、`/mcp` |
+| 权限 | `/permissions`（别名 `/permission`，打开交互设置框，可调整预设与会话级 `network`/`gpu`/`writable_roots`）、`/permissions <只读\|低权限模式\|自动\|完全访问\|read-only\|low\|auto\|full-access> [--network\|--no-network] [--gpu\|--no-gpu] [--writable <DIR>]...`（直接设置）：`只读` 为 `read-only` + `on-request`，`低权限模式` 为 `workspace-write` + `on-request`，`自动` 为 `workspace-write` + `auto`，`完全访问` 为 `off`；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `sandbox_changed`，并追加当前有效策略说明 |
+| 默认超时设置 | `/settings`：在本机编辑全局 `config.toml` 中 ACP、Hook、Shell 与目标检查的默认超时（毫秒，`0` 关闭） |
+| 环境只读查询 | `/config`、`/skills`、`/mcp` |
 | 项目信任 | `/trust`（打开选择框，标题显示项目根目录与当前状态）、`/trust on`、`/trust off`；经 `workspace/trust` 记录项目信任状态并重载当前会话的配置；回合进行中不可用 |
 | 直接运行程序 | `!sh <command>`、`!py <code>`：前缀之后（可跨多行）的全部内容作为一个回合在会话的 Bash 或 Python 解释器中运行，不调用模型；与模型的 `shell`、`python` 调用共用同一解释器状态，可用 `/cancel` 取消，模型在下一回合看到运行的程序与结果 |
 

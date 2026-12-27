@@ -352,6 +352,28 @@ print(receipt)
 
 若目标项目没有合适的 Chat，先运行 `print(await praxis.workspaces())`。将列表中选定的完整路径传给 `peer = await praxis.create_chat(workspace)`，再用同一个发送接口派活。只有 Daemon 托管的 Bot 能调用这两个方法。普通 Chat 调用或传入未登记路径会收到 `denied`。
 
+### 跨主机投递与查询
+
+只有 Daemon 托管且未归档的全局 Bot 能调用 `praxis.bot_delivery`。先让用户在工作台完成[目标授权与绑定](../bots.md#用全局-bot-管理另一台主机上的-chat跨机投递)。下面的查询只读本 Bot 的目标与投递记录。
+
+```python
+outbox = await praxis.bot_delivery()
+for target in outbox["targets"]:
+    print(target["grant_id"], target["session_id"], target["scopes"])
+for row in outbox["deliveries"]:
+    print(row["delivery_id"], row["status"])
+```
+
+| `action` | 关键字参数和含义 |
+| --- | --- |
+| `list`（默认）、`get` | `list` 列出授权目标与出站投递。用 `get` 和 `delivery_id` 查看单条回执 |
+| `discover`、`create` | 查询目标，或按已授权的原生 Chat 模板创建会话 |
+| `send`、`followup` | 用 `text` 发送任务或跟进消息 |
+| `steer`、`stop` | 传入最新的 `turn_id`。`steer` 还需要 `text` |
+| `status`、`result`、`review` | 用 `parent_id` 引用原投递。审阅还需要 `text` 和最新的 `review_version` |
+
+除 `list` 和 `get` 外，每次新操作都要指定目标的 `grant_id` 和新的 `delivery_id`。网络中断后先查回执，重试同一操作时沿用原编号和参数。若目标证据已变，重新读取差异，核对后以新编号提交审阅。
+
 ## 钩子
 
 钩子让用户在会话的固定位置插入自己的程序。Python 钩子是文件里与事件同名的函数，参数是事件字典，见[配置参考](../configuration.md#钩子)：
@@ -462,7 +484,7 @@ if page:
 | `await peer.summary("light")` | 命令、耗时、错误和输出预览 |
 | `await peer.summary("full")` | 按序列出已存储的事件及原始载荷 |
 
-Daemon 按发送方、目标会话和回合去重。成功等待子 Agent 或从 `summary()`、`history()`、`report()` 读到 `turn_finished` 时，取消该调用方针对目标回合尚未交付的自动提醒（这与用户侧 `read_through` 游标相互独立，见 [Agents](agents.md#等待与结果)）。只查进度、工具调用（`calls()`）、组员空闲状态、`recap()` 或等待超时仍会保留提醒。已启动的回合不撤回。失败和待决定事项照常通知。显式 `True` 始终回传全文，`False` 静默，手动 watch 独立生效。
+子代理普通完成摘要和发给父会话的普通 `queue` 消息只留在收件箱，不启动新的父回合。需要完成唤醒时在派发时指定 `notify=True`。Daemon 按发送方、目标会话和回合去重。成功等待子 Agent 或从 `summary()`、`history()`、`report()` 读到 `turn_finished` 时，取消该调用方针对目标回合尚未交付的自动提醒（这与用户侧 `read_through` 游标相互独立，见 [Agents](agents.md#等待与结果)）。只查进度、工具调用（`calls()`）、组员空闲状态、`recap()` 或等待超时仍会保留提醒。已启动的回合不撤回。失败和待决定事项照常通知。显式 `True` 始终回传全文，`False` 静默，手动 watch 独立生效。
 
 两种分页都按 seq 升序返回，limit 为 1–100。默认取最近一页，before 排除上界，
 指定 after 时从下界之后向前递增读取，空列表表示范围内没有记录。

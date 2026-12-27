@@ -11,9 +11,11 @@ Praxis 的 Daemon 持有所有会话，TUI 能够同时观测全部进度，模�
 | `worker-start --worktree new-child` | `praxis.spawn(..., worktree=True)` |
 | `send` | `praxis.session(x).send(text)` |
 | `ask` | `praxis.session(x).ask(question)` |
-| `worker_done` 与唤醒协调者 | `spawn` 与 `send` 默认 `notify="auto"`，目标回合的未读结果提醒发送方 |
+| `worker_done` 与唤醒协调者 | 子代理成功时默认保留未读摘要。需要完成后启动父回合时用 `notify=True`，仅记录结果可用 `submit_report` |
 | Run、`@all`、`@idle` | 组与组地址 |
 | 终端界面 | TUI 看板 |
+
+父回合可以用 `await child.wait()` 主动收取结果。子代理以 `queue` 向自己的父会话回报进度时，消息保留在收件箱，不会打断当前工作。需要用户决策时使用[提问](#提问)或审批。详见[自动提醒与回调](agents.md)。
 
 ## Worktree
 
