@@ -1,7 +1,7 @@
 // Single source for the Desktop Bridge contract shared with Web.
 // Types only: web/src/types/desktop-bridge.d.ts is generated from this file
 // by desktop/scripts/gen-bridge-types.mjs.
-export type DesktopProfileKind = "local" | "ssh" | "direct";
+export type DesktopProfileKind = "local" | "ssh" | "direct" | "relay";
 
 export type DesktopGatewayState =
   | "running"
@@ -186,4 +186,6 @@ export interface PraxisDesktopBridge extends DesktopBridgeCapabilities {
   updateSettings(patch: Partial<DesktopSettings>): Promise<DesktopSettings>;
   markReady(): void;
   onAction(listener: (action: DesktopShortcutAction) => void): () => void;
+  /// Fires when the Hub renames this host; the Web top bar can update in place.
+  onProfileNameChanged(listener: (name: string) => void): () => void;
 }

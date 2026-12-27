@@ -32,6 +32,15 @@ pub fn document() -> Value {
         .subschema_for::<types::DaemonStatusResult>()
         .to_value();
     add("daemon/status", p, r);
+    add(
+        "relay/manage",
+        generator
+            .subschema_for::<types::RelayManageParams>()
+            .to_value(),
+        generator
+            .subschema_for::<types::RelayManageResult>()
+            .to_value(),
+    );
 
     let r = generator
         .subschema_for::<types::DaemonStopResult>()

@@ -39,7 +39,7 @@ fn cancel_keeps_pending_messages_with_the_daemon_and_ctrl_z_takes_one_back() {
     ui.enter("message-two");
     ui.wait("待交付 · 1");
     ui.send("\x1b");
-    ui.wait("已取消 · 1 待交付");
+    ui.wait("已取消 · 1 已保留");
     let screen = ui.wait("已暂停");
     assert!(screen.contains("message-two"), "{screen}");
     let session = ui.session();
@@ -228,7 +228,7 @@ fn switching_back_to_a_session_shows_its_pending_count() {
     ui.wait("页 · ");
     ui.send("\r");
     ui.wait("已暂停");
-    let screen = ui.wait("1 待交付");
+    let screen = ui.wait("1 已保留");
     assert!(!screen.contains("页 · "), "{screen}");
     next.assert_calls(0);
 }

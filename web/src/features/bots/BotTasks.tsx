@@ -1,5 +1,6 @@
+import { createStore, useStore } from "zustand";
 import { useQuery } from "@tanstack/react-query";
-import { rpc } from "../../rpc/connection";
+import { rpc, showConnectedSession, useConnection } from "../../rpc/connection";
 import { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Bot, X } from "lucide-react";
 import type { SessionSummary } from "../../rpc/types.generated";
@@ -20,6 +21,9 @@ export function BotWelcome({ bot }: { bot: SessionSummary }) {
       <h2 className="mt-3 text-xl font-semibold [overflow-wrap:anywhere]">{botName(bot)}</h2>
       <p className="mt-2 mb-5 whitespace-pre-wrap text-sm leading-6 text-[var(--text-secondary)] [overflow-wrap:anywhere]">
         {bot.bot_instructions?.trim() || "告诉我你希望长期跟进的事情，也可以随时修改职责。"}
+      </p>
+      <p className="mb-3 text-xs text-[var(--text-muted)]">
+        直接输入任务即可开始，无需关联 Chat。以下快捷操作只添加草稿。
       </p>
       {!bot.archived_at && (
         <div className="flex flex-wrap gap-2">
@@ -86,10 +90,23 @@ export function BotTasks({
     dialog.current?.showModal();
   }, []);
   const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState<string[]>([]);
+  const conn = useConnection();
+  const key = ["bot-coordination", bot.session_id];
+  const initial = { selected: [] as string[], delegate: false, task: "" };
+  const { data: store } = useQuery(
+    {
+      queryKey: key,
+      initialData: () => createStore<typeof initial>(() => initial),
+      enabled: false,
+      gcTime: Infinity,
+    },
+    conn.queryClient,
+  );
+  const { selected, delegate, task } = useStore(store);
+  const update = store.setState;
+  const setSelected = (selected: string[]) => update({ selected });
   const [preview, setPreview] = useState<string>();
-  const [delegate, setDelegate] = useState(false);
-  const [task, setTask] = useState("");
+
   const targets = targetsFor(bot, chats);
   const chosen = targets.filter((s) => selected.includes(s.session_id));
   const visible = targets.filter((s) =>
@@ -102,22 +119,25 @@ export function BotTasks({
     <dialog
       ref={dialog}
       onCancel={onClose}
-      aria-label="协调 Chat"
+      aria-label="生成协调草稿"
       className="m-auto w-[min(36rem,94vw)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-sm text-[var(--text-primary)] shadow-xl backdrop:bg-black/40"
     >
       <form
         className="flex max-h-[90dvh] flex-col gap-3 p-4"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!ready) return;
-          useAppStore
+          const { selected, delegate, task } = store.getState();
+          const chosen = targets.filter((s) => selected.includes(s.session_id));
+          if (!chosen.length || chosen.length !== selected.length || (delegate && !task.trim())) return;
+          conn.store
             .getState()
             .appendToDraft(bot.session_id, taskDraft(chosen, delegate, task.trim() || "汇总进展和阻塞项。"));
+          update(initial);
           onClose();
         }}
       >
         <header className="flex items-center justify-between">
-          <h2 className="truncate font-semibold">{botName(bot)} · 协调 Chat</h2>
+          <h2 className="truncate font-semibold">{botName(bot)} · 生成协调草稿</h2>
           <button type="button" aria-label="关闭" className="p-2" onClick={onClose}>
             <X size={16} />
           </button>
@@ -162,6 +182,15 @@ export function BotTasks({
                 </label>
                 <button
                   type="button"
+                  className="p-2 text-xs text-[var(--signal)]"
+                  onClick={() => {
+                    if (showConnectedSession(conn, s.session_id)) onClose();
+                  }}
+                >
+                  打开原聊天
+                </button>
+                <button
+                  type="button"
                   aria-label={`查看摘要 ${s.name || s.title || s.session_id}`}
                   aria-expanded={preview === s.session_id}
                   className="p-2 text-xs text-[var(--signal)]"
@@ -201,9 +230,9 @@ export function BotTasks({
                 type="radio"
                 name="coordination"
                 checked={delegate === v}
-                onChange={() => setDelegate(v)}
+                onChange={() => update({ delegate: v })}
               />
-              {v ? "派发任务" : "只读汇总"}
+              {v ? "请 Bot 派发" : "只读汇总"}
             </label>
           ))}
         </div>
@@ -213,11 +242,11 @@ export function BotTasks({
           rows={3}
           placeholder={delegate ? "写明每个 Chat 要交付的结果" : "汇总进展和阻塞项。"}
           value={task}
-          onChange={(e) => setTask(e.target.value)}
+          onChange={(e) => update({ task: e.target.value })}
           className="shrink-0 rounded-md border border-[var(--border-default)] p-2"
         />
         <footer className="flex items-center justify-between gap-2 text-xs">
-          <span className="text-[var(--text-muted)]">核对草稿后手动发送</span>
+          <span className="text-[var(--text-muted)]">只写入 Bot 输入框，不向 Chat 发送</span>
           <button
             disabled={!ready}
             className="rounded-md bg-[var(--signal)] px-3 py-2 text-white disabled:opacity-50"

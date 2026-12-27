@@ -1,3 +1,4 @@
+import { createStore, useStore } from "zustand";
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Copy, RefreshCw, X } from "lucide-react";
@@ -66,21 +67,25 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
     drafts: Record<string, string>;
     pending?: ReturnType<typeof deliveryRequest>;
   };
-  const { data: draft } = useQuery<Draft>({
-    queryKey: draftKey,
-    enabled: false,
-    initialData: { grantId: "", drafts: {} },
-    gcTime: Infinity, // Cleared with this connection, including any unconfirmed request ID.
-  }, conn.queryClient);
-  const { grantId, drafts, pending } = draft;
+  const { data: store } = useQuery(
+    {
+      queryKey: draftKey,
+      enabled: false,
+      initialData: () => createStore<Draft>(() => ({ grantId: "", drafts: {} })),
+      gcTime: Infinity, // Cleared with this connection, including any unconfirmed request ID.
+    },
+    conn.queryClient,
+  );
+  const { grantId, drafts, pending } = useStore(store);
   const text = drafts[grantId] ?? "";
-  function updateDraft(changes: Partial<Draft>) {
-    conn.queryClient.setQueryData<Draft>(draftKey, (old) => ({ ...(old ?? draft), ...changes }));
+  function editText(key: string, value: string) {
+    store.setState((old) => ({ drafts: { ...old.drafts, [key]: value } }));
   }
   function setGrantId(grantId: string) {
-    updateDraft({ grantId });
+    if (dialog.current?.open && !store.getState().pending) store.setState({ grantId });
   }
   const [scopes, setScopes] = useState<Scope[]>(["send"]);
+  const [filter, setFilter] = useState("");
   const [lookup, setLookup] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -89,6 +94,18 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
   const target = botId ? parseTarget(raw, botId) : null;
   const selected = outbox.targets.find((t) => t.grant_id === grantId);
   const snapshot = selected && targetSnapshot(selected, outbox.deliveries);
+  const matches = outbox.targets.filter((t) => {
+    if (!filter.trim() || t === selected) return true;
+    const { working, scopes } = targetSnapshot(t, outbox.deliveries);
+    return [
+      t.session_id,
+      t.grant_id,
+      t.target_key,
+      fingerprint(t.target_key),
+      working == null ? "状态未知" : working ? "执行中" : "空闲",
+      ...(scopes ?? []).map((s) => scopeNames[s]),
+    ].some((v) => v.toLowerCase().includes(filter.trim().toLowerCase()));
+  });
   const allowed = (scope: Scope) => snapshot?.scopes?.includes(scope);
   const eligible = chats.filter(
     (c) => !c.archived_at && !c.parent && !c.bot_scope && c.bot_instructions == null,
@@ -118,7 +135,10 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
   async function refresh() {
     if (botId) {
       const list = await readOutbox(botId);
+      if (!dialog.current?.open) return;
       setOutbox(list);
+      const { grantId, pending } = store.getState();
+      if (!grantId && !pending && list.targets.length === 1) setGrantId(list.targets[0].grant_id);
       if (pending && list.deliveries.some((row) => row.delivery_id === pending.delivery_id)) {
         clearDraft(pending);
       }
@@ -143,13 +163,28 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
     setOutbox((old) => recordDelivery(old, row));
     setLookup(row.delivery_id);
   }
+  function textKey(request: ReturnType<typeof deliveryRequest>) {
+    return request.op === "review"
+      ? JSON.stringify([request.grant_id, request.parent_id, request.review_version])
+      : request.grant_id;
+  }
   function clearDraft(request: ReturnType<typeof deliveryRequest>) {
-    updateDraft({
-      pending: undefined,
-      drafts: "text" in request ? { ...drafts, [request.grant_id]: "" } : drafts,
+    store.setState((old) => {
+      if (old.pending?.delivery_id !== request.delivery_id) return old;
+      const next = { ...old.drafts };
+      if ("text" in request && next[textKey(request)] === request.text) delete next[textKey(request)];
+      return { ...old, drafts: next, pending: undefined };
     });
   }
   function submit(destination: BoundTarget, request: ReturnType<typeof deliveryRequest>) {
+    const current = store.getState();
+    if (busy || destination.grant_id !== request.grant_id || current.grantId !== request.grant_id) return;
+    if (
+      current.pending
+        ? current.pending.delivery_id !== request.delivery_id
+        : pending || ("text" in request && current.drafts[textKey(request)] !== request.text)
+    )
+      return;
     const label = operationNames[request.op];
     const detail = [
       `${label} · Chat ${destination.session_id}`,
@@ -163,7 +198,7 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
       .filter(Boolean)
       .join("\n");
     if (!["discover", "status", "result"].includes(request.op) && !window.confirm(detail)) return;
-    updateDraft({ pending: request });
+    store.setState({ pending: request });
     setLookup(request.delivery_id);
     void run(async () => {
       let row: Delivery;
@@ -171,7 +206,9 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
         row = await call<Delivery>(request);
       } catch (error) {
         if (!oversizedError(error)) throw error;
-        updateDraft({ pending: undefined });
+        store.setState((old) =>
+          old.pending?.delivery_id === request.delivery_id ? { ...old, pending: undefined } : old,
+        );
         setError("请求超限，已被拒绝。请缩短正文后重新确认。");
         return;
       }
@@ -222,7 +259,7 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
       <div className="flex max-h-[90dvh] flex-col p-4 [overflow-wrap:anywhere]">
         <header className="flex items-center justify-between gap-2 pb-3">
           <div>
-            <h2 className="font-semibold">{bot ? `${botName(bot)} · 跨机投递` : "跨机接收授权"}</h2>
+            <h2 className="font-semibold">{bot ? `${botName(bot)} · 直接派发与审阅` : "跨机接收授权"}</h2>
             <p className={muted}>
               当前主机 {conn.key}
               {bot && ` · Bot ${botId}`}
@@ -247,7 +284,10 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
           </p>
         )}
         <fieldset disabled={busy} className="min-h-0 min-w-0 space-y-4 overflow-y-auto">
-          <section className={section}>
+          <details className={section} open={!bot || !outbox.targets.length}>
+            <summary className="cursor-pointer">
+              {bot ? "添加或更新授权目标" : "授权 Bot 管理本机 Chat"}
+            </summary>
             <p className={muted}>
               {bot
                 ? "将 Bot 身份交给接收主机。对方在 Bots 列表的“跨机接收”中选择 Chat 授权。"
@@ -284,8 +324,6 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                 )}
               </>
             )}
-          </section>
-          <section className={section}>
             <label className="block space-y-1">
               <span>{bot ? "绑定接收主机" : "授权来源 Bot"}</span>
               <input
@@ -427,7 +465,7 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                 </button>
               </>
             )}
-          </section>
+          </details>
           {!bot ? (
             <section className={section}>
               <h3>本机授权 · {grants.length}</h3>
@@ -492,6 +530,19 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
             <>
               <section className={section}>
                 <h3>管理已授权的 Chat · {outbox.targets.length}</h3>
+                {!outbox.targets.length && !busy && (
+                  <p className={muted}>尚未绑定目标。展开上方授权设置，或关闭窗口直接与 Bot 对话。</p>
+                )}
+                {outbox.targets.length > 1 && (
+                  <input
+                    type="search"
+                    className={field}
+                    aria-label="筛选授权目标"
+                    placeholder="主机指纹、Chat、授权、状态或权限"
+                    value={filter}
+                    onChange={(e) => setFilter(e.target.value)}
+                  />
+                )}
                 <select
                   disabled={!!pending}
                   aria-label="已绑定目标"
@@ -500,7 +551,7 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                   onChange={(e) => setGrantId(e.target.value)}
                 >
                   <option value="">选择目标主机和 Chat</option>
-                  {outbox.targets.map((t) => (
+                  {matches.map((t) => (
                     <option key={t.grant_id} value={t.grant_id}>
                       {fingerprint(t.target_key)} · Chat {t.session_id} · {t.grant_id}
                     </option>
@@ -521,6 +572,9 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                       {snapshot.turn && ` · 回合 ${snapshot.turn}`}
                     </p>
                     <BotTakeover key={grantId} target={selected} onClose={onClose} />
+                    <p className={muted}>
+                      确认后直接投递到所选 Chat，不经过 Bot 输入框。登记后可在下方查询结果和审阅差异。
+                    </p>
                     <fieldset disabled={!!pending} className="space-y-2">
                       <div className="flex flex-wrap gap-2">
                         <button className={button} onClick={() => send({ op: "discover" })}>
@@ -545,9 +599,9 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                           rows={3}
                           className={field}
                           aria-label="投递内容"
-                          placeholder="输入任务、跟进消息、引导或审阅意见"
+                          placeholder="输入任务、跟进消息或引导"
                           value={text}
-                          onChange={(e) => updateDraft({ drafts: { ...drafts, [grantId]: e.target.value } })}
+                          onChange={(e) => editText(grantId, e.target.value)}
                         />
                       )}
                       <div className="flex flex-wrap gap-2">
@@ -558,7 +612,7 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                               disabled={!text.trim()}
                               onClick={() => send({ op: "send", text })}
                             >
-                              发送任务
+                              直接派发任务
                             </button>
                             <button
                               className={button}
@@ -587,6 +641,9 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                     <p className={muted}>
                       待核实 · {operationNames[pending.op]} · {pending.delivery_id}
                     </p>
+                    <button className={button} onClick={() => get(pending.delivery_id)}>
+                      核对原请求
+                    </button>
                     <button className={button} onClick={() => submit(selected, pending)}>
                       重试原请求
                     </button>
@@ -616,6 +673,10 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                   const receipt = row.receipt;
                   const op = row.op ?? "send";
                   const review = reviewSubject(row);
+                  const reviewKey = review
+                    ? JSON.stringify([row.grant_id, review.parent_id, review.review_version])
+                    : "";
+                  const opinion = drafts[reviewKey] ?? "";
                   const task = op === "send" || op === "followup";
                   return (
                     <article
@@ -662,6 +723,9 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                           {receipt.scopes?.map((s) => scopeNames[s]).join("、")}
                         </p>
                       )}
+                      {destination && (task || receipt?.delivery) && (
+                        <BotTakeover target={destination} onClose={onClose} />
+                      )}
                       {receipt && <TaskResult receipt={receipt} />}
                       {receipt?.delivery && (
                         <>
@@ -686,9 +750,14 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                           className="border-l-2 border-[var(--border-default)] pl-2"
                         >
                           <p className={muted}>
-                            审阅 · {review.actor.bot_id ? `Bot ${review.actor.bot_id}` :
-                              review.actor.user ?? review.actor.device ?? review.actor.session ?? review.actor.role} · 原投递 {review.parent_id}{" "}
-                            {review.turn_id && ` · 回合 ${review.turn_id}`}
+                            审阅 ·{" "}
+                            {review.actor.bot_id
+                              ? `Bot ${review.actor.bot_id}`
+                              : (review.actor.user ??
+                                review.actor.device ??
+                                review.actor.session ??
+                                review.actor.role)}{" "}
+                            · 原投递 {review.parent_id} {review.turn_id && ` · 回合 ${review.turn_id}`}
                             {review.review_version != null && ` · 差异版本 ${review.review_version}`}
                           </p>
                           <p className="whitespace-pre-wrap">{review.text}</p>
@@ -742,13 +811,23 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                           !pending &&
                           allowed("send") &&
                           allowed("review") && (
-                            <button
-                              className={button}
-                              disabled={!text.trim()}
-                              onClick={() => send({ op: "review", ...review, text })}
-                            >
-                              提交对版本 {review.review_version} 的意见
-                            </button>
+                            <div className="w-full space-y-2">
+                              <textarea
+                                className={field}
+                                rows={2}
+                                aria-label={`审阅 ${review.parent_id} 版本 ${review.review_version}`}
+                                placeholder={`对差异版本 ${review.review_version} 提交审阅意见`}
+                                value={opinion}
+                                onChange={(e) => editText(reviewKey, e.target.value)}
+                              />
+                              <button
+                                className={button}
+                                disabled={!opinion.trim()}
+                                onClick={() => send({ op: "review", ...review, text: opinion })}
+                              >
+                                提交对版本 {review.review_version} 的意见
+                              </button>
+                            </div>
                           )}
                       </div>
                     </article>
@@ -777,14 +856,16 @@ function Evidence({ evidence }: { evidence: ReviewEvidence }) {
         </details>
       ))}
       <p className={muted}>
-        工具结果 {evidence.tool_results.length}{evidence.tool_results_truncated && " · 仅显示最近 16 条"}
+        工具结果 {evidence.tool_results.length}
+        {evidence.tool_results_truncated && " · 仅显示最近 16 条"}
       </p>
       {evidence.tool_results.map((call) => (
         <details key={call.seq}>
           <summary className="cursor-pointer break-all">
             {call.call_id ?? `调用 #${call.seq}`}
             {call.exit_code != null && ` · 退出码 ${call.exit_code}`}
-            {call.timed_out && " · 超时"}{call.error && " · 出错"}
+            {call.timed_out && " · 超时"}
+            {call.error && " · 出错"}
           </summary>
           <pre className="max-h-64 overflow-auto whitespace-pre-wrap text-xs">
             {[call.output, call.error].filter(Boolean).join("\n")}

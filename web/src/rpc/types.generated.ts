@@ -9,6 +9,72 @@
  */
 export type BridgeState = "running" | "exited" | "failed";
 /**
+ * Device management on the authenticated owner's current connection.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "RelayManageParams".
+ */
+export type RelayManageParams =
+  | {
+      op: "list";
+    }
+  | {
+      op: "pair";
+      site: string;
+      app?: string | null;
+    }
+  | {
+      op: "poll";
+      invitation: string;
+    }
+  | {
+      op: "confirm";
+      invitation: string;
+      device: string;
+    }
+  | {
+      op: "cancel";
+      invitation: string;
+    }
+  | {
+      op: "revoke";
+      device: string;
+    };
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "RelayManageResult".
+ */
+export type RelayManageResult =
+  | {
+      state: "sites";
+      sites: RelaySite[];
+      errors: string[];
+    }
+  | {
+      state: "invitation";
+      invitation: string;
+      url: string;
+      qr?: string | null;
+      ttl_secs: number;
+    }
+  | {
+      state: "waiting";
+    }
+  | {
+      state: "confirm";
+      device: string;
+    }
+  | {
+      state: "paired";
+      device: string;
+    }
+  | {
+      state: "cancelled";
+    }
+  | {
+      state: "revoked";
+    };
+/**
  * An operation that opens a turn. The writer gives it a turn id.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -787,6 +853,17 @@ export interface DaemonRuntimeStats1 {
   max_running_agents?: number | null;
   max_wake_depth?: number | null;
   max_unattended_wakes?: number | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "RelaySite".
+ */
+export interface RelaySite {
+  site: string;
+  name: string;
+  relay: string;
+  app?: string | null;
+  devices: string[];
 }
 /**
  * Empty result object for `daemon/stop`.
@@ -4749,6 +4826,7 @@ export const PRAXIS_PROTOCOL_VERSION = 2 as const;
 export interface RpcMethodMap {
   "initialize": { params: InitializeParams; result: InitializeResult };
   "daemon/status": { params: DaemonStatusParams; result: DaemonStatusResult };
+  "relay/manage": { params: RelayManageParams; result: RelayManageResult };
   "daemon/stop": { params: Record<string, never> | undefined; result: DaemonStopResult };
   "daemon/logs": { params: DaemonLogsParams; result: DaemonLogsResult };
   "turn/start": { params: TurnStartParams; result: TurnStartResult };

@@ -851,6 +851,15 @@ pub async fn pair_handler(
     resp
 }
 
+pub fn pair_qr(url: &str) -> Option<String> {
+    let code = qrcode::QrCode::new(url.as_bytes()).ok()?;
+    Some(
+        code.render::<qrcode::render::svg::Color>()
+            .min_dimensions(256, 256)
+            .build(),
+    )
+}
+
 pub async fn pair_code_handler(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -870,7 +879,12 @@ pub async fn pair_code_handler(
         }))
         .into_response();
     };
+    let qr = headers
+        .get(header::ORIGIN)
+        .and_then(|origin| origin.to_str().ok())
+        .and_then(|origin| pair_qr(&format!("{origin}/?pair={code}")));
     Json(serde_json::json!({
+        "qr": qr,
         "code": code,
         "ttl_secs": ttl_secs,
     }))

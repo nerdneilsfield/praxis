@@ -1,6 +1,6 @@
 import type { RpcSocket } from "../rpc/client";
 import { closeConnection, openConnection, prefixedStorage } from "../rpc/connection";
-import { AccessDenied, HostAuthenticationError, connect, type Host } from "./transport";
+import { AccessDenied, HostAuthenticationError, connect, deviceId, type Host } from "./transport";
 import { browserSyncPlatform } from "../rpc/sync";
 import { RelayHttp } from "./http";
 
@@ -63,12 +63,13 @@ export async function openWorkspace(host: Host, denied: (message: string) => voi
   const storage = window.localStorage;
   const frame = window.parent.praxisHostFrame?.(window, host.alias);
   if (!frame) throw new Error("请从主机列表打开工作台。");
+  const currentDevice = await deviceId(host);
   const conn = openConnection({
     key: host.alias,
     label: host.name,
     platform: {
       ...browserSyncPlatform,
-      isVisible: () => frame.visible() && browserSyncPlatform.isVisible(),
+      isVisible: () => frame.current() && browserSyncPlatform.isVisible(),
     },
     storage: prefixedStorage(storage, prefix),
     socketFactory: () => relaySocket(host, undefined, (message) => {
@@ -76,6 +77,7 @@ export async function openWorkspace(host: Host, denied: (message: string) => voi
       denied(message);
     }, (connection) => { http = connection; }),
   }, frame.directory);
+  conn.relayDeviceId = currentDevice;
   conn.present = frame.present;
   conn.isPresented = frame.visible;
   const { client } = conn;

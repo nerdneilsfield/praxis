@@ -165,6 +165,12 @@ if (!gotLock) {
           void winMgr.connectProfile(profileId);
         }
       },
+      onFocusSession: (profileId, sessionId) => {
+        void winMgr.focusSession(profileId, sessionId);
+      },
+      onTileProfileWindows: () => {
+        winMgr.tileProfileWindows();
+      },
       onHibernateAllIdle: () => {
         winMgr.hibernateAllIdleWindows();
       },

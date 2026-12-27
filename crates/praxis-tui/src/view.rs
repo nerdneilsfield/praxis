@@ -751,6 +751,17 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
         Span::styled(format!("{mark} "), theme::fg(color)),
         Span::styled(state, theme::fg(color)),
     ];
+    let retained = app
+        .inbox
+        .iter()
+        .filter(|item| !item.delivered && item.paused)
+        .count();
+    if retained > 0 {
+        head.push(Span::styled(
+            format!(" · {retained} 已保留"),
+            theme::fg(theme::palette().violet),
+        ));
+    }
     let pending = app.pending_count();
     if pending > 0 {
         head.push(Span::styled(

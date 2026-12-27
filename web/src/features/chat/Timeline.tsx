@@ -1,3 +1,4 @@
+import { BotDraftDialog, BotDraftSource } from "./BotDraft";
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -312,7 +313,7 @@ type TimelineItem =
       text: string;
     };
 
-type Message = Extract<TimelineItem, { kind: "user" | "assistant" }>;
+export type Message = Extract<TimelineItem, { kind: "user" | "assistant" }>;
 interface Preview {
   files: { path: string; status: string; diff: string | null; truncated: boolean; binary: boolean }[];
   conflicts: string[];
@@ -1700,14 +1701,14 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
 
     const contextMenu = (event: React.MouseEvent) => {
       const selection = window.getSelection();
-      if (selection?.rangeCount && !selection.isCollapsed &&
-          selection.getRangeAt(0).intersectsNode(event.target as Node)) return;
+      if (selection && !selection.isCollapsed &&
+          (!event.currentTarget.contains(selection.anchorNode) || !event.currentTarget.contains(selection.focusNode))) return;
       event.preventDefault();
       if (item.kind === "user" || item.kind === "assistant") onMenu(event, item);
     };
     const exportActions = item.kind === "user" || (item.kind === "assistant" && item.text) ? (
       <div className={`flex items-center gap-1 ${exportSelecting ? "" : "opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100"}`}>
-        <button type="button" aria-label="更多消息操作" className="rounded px-1 hover:bg-[var(--bg-hover)]"
+        <button type="button" aria-label="更多消息操作" onMouseDown={(event) => event.preventDefault()} className="rounded px-1 hover:bg-[var(--bg-hover)]"
           onClick={(event) => onMenu(event, item)}>•••</button>
         <button type="button" title="导出此消息为 Markdown" aria-label="导出此消息为 Markdown"
           className="rounded p-1 hover:bg-[var(--bg-hover)]" onClick={() => downloadChat(sessionId, [item], true)}>
@@ -3671,13 +3672,16 @@ export const Timeline: React.FC<TimelineProps> = ({
     queryFn: () => rpc.call("sessions/list", { all: true, include_archived: true }),
     select: (data) => data.sessions.find((entry) => entry.session_id === sessionId)?.can_redo,
   });
-  const [menu, setMenu] = useState<{ message: Message; x: number; y: number }>();
+  const [menu, setMenu] = useState<{ message: Message; selection: string; x: number; y: number }>();
+  const [handoff, setHandoff] = useState<{ message: Message; selection: string }>();
+  const inBot = useAppStore((s) => s.botRoute === sessionId);
   const [preview, setPreview] = useState<Preview>();
-  useSuspendNativeBrowser(Boolean(menu || preview));
+  useSuspendNativeBrowser(Boolean(menu || preview || handoff));
   const [pending, setPending] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     setMenu(undefined);
+    setHandoff(undefined);
     setPreview(undefined);
   }, [sessionId]);
   useEffect(() => {
@@ -3741,13 +3745,15 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      <BotDraftSource sessionId={sessionId} />
+      {handoff && <BotDraftDialog sessionId={sessionId} message={handoff.message} selection={handoff.selection} onClose={() => setHandoff(undefined)} />}
       {!isAcp && canRedo && (
         <button type="button" disabled={busy || pending} className="self-center p-2 text-xs text-[var(--accent)] disabled:opacity-50"
           onClick={() => void runChange()}>重做</button>
       )}
       {(menu || preview) && (
         <dialog ref={dialog} className="fixed m-auto rounded-lg bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xl backdrop:bg-black/30"
-          style={menu ? { margin: 0, left: Math.min(menu.x, innerWidth - 160), top: Math.min(menu.y, innerHeight - 230) } : undefined}
+          style={menu ? { margin: 0, left: Math.min(menu.x, innerWidth - 160), top: Math.max(0, Math.min(menu.y, innerHeight - 280)) } : undefined}
           onCancel={() => { setMenu(undefined); setPreview(undefined); }}
           onClick={(event) => {
             if (event.target === event.currentTarget) {
@@ -3760,8 +3766,9 @@ export const Timeline: React.FC<TimelineProps> = ({
               onClick={() => setMenu(undefined)}>
               <button onClick={() => setHighlightSeq(sessionId, menu.message.seq)}>跳转到此消息</button>
               <button onClick={async () => {
-                if (!await copyText(menu.message.text)) pushToast("error", "复制失败");
-              }}>复制</button>
+                if (!await copyText(menu.selection || menu.message.text)) pushToast("error", "复制失败");
+              }}>{menu.selection ? "复制选区" : "复制"}</button>
+              {!inBot && <button onClick={() => setHandoff(menu)}>交给 Bot</button>}
               <button onClick={() => downloadChat(sessionId, [menu.message], true)}>导出 Markdown</button>
               <button disabled={isAcp || !menu.message.turnId} onClick={() =>
                 handleForkAt(menu.message.turnId, menu.message.kind === "user" ? "before" : "after")}>分叉</button>
@@ -4120,7 +4127,13 @@ export const Timeline: React.FC<TimelineProps> = ({
                       onSelectExport={selectExport}
                       onFavoriteMessage={handleFavoriteMessage}
                       onOpenFavoritePost={handleOpenFavoritePost}
-                      onMenu={(event, message) => setMenu({ message, x: event.clientX, y: event.clientY })}
+                      onMenu={(event, message) => {
+                        const range = window.getSelection();
+                        const card = event.currentTarget.closest(".praxis-timeline-card");
+                        const selection = range && card?.contains(range.anchorNode) && card.contains(range.focusNode)
+                          ? range.toString() : "";
+                        setMenu({ message, selection, x: event.clientX, y: event.clientY });
+                      }}
                       onRevertTurn={handleRevertTurn}
                       favoritedTarget={
                         item.kind === "assistant"

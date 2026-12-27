@@ -8,7 +8,7 @@ export function BotTakeover({ target, onClose }: { target: Target; onClose: () =
   const source = useConnection();
   const generation = source.generation;
   const online = useConnections().filter((c) => c.client.getState() === "connected");
-  const [key, setKey] = useState("");
+  const [key, setKey] = useState(() => online.find((c) => c.instanceKey === target.target_key)?.key ?? "");
   const [message, setMessage] = useState("");
   const [checking, setChecking] = useState(false);
   const conn = online.find((c) => c.key === key);
@@ -19,14 +19,18 @@ export function BotTakeover({ target, onClose }: { target: Target; onClose: () =
     setMessage("");
     try {
       // Owner identity on the chosen connection, never the Bot's delegation.
-      const identity = (await conn.client.call("bot/delivery", { op: "identity" })) as { public_key: string };
+      const identity = (await conn.client.call("bot/delivery", {
+        op: "identity",
+      })) as { public_key: string };
       if (!root.current || !isActiveConnection(source, generation) || conn.client.getInitInfo() !== auth)
         return;
       if (identity.public_key !== target.target_key) {
         setMessage("主机指纹不符，请选择目标 Chat 所在的连接。");
         return;
       }
-      const resolved = await conn.client.call("session/resolve", { reference: target.session_id });
+      const resolved = await conn.client.call("session/resolve", {
+        reference: target.session_id,
+      });
       if (!root.current || !isActiveConnection(source, generation)) return;
       if (
         !auth ||
@@ -69,7 +73,7 @@ export function BotTakeover({ target, onClose }: { target: Target; onClose: () =
           disabled={!conn || checking}
           onClick={() => void open()}
         >
-          {checking ? "核对中…" : "核对并接手 Chat"}
+          {checking ? "核对中…" : "打开原聊天并接手"}
         </button>
       </div>
       <p role="status" className="text-xs text-[var(--text-muted)]">

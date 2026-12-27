@@ -33,6 +33,9 @@ export function assertPlatformSupportsKind(
   kind: DesktopProfileKind,
   platform: NodeJS.Platform,
 ): void {
+  if (kind === "relay") {
+    return;
+  }
   if (kind === "local" && platform === "win32") {
     throw new Error(
       "Windows 不支持本机（local）连接，请改用 SSH（WSL2 需启用 sshd）或直接 URL 连接",
@@ -76,6 +79,65 @@ export function validateDirectUrl(raw: string | undefined): string {
     return normalized.replace(/\/$/, "");
   }
   return normalized;
+}
+
+/// Validate a Relay/Hosted address. The fragment is where a Hosted invite
+/// carries its one-time secret, so the stored address never includes it.
+export function validateRelayUrl(raw: string | undefined): string {
+  const value = (raw ?? "").trim();
+  if (!value) {
+    throw new Error("请填写 Relay / Hosted 地址或邀请链接");
+  }
+  if (/[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error("Relay 地址不能包含控制字符");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error("Relay 地址格式无效，请输入完整的 https:// 地址或 Hosted 邀请链接");
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("Relay 地址仅允许 https://（本机开发可使用 http://）");
+  }
+  const loopback =
+    parsed.hostname === "localhost" ||
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "[::1]";
+  if (parsed.protocol === "http:" && !loopback) {
+    throw new Error("远端 Relay / Hosted 地址必须使用 https://");
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error("禁止在 Relay 地址中内嵌用户名或密码");
+  }
+  parsed.hash = "";
+  return parsed.toString();
+}
+
+/// Whether a raw Relay URL carries a Hosted one-time invite fragment.
+export function hasRelayInvite(raw: string | undefined): boolean {
+  const value = (raw ?? "").trim();
+  if (!value) return false;
+  const hash = value.indexOf("#");
+  return hash >= 0 && hash < value.length - 1;
+}
+
+/// Validate an invite URL for one-time opening in the profile's isolated
+/// window. The caller passes it directly to loadURL and must never persist the
+/// returned value (the saved profile only keeps the sanitized base address).
+export function relayInviteUrl(raw: string | undefined): string {
+  const value = (raw ?? "").trim();
+  if (!value) {
+    throw new Error("请填写 Relay / Hosted 邀请链接");
+  }
+  const sanitized = validateRelayUrl(value);
+  if (!hasRelayInvite(value)) {
+    throw new Error("邀请链接缺少配对片段，无法打开一次性邀请");
+  }
+  const base = new URL(sanitized);
+  const hash = value.slice(value.indexOf("#") + 1);
+  base.hash = hash;
+  return base.toString();
 }
 
 export function checkSafeStorage(
@@ -191,6 +253,8 @@ export class ProfileStore {
       profile.sshHost = validateSshHost(profile.sshHost);
     } else if (profile.kind === "direct") {
       profile.url = validateDirectUrl(profile.url);
+    } else if (profile.kind === "relay") {
+      profile.url = validateRelayUrl(profile.url);
     }
 
     return {
@@ -228,6 +292,9 @@ export class ProfileStore {
       sshHost = validateSshHost(input.sshHost);
       preferredPort = allocatePreferredPort(others, existing?.preferredPort);
       defaultName = sshHost;
+    } else if (input.kind === "relay") {
+      url = validateRelayUrl(input.url);
+      defaultName = `Relay · ${new URL(url).host}`;
     } else {
       url = validateDirectUrl(input.url);
       defaultName = new URL(url).host;
@@ -235,7 +302,9 @@ export class ProfileStore {
 
     const name = normalizeOptional(input.name) ?? defaultName;
 
-    if (input.kind === "direct") {
+    if (input.kind === "relay") {
+      delete data.encryptedTokens[id];
+    } else if (input.kind === "direct") {
       const trimmedToken = input.token?.trim();
       if (trimmedToken) {
         const storageStatus = checkSafeStorage(this.safeStorage, this.platform);
@@ -255,8 +324,9 @@ export class ProfileStore {
       id,
       name,
       kind: input.kind,
-      workspace,
-      binaryPath: input.kind === "direct" ? undefined : binaryPath,
+      workspace: input.kind === "relay" ? undefined : workspace,
+      binaryPath:
+        input.kind === "direct" || input.kind === "relay" ? undefined : binaryPath,
       preferredPort,
       sshHost,
       url,
@@ -422,7 +492,8 @@ function isValidStoredProfile(entry: unknown): entry is ConnectionProfile {
   const hasValidKind =
     candidate.kind === "local" ||
     candidate.kind === "ssh" ||
-    candidate.kind === "direct";
+    candidate.kind === "direct" ||
+    candidate.kind === "relay";
   return hasValidId && hasValidKind;
 }
 

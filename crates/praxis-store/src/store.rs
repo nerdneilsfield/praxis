@@ -1370,7 +1370,11 @@ fn pending_inbox_count_on(db: &Connection, session: &str, include_retained: bool
             "SELECT COUNT(*) FROM events
              WHERE session_id=?1
                AND kind IN ('inbox_queued','inbox_steered','inbox_redirected')
-               AND (?2 OR payload->>'paused' IS NOT 1)
+               AND (payload->>'paused' IS NOT 1 OR (?2 AND NOT EXISTS (
+                   SELECT 1 FROM sessions child
+                   WHERE child.id=events.payload->>'from' AND child.parent_session=?1
+                     AND events.kind='inbox_queued' AND events.payload->>'question_id' IS NULL
+               )))
                AND seq NOT IN (
                  SELECT CAST(json_extract(payload,'$.source_seq') AS INTEGER)
                  FROM events
@@ -5421,6 +5425,21 @@ mod tests {
         h.event_in("auto", "auto_started", &json!({"budget": {}}))
             .unwrap();
         h.event_in("t1", "turn_started", &json!({})).unwrap();
+        assert_eq!(candidates(), vec![h.session.clone()]);
+        connect(&fx.state)
+            .unwrap()
+            .execute(
+                "INSERT INTO sessions(id, workspace, config, snapshot_id, parent_session)
+             SELECT 'child', workspace, config, snapshot_id, id FROM sessions WHERE id=?1",
+                [&h.session],
+            )
+            .unwrap();
+        h.event_in(
+            "inbox",
+            "inbox_queued",
+            &json!({"paused": true, "from": "child"}),
+        )
+        .unwrap();
         assert_eq!(candidates(), vec![h.session.clone()]);
         h.event_in("inbox", "inbox_queued", &json!({"paused": true}))
             .unwrap();

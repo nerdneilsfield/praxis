@@ -6,6 +6,7 @@ import type {
   DesktopRect,
   DesktopSettings,
   HubConnectOptions,
+  HubRelayInviteInput,
   ProfileInput,
 } from "../shared/types";
 import type { ProfileStore } from "./profiles";
@@ -207,10 +208,18 @@ export function registerIpcHandlers(
     };
   });
 
-  ipcMain.handle("hub:saveProfile", (event, input: ProfileInput) => {
+  ipcMain.handle("hub:saveProfile", async (event, input: ProfileInput) => {
     assertHubCaller(event);
     try {
+      const confirmation = winMgr.confirmProfileSave(input);
+      if (!confirmation.ok) {
+        return { ok: false, error: confirmation.error };
+      }
       const profile = store.saveProfile(input);
+      const applyError = await winMgr.handleProfileSaved(profile, true);
+      if (applyError) {
+        return { ok: false, error: applyError, profile };
+      }
       return { ok: true, profile };
     } catch (err) {
       return {
@@ -265,6 +274,28 @@ export function registerIpcHandlers(
     }
     return winMgr.hibernateProfileWindow(id.trim());
   });
+
+  ipcMain.handle("hub:openRelayInvite", async (event, input: HubRelayInviteInput) => {
+    assertHubCaller(event);
+    const url = typeof input?.url === "string" ? input.url : "";
+    const name = typeof input?.name === "string" ? input.name : undefined;
+    const profileId =
+      typeof input?.profileId === "string" ? input.profileId.trim() : "";
+    if (!profileId) {
+      return { ok: false, error: "打开 Relay 邀请前需要先选择或保存 Relay 主机" };
+    }
+    return winMgr.openRelayInvite({ url, name, profileId });
+  });
+
+  ipcMain.handle(
+    "hub:tileProfileWindows",
+    (event, leftId?: unknown, rightId?: unknown) => {
+      assertHubCaller(event);
+      const left = typeof leftId === "string" && leftId.trim() ? leftId.trim() : undefined;
+      const right = typeof rightId === "string" && rightId.trim() ? rightId.trim() : undefined;
+      return winMgr.tileProfileWindows(left, right);
+    },
+  );
 
   ipcMain.handle("hub:refreshSshHosts", (event) => {
     assertHubCaller(event);

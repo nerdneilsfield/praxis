@@ -35,10 +35,14 @@ const el = {
   quickLocalBtn: mustGet<HTMLButtonElement>("quick-local-btn"),
   quickLocalWs: mustGet<HTMLInputElement>("quick-local-ws"),
   quickLocalBrowse: mustGet<HTMLButtonElement>("quick-local-browse"),
+  quickRelayUrl: mustGet<HTMLInputElement>("quick-relay-url"),
+  quickRelayOpen: mustGet<HTMLButtonElement>("quick-relay-open"),
+  tileWindowsBtn: mustGet<HTMLButtonElement>("tile-windows-btn"),
   profilesList: mustGet<HTMLDivElement>("profiles-list"),
   newProfileBtn: mustGet<HTMLButtonElement>("new-profile-btn"),
   formTitle: mustGet<HTMLHeadingElement>("form-title"),
   cancelEditBtn: mustGet<HTMLButtonElement>("cancel-edit-btn"),
+  editLiveNote: mustGet<HTMLParagraphElement>("edit-live-note"),
   profileForm: mustGet<HTMLFormElement>("profile-form"),
   formId: mustGet<HTMLInputElement>("form-id"),
   kindTabs: mustGet<HTMLDivElement>("kind-tabs"),
@@ -48,6 +52,8 @@ const el = {
   sshChips: mustGet<HTMLDivElement>("ssh-chips"),
   sshWslNote: mustGet<HTMLParagraphElement>("ssh-wsl-note"),
   directSection: mustGet<HTMLDivElement>("direct-section"),
+  relaySection: mustGet<HTMLDivElement>("relay-section"),
+  formRelayUrl: mustGet<HTMLInputElement>("form-relay-url"),
   formUrl: mustGet<HTMLInputElement>("form-url"),
   formToken: mustGet<HTMLInputElement>("form-token"),
   clearTokenRow: mustGet<HTMLDivElement>("clear-token-row"),
@@ -131,6 +137,7 @@ function platformLabel(platform: string): string {
 function kindBadge(kind: DesktopProfileKind): { label: string; cls: string } {
   if (kind === "local") return { label: "本机", cls: "kind-local" };
   if (kind === "ssh") return { label: "SSH", cls: "kind-ssh" };
+  if (kind === "relay") return { label: "Relay", cls: "kind-relay" };
   return { label: "直连", cls: "kind-direct" };
 }
 
@@ -142,8 +149,9 @@ function applyKindVisibility(kind: DesktopProfileKind): void {
   }
   el.sshSection.classList.toggle("hidden", kind !== "ssh");
   el.directSection.classList.toggle("hidden", kind !== "direct");
-  el.workspaceField.classList.toggle("hidden", kind === "direct");
-  el.advancedDetails.classList.toggle("hidden", kind === "direct");
+  el.relaySection.classList.toggle("hidden", kind !== "relay");
+  el.workspaceField.classList.toggle("hidden", kind !== "local" && kind !== "ssh");
+  el.advancedDetails.classList.toggle("hidden", kind !== "local" && kind !== "ssh");
 }
 
 function renderPlatformControls(): void {
@@ -281,7 +289,7 @@ function renderProfiles(): void {
     const parts: string[] = [];
     if (profile.kind === "ssh" && profile.sshHost) {
       parts.push(profile.sshHost);
-    } else if (profile.kind === "direct" && profile.url) {
+    } else if ((profile.kind === "direct" || profile.kind === "relay") && profile.url) {
       parts.push(profile.url);
     } else {
       parts.push("127.0.0.1");
@@ -304,19 +312,30 @@ function renderProfiles(): void {
       const focusBtn = document.createElement("button");
       focusBtn.type = "button";
       focusBtn.className = "btn btn-primary btn-sm";
-      focusBtn.textContent = "聚焦窗口";
+      focusBtn.textContent = "切换";
+      focusBtn.title = "切换并聚焦此主机窗口";
       focusBtn.addEventListener("click", () => void handleFocusProfile(profile.id));
       actions.appendChild(focusBtn);
 
-      const hibBtn = document.createElement("button");
-      hibBtn.type = "button";
-      hibBtn.className = "btn btn-secondary btn-sm";
-      hibBtn.textContent = "休眠";
-      hibBtn.addEventListener(
-        "click",
-        () => void handleHibernateProfile(profile.id),
-      );
-      actions.appendChild(hibBtn);
+      const tileBtn = document.createElement("button");
+      tileBtn.type = "button";
+      tileBtn.className = "btn btn-secondary btn-sm";
+      tileBtn.textContent = "并排";
+      tileBtn.title = "与最近另一台运行中的主机左右并排，保留各自草稿";
+      tileBtn.addEventListener("click", () => void handleTileActive(profile.id));
+      actions.appendChild(tileBtn);
+
+      if (profile.kind !== "relay") {
+        const hibBtn = document.createElement("button");
+        hibBtn.type = "button";
+        hibBtn.className = "btn btn-secondary btn-sm";
+        hibBtn.textContent = "休眠";
+        hibBtn.addEventListener(
+          "click",
+          () => void handleHibernateProfile(profile.id),
+        );
+        actions.appendChild(hibBtn);
+      }
     } else if (isHibernated) {
       const wakeBtn = document.createElement("button");
       wakeBtn.type = "button";
@@ -332,18 +351,35 @@ function renderProfiles(): void {
       connectBtn.addEventListener("click", () => void handleConnectProfile(profile.id));
       actions.appendChild(connectBtn);
 
-      const newWinBtn = document.createElement("button");
-      newWinBtn.type = "button";
-      newWinBtn.className = "btn btn-secondary btn-sm";
-      newWinBtn.textContent = "新窗口";
-      newWinBtn.addEventListener(
+      if (profile.kind !== "relay") {
+        const newWinBtn = document.createElement("button");
+        newWinBtn.type = "button";
+        newWinBtn.className = "btn btn-secondary btn-sm";
+        newWinBtn.textContent = "新窗口";
+        newWinBtn.addEventListener(
+          "click",
+          () =>
+            void handleConnectProfile(profile.id, "connect", {
+              newWindow: true,
+            }),
+        );
+        actions.appendChild(newWinBtn);
+      }
+
+      const sideBtn = document.createElement("button");
+      sideBtn.type = "button";
+      sideBtn.className = "btn btn-secondary btn-sm";
+      sideBtn.textContent = "并排打开";
+      sideBtn.title = "在另一主机窗口旁并排打开此主机";
+      sideBtn.addEventListener(
         "click",
         () =>
           void handleConnectProfile(profile.id, "connect", {
             newWindow: true,
+            sideBySide: true,
           }),
       );
-      actions.appendChild(newWinBtn);
+      actions.appendChild(sideBtn);
     }
 
     const editBtn = document.createElement("button");
@@ -480,9 +516,11 @@ function resetForm(): void {
   el.formId.value = "";
   el.formTitle.textContent = "新建连接配置";
   el.cancelEditBtn.classList.add("hidden");
+  el.editLiveNote.classList.add("hidden");
   el.formName.value = "";
   el.formSshHost.value = "";
   el.formUrl.value = "";
+  el.formRelayUrl.value = "";
   el.formToken.value = "";
   el.formClearToken.checked = false;
   el.clearTokenRow.classList.add("hidden");
@@ -499,9 +537,11 @@ function populateFormForEdit(profile: ConnectionProfile): void {
   el.formId.value = profile.id;
   el.formTitle.textContent = `编辑配置：${profile.name}`;
   el.cancelEditBtn.classList.remove("hidden");
+  el.editLiveNote.classList.remove("hidden");
   el.formName.value = profile.name;
   el.formSshHost.value = profile.sshHost ?? "";
-  el.formUrl.value = profile.url ?? "";
+  el.formUrl.value = profile.kind === "direct" ? (profile.url ?? "") : "";
+  el.formRelayUrl.value = profile.kind === "relay" ? (profile.url ?? "") : "";
   el.formToken.value = "";
   el.formClearToken.checked = false;
   el.clearTokenRow.classList.toggle(
@@ -517,21 +557,76 @@ function populateFormForEdit(profile: ConnectionProfile): void {
 }
 
 function collectFormInput(): ProfileInput {
+  const relay = selectedKind === "relay";
   return {
     id: el.formId.value.trim() || undefined,
     name: el.formName.value,
     kind: selectedKind,
     sshHost: selectedKind === "ssh" ? el.formSshHost.value : undefined,
-    url: selectedKind === "direct" ? el.formUrl.value : undefined,
+    url: relay
+      ? el.formRelayUrl.value
+      : selectedKind === "direct"
+        ? el.formUrl.value
+        : undefined,
     token:
       selectedKind === "direct" && !el.formToken.disabled
         ? el.formToken.value
         : undefined,
     clearToken:
       selectedKind === "direct" ? el.formClearToken.checked : undefined,
-    workspace: selectedKind === "direct" ? undefined : el.formWorkspace.value,
-    binaryPath: selectedKind === "direct" ? undefined : el.formBinary.value,
+    workspace:
+      selectedKind === "local" || selectedKind === "ssh"
+        ? el.formWorkspace.value
+        : undefined,
+    binaryPath:
+      selectedKind === "local" || selectedKind === "ssh"
+        ? el.formBinary.value
+        : undefined,
   };
+}
+
+function relayInviteInputError(raw: string): string | null {
+  const value = raw.trim();
+  if (!value) return "请填写 Relay / Hosted 邀请链接";
+  if (/[\x00-\x1f\x7f]/.test(value)) return "Relay 地址不能包含控制字符";
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return "邀请链接格式无效，请输入完整的 https:// 地址";
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return "禁止在 Relay 地址中内嵌用户名或密码";
+  }
+  const loopback =
+    parsed.hostname === "localhost" ||
+    parsed.hostname === "127.0.0.1" ||
+    parsed.hostname === "[::1]";
+  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) {
+    return "远端 Relay / Hosted 地址必须使用 https://";
+  }
+  if (!value.includes("#") || value.indexOf("#") === value.length - 1) {
+    return "邀请链接缺少配对片段，无法打开一次性邀请";
+  }
+  return null;
+}
+
+function sanitizedRelayBase(raw: string): string | null {
+  try {
+    const parsed = new URL(raw.trim());
+    parsed.hash = "";
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function findRelayProfileByUrl(raw: string): ConnectionProfile | undefined {
+  const base = sanitizedRelayBase(raw);
+  if (!base || !state) return undefined;
+  return state.profiles.find(
+    (profile) => profile.kind === "relay" && profile.url === base,
+  );
 }
 
 async function handleSave(connectAfter: boolean): Promise<void> {
@@ -540,8 +635,42 @@ async function handleSave(connectAfter: boolean): Promise<void> {
   hideError();
 
   const input = collectFormInput();
+  const rawUrl = input.url ?? "";
+  const invite = input.kind === "relay" && rawUrl.includes("#");
+  if (invite) {
+    const validation = relayInviteInputError(rawUrl);
+    if (validation) {
+      showFormError(validation);
+      return;
+    }
+    // Save the sanitized base profile first so the invite pairs inside that
+    // profile's persistent isolated partition; roll back a newly created
+    // profile if the invite window fails to open.
+    const saved = await hub.saveProfile(input);
+    if (!saved.ok || !saved.profile) {
+      showFormError(saved.error ?? "保存 Relay 基础配置失败");
+      return;
+    }
+    const inviteRes = await hub.openRelayInvite({
+      url: rawUrl,
+      name: saved.profile.name,
+      profileId: saved.profile.id,
+    });
+    if (!inviteRes.ok) {
+      if (!input.id) {
+        await hub.deleteProfile(saved.profile.id);
+      }
+      await reloadState();
+      showFormError(inviteRes.error ?? "打开 Relay 邀请失败");
+      return;
+    }
+    await reloadState();
+    resetForm();
+    return;
+  }
   const res = await hub.saveProfile(input);
   if (!res.ok || !res.profile) {
+    if (res.profile) await reloadState();
     showFormError(res.error ?? "保存连接配置失败");
     return;
   }
@@ -567,6 +696,84 @@ async function handleConnectProfile(
     await reloadState();
     if (!result.ok) {
       showError(result.error ?? "连接失败", result.stderr);
+    }
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function handleTileActive(id: string): Promise<void> {
+  if (busy) return;
+  hideError();
+  const ok = await hub.tileProfileWindows(id);
+  if (!ok) {
+    showError("需要另一台运行中的主机窗口才能并排显示。可先打开另一台主机，或使用「并排打开」。");
+  }
+}
+
+async function handleQuickRelay(): Promise<void> {
+  if (busy) return;
+  const raw = el.quickRelayUrl.value.trim();
+  if (!raw) {
+    showError("请粘贴 Hosted 邀请链接或已配对地址。");
+    return;
+  }
+  hideError();
+  if (raw.includes("#")) {
+    const validation = relayInviteInputError(raw);
+    if (validation) {
+      showError(validation);
+      return;
+    }
+  }
+  setBusy(true, "relay");
+  try {
+    const existing = findRelayProfileByUrl(raw);
+    if (raw.includes("#")) {
+      let profileId = existing?.id ?? "";
+      let created = false;
+      if (!profileId) {
+        const saved = await hub.saveProfile({ name: "", kind: "relay", url: raw });
+        if (!saved.ok || !saved.profile) {
+          showError(saved.error ?? "保存 Relay 基础配置失败");
+          return;
+        }
+        profileId = saved.profile.id;
+        created = true;
+      }
+      const res = await hub.openRelayInvite({
+        url: raw,
+        name: existing?.name,
+        profileId,
+      });
+      if (!res.ok) {
+        if (created) {
+          await hub.deleteProfile(profileId);
+        }
+        await reloadState();
+        showError(res.error ?? "打开 Relay 邀请失败", res.stderr);
+        return;
+      }
+      await reloadState();
+      el.quickRelayUrl.value = "";
+      return;
+    }
+    let profile = existing;
+    if (!profile) {
+      const saved = await hub.saveProfile({ name: "", kind: "relay", url: raw });
+      if (!saved.ok || !saved.profile) {
+        showError(saved.error ?? "保存 Relay 地址失败");
+        return;
+      }
+      profile = saved.profile;
+    }
+    await reloadState();
+    const res = await hub.connectProfile(profile.id);
+    await reloadState();
+    if (!res.ok) {
+      showError(res.error ?? "连接 Relay 主机失败", res.stderr);
+    } else {
+      el.quickRelayUrl.value = "";
     }
   } finally {
     setBusy(false);
@@ -626,10 +833,27 @@ function wireEvents(): void {
     );
     if (!target) return;
     const kind = target.dataset.kind as DesktopProfileKind | undefined;
-    if (kind === "local" || kind === "ssh" || kind === "direct") {
+    if (
+      kind === "local" ||
+      kind === "ssh" ||
+      kind === "direct" ||
+      kind === "relay"
+    ) {
       applyKindVisibility(kind);
       clearFormError();
     }
+  });
+
+  el.quickRelayOpen.addEventListener("click", () => void handleQuickRelay());
+  el.quickRelayUrl.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void handleQuickRelay();
+    }
+  });
+
+  el.tileWindowsBtn.addEventListener("click", () => {
+    void handleTileActive("");
   });
 
   el.quickLocalBrowse.addEventListener("click", async () => {

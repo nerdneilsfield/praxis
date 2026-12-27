@@ -38,7 +38,7 @@ export interface ConnectionOptions {
 /** One host the browser talks to. Everything it learns or owns lives on this object. */
 export class Connection implements ActiveConnection {
   readonly key: string;
-  readonly label: string;
+  label: string;
   readonly client = new WsRpcClient();
   readonly decisionSpace = createStore<ReturnType<typeof createDecisionSpace>>(() => createDecisionSpace());
   readonly identityPending = createStore<boolean>(() => false);
@@ -52,6 +52,7 @@ export class Connection implements ActiveConnection {
   // Execute inside the owning document so RPC errors and notifications use its realm.
   readonly answer: (params: RpcMethodMap["decision/answer"]["params"], cancelTurn?: string) => Promise<void> =
     (params, cancelTurn) => answerOn(this, params, cancelTurn);
+  relayDeviceId?: string;
   instanceKey?: string;
   readonly uploads = new UploadTable();
   readonly storage: KeyValueStorage;
@@ -154,6 +155,12 @@ export class ConnectionList {
   private publish(next: readonly Connection[]) {
     this.snapshot = next;
     for (const fn of this.listeners) fn();
+  }
+  rename(key: string, label: string) {
+    const conn = this.snapshot.find(c => c.key === key);
+    if (!conn || conn.label === label) return;
+    conn.label = label;
+    this.publish([...this.snapshot]);
   }
   add(conn: Connection, identify: boolean) {
     const stop = conn.client.onStateChange((state, auth) => {

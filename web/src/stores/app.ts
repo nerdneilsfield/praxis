@@ -336,6 +336,7 @@ export interface DraftFile {
 }
 
 export interface SessionDraft {
+  source?: { sessionId: string; seq: number; title: string };
   text: string;
   images: Array<ImageInput & { previewUrl: string }>;
   files?: DraftFile[];
@@ -1181,7 +1182,7 @@ export interface AppStore {
 
   // Drafts
   setDraftText: (sessionId: string, text: string) => void;
-  appendToDraft: (sessionId: string, snippet: string) => void;
+  appendToDraft: (sessionId: string, snippet: string, source?: SessionDraft["source"]) => void;
   addDraftImage: (sessionId: string, img: ImageInput & { previewUrl: string }) => void;
   removeDraftImage: (sessionId: string, index: number) => void;
   addDraftFile: (sessionId: string, file: DraftFile) => void;
@@ -2752,14 +2753,14 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   setDraftText: (sessionId, text) =>
     set((s) => {
       const prev = s.drafts[sessionId] ?? { text: "", images: [] };
-      return { drafts: { ...s.drafts, [sessionId]: { ...prev, text } } };
+      return { drafts: { ...s.drafts, [sessionId]: { ...prev, text, source: text ? prev.source : undefined } } };
     }),
-  appendToDraft: (sessionId, snippet) =>
+  appendToDraft: (sessionId, snippet, source) =>
     set((s) => {
       const prev = s.drafts[sessionId] ?? { text: "", images: [] };
       const sep = prev.text.trim().length > 0 ? "\n" : "";
       return {
-        drafts: { ...s.drafts, [sessionId]: { ...prev, text: `${prev.text}${sep}${snippet}` } },
+        drafts: { ...s.drafts, [sessionId]: { ...prev, source: source ?? prev.source, text: `${prev.text}${sep}${snippet}` } },
       };
     }),
   addDraftImage: (sessionId, img) =>
@@ -2888,6 +2889,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
           ...s.drafts,
           [sessionId]: {
             text: nextText,
+            source: nextText ? prev.source : undefined,
             images: nextImages,
             files: nextFiles,
             comments: nextComments,

@@ -29,6 +29,7 @@ impl Principal {
             Self::Bridge(_) => {
                 !method.starts_with("agent/")
                     && !method.starts_with("bot/")
+                    && method != "relay/manage"
                     && !matches!(
                         method,
                         "session/inbox"

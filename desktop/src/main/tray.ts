@@ -10,12 +10,16 @@ export interface TrayHostSummary {
   gatewayCrashed: boolean;
   hibernated?: boolean;
   memoryMb?: number;
+  /// Sessions of this host waiting for a decision, for direct tray targeting.
+  waitingSessions?: { sessionId: string; title: string }[];
 }
 
 export interface TrayCallbacks {
   onShowMain: () => void;
   onOpenHub: () => void;
   onFocusProfile: (profileId: string) => void;
+  onFocusSession?: (profileId: string, sessionId: string) => void;
+  onTileProfileWindows?: () => void;
   onHibernateAllIdle?: () => void;
   onQuit: () => void;
 }
@@ -41,6 +45,10 @@ function formatHostLabel(host: TrayHostSummary): string {
     }
     if (host.decisionCount > 0) {
       tags.push(`${host.decisionCount} 待审批`);
+    }
+    const waiting = host.waitingSessions?.length ?? 0;
+    if (waiting > 0) {
+      tags.push(`${waiting} 待处理`);
     }
     if (tags.length === 0) {
       tags.push("空闲");
@@ -143,6 +151,7 @@ export class DesktopTrayManager {
     const hostItems = hosts.map((host) => ({
       profileId: host.profileId,
       label: formatHostLabel(host),
+      waiting: host.waitingSessions ?? [],
     }));
     const hasHibernatable = hosts.some(
       (h) => !h.hibernated && h.busyCount === 0 && h.decisionCount === 0,
@@ -151,8 +160,14 @@ export class DesktopTrayManager {
 
     const signature = JSON.stringify([
       tooltip,
-      hostItems.map((h) => `${h.profileId}\0${h.label}`),
+      hostItems.map(
+        (h) =>
+          `${h.profileId}\0${h.label}\0${h.waiting
+            .map((w) => `${w.sessionId}:${w.title}`)
+            .join(",")}`,
+      ),
       hasHibernatable,
+      hosts.length,
       trimmedShortcut,
     ]);
     if (signature === this.lastSignature) {
@@ -167,12 +182,32 @@ export class DesktopTrayManager {
 
     if (hostItems.length > 0) {
       for (const host of hostItems) {
+        const focusHost = () => this.callbacks?.onFocusProfile(host.profileId);
+        if (host.waiting.length === 0) {
+          template.push({ label: host.label, click: focusHost });
+          continue;
+        }
         template.push({
           label: host.label,
-          click: () => this.callbacks?.onFocusProfile(host.profileId),
+          submenu: [
+            { label: "切换到此主机", click: focusHost },
+            { type: "separator" },
+            ...host.waiting.map((item) => ({
+              label: `待处理：${item.title || item.sessionId.slice(0, 8)}`,
+              click: () =>
+                this.callbacks?.onFocusSession?.(host.profileId, item.sessionId),
+            })),
+          ],
         });
       }
       template.push({ type: "separator" });
+    }
+
+    if (hostItems.length >= 2 && this.callbacks?.onTileProfileWindows) {
+      template.push({
+        label: "并排显示最近两台主机",
+        click: () => this.callbacks?.onTileProfileWindows?.(),
+      });
     }
 
     template.push({

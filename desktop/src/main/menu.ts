@@ -52,6 +52,12 @@ export function installApplicationMenu(winMgr: DesktopWindowManager): void {
           },
         },
         {
+          label: "并排显示最近两台主机窗口",
+          click: () => {
+            winMgr.tileProfileWindows();
+          },
+        },
+        {
           label: "用系统浏览器打开当前工作台",
           click: () => { void winMgr.openInSystemBrowser(); },
         },

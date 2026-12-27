@@ -1,6 +1,8 @@
 //! The relay connector is a supervised bridge. Only this process has access
 //! to both the local RPC socket and the endpoint's private Noise key.
 mod channel;
+pub(crate) mod management;
+const INVITE_TTL: Duration = Duration::from_secs(180);
 #[cfg(feature = "web")]
 mod web;
 
@@ -289,7 +291,9 @@ fn http() -> Result<reqwest::Client> {
 pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> {
     let Args { site, action } = args;
     if let Action::Revoke { device } = action {
-        return revoke_all(state, &device).await;
+        revoke_all(state, &device).await?;
+        println!("Device revoked across all relay sites");
+        return Ok(());
     }
     let dir = site_dir(state, &site);
     let path = dir.join("config.json");
@@ -478,7 +482,9 @@ async fn revoke_all(state: &Path, id: &str) -> Result<()> {
     let mut removed = false;
     let Registrations { sites, mut errors } = registrations(state);
     let requests = sites.into_iter().map(|(site, dir)| async move {
-        let result = timeout(Duration::from_secs(5), revoke_site(&dir, id)).await;
+        let result = timeout(Duration::from_secs(5), revoke_site(&dir, id))
+            .await
+            .map(|r| r.map_err(|e| e.to_string()));
         (site, result)
     });
     for (site, result) in futures_util::future::join_all(requests).await {
@@ -494,7 +500,6 @@ async fn revoke_all(state: &Path, id: &str) -> Result<()> {
     if !removed {
         return Err("unknown device".into());
     }
-    println!("Device revoked across all relay sites");
     Ok(())
 }
 
@@ -641,7 +646,7 @@ impl Host {
                 self.access.lock().unwrap().invite = Some(Invitation {
                     token,
                     cli,
-                    expires: Instant::now() + Duration::from_secs(180),
+                    expires: Instant::now() + INVITE_TTL,
                 });
             }
             if disable {

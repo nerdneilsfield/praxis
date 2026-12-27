@@ -1,6 +1,6 @@
 import { BotWelcome } from "./features/bots/BotTasks";
 import { BotsView } from "./features/bots/BotsView";
-import { Bot } from "lucide-react";
+import { WorkbenchNav } from "./components/WorkbenchNav";
 import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -54,7 +54,7 @@ import type {
   SessionSummary,
 } from "./rpc/types.generated";
 import { newClientMsgId, type ActiveSubscription } from "./rpc/client";
-import { useConnection } from "./rpc/connection";
+import { useConnection, useConnections } from "./rpc/connection";
 import { SessionSyncManager } from "./rpc/sync";
 import {
   createEmptyLiveSession,
@@ -894,6 +894,9 @@ export const App: React.FC = () => {
     new Map(),
   );
   const desktopBridge = typeof window !== "undefined" ? window.praxisDesktop : undefined;
+  const hostLabel = useConnections().find(host => host === conn)?.label;
+  const [profileName, setProfileName] = useState(desktopBridge?.profileName);
+  useEffect(() => desktopBridge?.onProfileNameChanged(setProfileName), [desktopBridge]);
   const [gatewayStatus, setGatewayStatus] = useState<DesktopGatewayStatus | null>(null);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [desktopSettingsOpen, setDesktopSettingsOpen] = useState(false);
@@ -1103,7 +1106,7 @@ export const App: React.FC = () => {
             el.closest(".cm-editor")),
       );
     const onKeyDown = (e: KeyboardEvent) => {
-      if (window.location.hash.startsWith("#/bots")) return;
+      if (window.location.hash.startsWith("#/bots") || document.querySelector("dialog[open]")) return;
       if (shortcutsOpenRef.current) {
         if (
           e.key === "?" &&
@@ -2443,7 +2446,7 @@ export const App: React.FC = () => {
       }}
     >
       <span className="truncate font-medium">
-        Praxis · {desktopBridge.profileName}
+        Praxis · {profileName}
       </span>
       {desktopBridge.profileKind !== "local" && (
         <button
@@ -2566,12 +2569,19 @@ export const App: React.FC = () => {
     (activeGitStatus?.unstaged?.length ?? 0) +
     (activeGitStatus?.untracked?.length ?? 0);
 
+  const navigation = <WorkbenchNav
+    bots={Boolean(botsRoute)} host={profileName || (conn.key === "local" ? auth.remote || location.host : hostLabel || conn.label)}
+    count={decisionCount} gateway={!auth.no_auth && conn.key === "local"}
+    onChat={() => setViewMode("chat")} openHub={desktopBridge ? () => void desktopBridge.openHub() : undefined}
+    chrome={desktopBridge?.titleBarInset ? "desktop-drag-region pl-[76px] pr-2" : desktopBridge?.titleBarOverlay ? "desktop-drag-region pl-2 pr-[144px]" : "px-2"}
+  />;
+
   if (botsRoute) {
     const bots = directory?.sessions.filter((s) => s.bot_instructions != null) ?? [];
     const active = activeBot;
     return (
       <div className="flex h-full min-h-0 flex-col">
-        {desktopTitleBar}
+        {navigation}
         <BotsView
           chats={sessionsData?.sessions ?? []}
           onJump={(sid, seq) => void conn.sync.jumpWithinSession(sid, seq)}
@@ -2618,19 +2628,8 @@ export const App: React.FC = () => {
         borderColor: desktopBridge?.titleBarOverlay ? "var(--border-subtle)" : undefined,
       }}
     >
-      {/* Top Bar (translucent architectural hairline header + compact stage & overflow tools) */}
-      <header
-        className={`glass-surface relative z-30 flex h-[calc(2.25rem+env(safe-area-inset-top))] min-h-9 shrink-0 items-center justify-between gap-1.5 border-b pt-[env(safe-area-inset-top)] text-xs sm:h-9 sm:min-h-9 sm:gap-2 ${
-          desktopBridge?.titleBarInset
-            ? "desktop-drag-region pl-[76px] pr-2 sm:pl-[76px] sm:pr-2.5"
-            : desktopBridge?.titleBarOverlay
-              ? "desktop-drag-region pl-2 pr-[144px] sm:pl-2.5 sm:pr-[144px]"
-              : "px-2 sm:px-2.5"
-        }`}
-        style={{
-          borderColor: "var(--border-subtle)",
-        }}
-      >
+      {navigation}
+      <header className="glass-surface relative z-30 flex min-h-9 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] px-2 text-xs sm:gap-2 sm:px-2.5">
         <div className="flex min-w-0 flex-1 items-center gap-1">
           <button
             type="button"
@@ -2642,10 +2641,6 @@ export const App: React.FC = () => {
           >
             <PanelLeft size={15} />
           </button>
-          <a href="#/bots" title="Bots" aria-label="Bots"
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded px-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--signal)]">
-            <Bot size={16} /><span className="hidden sm:inline">Bots</span>
-          </a>
 
           {isChatStageActive && (
             <button

@@ -3787,3 +3787,48 @@ pub struct NotifySendResult {
     pub status: u16,
     pub body: String,
 }
+
+/// Device management on the authenticated owner's current connection.
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RelayManageParams {
+    List,
+    Pair { site: String, app: Option<String> },
+    Poll { invitation: String },
+    Confirm { invitation: String, device: String },
+    Cancel { invitation: String },
+    Revoke { device: String },
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RelaySite {
+    pub site: String,
+    pub name: String,
+    pub relay: String,
+    pub app: Option<String>,
+    pub devices: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RelayManageResult {
+    Sites {
+        sites: Vec<RelaySite>,
+        errors: Vec<String>,
+    },
+    Invitation {
+        invitation: String,
+        url: String,
+        qr: Option<String>,
+        ttl_secs: u64,
+    },
+    Waiting,
+    Confirm {
+        device: String,
+    },
+    Paired {
+        device: String,
+    },
+    Cancelled,
+    Revoked,
+}

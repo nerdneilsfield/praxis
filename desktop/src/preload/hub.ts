@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from "electron";
 import type {
   DesktopSettings,
   HubConnectOptions,
+  HubRelayInviteInput,
   PraxisHubBridge,
   ProfileInput,
 } from "../shared/types";
@@ -26,6 +27,10 @@ if (window.location.protocol === "file:") {
     getSettings: () => ipcRenderer.invoke("hub:getSettings"),
     updateSettings: (patch: Partial<DesktopSettings>) =>
       ipcRenderer.invoke("hub:updateSettings", patch),
+    openRelayInvite: (input: HubRelayInviteInput) =>
+      ipcRenderer.invoke("hub:openRelayInvite", input),
+    tileProfileWindows: (leftId?: string, rightId?: string) =>
+      ipcRenderer.invoke("hub:tileProfileWindows", leftId, rightId),
   };
 
   contextBridge.exposeInMainWorld("praxisHub", hubBridge);

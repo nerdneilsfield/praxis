@@ -408,6 +408,11 @@ body {
   color: var(--accent);
 }
 
+.kind-relay {
+  background: rgba(99, 102, 241, 0.14);
+  color: #4f46e5;
+}
+
 .kind-direct {
   background: var(--ok-soft);
   color: var(--ok);

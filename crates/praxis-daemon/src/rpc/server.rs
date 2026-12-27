@@ -240,6 +240,7 @@ impl ConnectionIdentity {
 
 #[derive(Default)]
 struct ConnectionState {
+    pairing: crate::relay::management::Pairing,
     identity: std::sync::OnceLock<ConnectionIdentity>,
     initialized: AtomicBool,
     build_match: AtomicBool,
@@ -356,6 +357,17 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking(&mut module, "decision/answer", handlers::decision_answer);
     register_blocking(&mut module, "bot/create", handlers::bot_create);
     register_blocking(&mut module, "bot/update", handlers::bot_update);
+    module
+        .register_async_method("relay/manage", |params, svc, ext| async move {
+            let conn = ext
+                .get::<Arc<ConnectionState>>()
+                .ok_or_else(|| rpc_error(RpcErrorCode::Denied, "missing connection"))?;
+            conn.pairing
+                .manage(&svc.state, &svc.settings, params.parse()?)
+                .await
+                .map_err(|error| rpc_error(RpcErrorCode::Failed, error))
+        })
+        .expect("register relay/manage");
     register_message(&mut module, "bot/delivery", handlers::bot_delivery);
     register_blocking(&mut module, "session/create", handlers::session_create);
     register_blocking(&mut module, "session/revert", handlers::session_revert);

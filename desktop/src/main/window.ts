@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import path from "node:path";
 import type {
   BrowserWindow,
@@ -19,12 +20,14 @@ import type {
   HubConnectOptions,
   HubConnectResult,
   HubErrorBanner,
+  ProfileInput,
 } from "../shared/types";
 import { desktopPlatformChrome } from "../shared/capabilities";
 import { resolveBinary } from "./binary";
 import { EmbeddedBrowserController } from "./browserView";
 import type { ParsedDeepLink } from "./deeplink";
 import { browserGatewayUrl, GatewayStartError, ManagedGateway } from "./gateway";
+import { relayInviteUrl } from "./profiles";
 import type { ProfileStore } from "./profiles";
 import type { SettingsStore } from "./settings";
 import type { TrayHostSummary } from "./tray";
@@ -51,6 +54,8 @@ export interface ProfileWindowEntry {
   loaded: boolean;
   rendererReady: boolean;
   forceDestroy: boolean;
+  /// Fingerprint of the direct-host token that was injected at connect time.
+  tokenFingerprint?: string;
 }
 
 function getElectron(): typeof import("electron") {
@@ -66,6 +71,20 @@ export interface HibernatedProfileEntry {
   gateway: ManagedGateway | null;
   gatewayStatus: DesktopGatewayStatus;
   hibernatedAt: number;
+  tokenFingerprint?: string;
+}
+
+export interface RelayWindowEntry {
+  profileId: string;
+  name: string;
+  /// Sanitized Relay address (never contains a Hosted invite fragment).
+  url: string;
+  origin: string;
+  window: BrowserWindow;
+  lastFocusedAt: number;
+  /// Origin currently being loaded; committed only after loadURL succeeds so
+  /// navigation guards allow the new origin meanwhile.
+  pendingOrigin?: string;
 }
 
 const DEFAULT_WIDTH = 1280;
@@ -187,6 +206,50 @@ export function confirmUnsavedHibernate(
     return {
       ok: false,
       error: "该主机存在未保存的文件编辑或消息草稿，已取消休眠",
+    };
+  }
+  return { ok: true };
+}
+
+export function confirmUnsavedProfileReload(
+  entry: {
+    profile: Pick<ConnectionProfile, "id" | "name">;
+    window: BrowserWindow;
+    hasUnsavedEdits: boolean;
+  },
+  deps: {
+    showMessageBoxSync: (
+      win: BrowserWindow,
+      options: Electron.MessageBoxSyncOptions,
+    ) => number;
+    focusWindow: (profileId: string) => boolean;
+  },
+  options?: { relay?: boolean },
+): { ok: boolean; error?: string } {
+  if (!entry.hasUnsavedEdits) {
+    return { ok: true };
+  }
+  const choice = deps.showMessageBoxSync(entry.window, {
+    type: "warning",
+    title: options?.relay ? "确认重新加载 Relay 窗口" : "确认重连主机窗口",
+    message: options?.relay
+      ? `Relay「${entry.profile.name}」即将按新地址重新加载`
+      : `主机「${entry.profile.name}」存在未保存的文件编辑或消息草稿`,
+    detail: options?.relay
+      ? "重新加载会丢弃页面内尚未提交的内容。建议先确认页面内没有需要保留的草稿。"
+      : "应用连接配置变更会重新加载该主机窗口，未保存的文件编辑和未发送的消息草稿将会丢失。建议先返回保存后再重连。",
+    buttons: ["取消并返回保存", options?.relay ? "仍要重新加载" : "仍要应用并重连"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  });
+  if (choice !== 1) {
+    deps.focusWindow(entry.profile.id);
+    return {
+      ok: false,
+      error: options?.relay
+        ? "已取消重新加载 Relay 窗口"
+        : "该主机存在未保存的文件编辑或消息草稿，已取消应用配置变更",
     };
   }
   return { ok: true };
@@ -526,8 +589,15 @@ export class DesktopWindowManager {
   private hubWindow: BrowserWindow | null = null;
   private profileWindows = new Map<string, ProfileWindowEntry>();
   private hibernatedProfiles = new Map<string, HibernatedProfileEntry>();
+  private relayWindows = new Map<string, RelayWindowEntry>();
+  private sideBySideAnchors = new Map<string, string>();
   private connectingPromises = new Map<string, Promise<HubConnectResult>>();
   private connectingWindows = new Map<string, BrowserWindow>();
+  private connectingProfiles = new Map<
+    string,
+    { profile: ConnectionProfile; tokenFingerprint?: string }
+  >();
+  private connectGenerations = new Map<string, number>();
   private deletedProfileIds = new Set<string>();
   private hubOpeningPromise: Promise<void> | null = null;
   private idleCheckTimer: ReturnType<typeof setInterval> | null = null;
@@ -622,6 +692,9 @@ export class DesktopWindowManager {
         ids.push(id);
       }
     }
+    for (const [id, entry] of this.relayWindows.entries()) {
+      if (!entry.window.isDestroyed() && !ids.includes(id)) ids.push(id);
+    }
     return ids;
   }
 
@@ -676,7 +749,11 @@ export class DesktopWindowManager {
     const memoryMap = this.getProfileMemoryMap(forceMemoryRefresh);
     return this.store.listProfiles().map((p) => {
       const entry = this.profileWindows.get(p.id);
-      const active = Boolean(entry && !entry.window.isDestroyed());
+      const relay = this.relayWindows.get(p.id);
+      const active = Boolean(
+        (entry && !entry.window.isDestroyed()) ||
+          (relay && !relay.window.isDestroyed()),
+      );
       const hibernated = !active && this.hibernatedProfiles.has(p.id);
       return {
         id: p.id,
@@ -742,6 +819,632 @@ export class DesktopWindowManager {
       this.hubOpeningPromise = null;
     });
     await this.hubOpeningPromise;
+  }
+
+
+  private getMostRecentHostKey(exclude?: string): string | undefined {
+    let bestKey: string | undefined;
+    let bestTime = -1;
+    for (const entry of this.profileWindows.values()) {
+      if (entry.window.isDestroyed() || entry.profile.id === exclude) continue;
+      if (entry.lastFocusedAt > bestTime) {
+        bestTime = entry.lastFocusedAt;
+        bestKey = entry.profile.id;
+      }
+    }
+    for (const [id, entry] of this.relayWindows.entries()) {
+      if (entry.window.isDestroyed() || id === exclude) continue;
+      if (entry.lastFocusedAt > bestTime) {
+        bestTime = entry.lastFocusedAt;
+        bestKey = id;
+      }
+    }
+    return bestKey;
+  }
+
+  private findHostWindow(key: string | undefined): BrowserWindow | undefined {
+    if (!key) return undefined;
+    const entry = this.profileWindows.get(key);
+    if (entry && !entry.window.isDestroyed()) return entry.window;
+    const relay = this.relayWindows.get(key);
+    if (relay && !relay.window.isDestroyed()) return relay.window;
+    return undefined;
+  }
+
+  /// Lay two host windows side by side across one display's work area. Each
+  /// window keeps its own partition and renderer state, so drafts survive.
+  tileProfileWindows(leftId?: string, rightId?: string): boolean {
+    const keys: string[] = [];
+    for (const entry of this.profileWindows.values()) {
+      if (!entry.window.isDestroyed()) keys.push(entry.profile.id);
+    }
+    for (const [id, entry] of this.relayWindows.entries()) {
+      if (!entry.window.isDestroyed()) keys.push(id);
+    }
+    let leftKey = leftId;
+    let rightKey = rightId;
+    if (!leftKey || !rightKey || leftKey === rightKey) {
+      const ordered = keys
+        .map((key) => {
+          const profile = this.profileWindows.get(key);
+          if (profile) return { key, at: profile.lastFocusedAt };
+          const relay = this.relayWindows.get(key);
+          return { key, at: relay?.lastFocusedAt ?? 0 };
+        })
+        .sort((a, b) => b.at - a.at)
+        .map((item) => item.key);
+      if (leftKey && leftKey !== rightKey) {
+        rightKey = ordered.find((key) => key !== leftKey);
+      } else if (leftId && rightId === undefined && ordered.includes(leftId)) {
+        rightKey = ordered.find((key) => key !== leftId);
+      } else {
+        leftKey = ordered[0];
+        rightKey = ordered[1];
+      }
+    }
+    const left = this.findHostWindow(leftKey);
+    const right = this.findHostWindow(rightKey);
+    if (!left || !right || left === right) return false;
+    const { screen } = getElectron();
+    const display = screen.getDisplayMatching(left.getBounds());
+    const area = display.workArea;
+    const gap = 4;
+    const leftWidth = Math.floor((area.width - gap) / 2);
+    const rightWidth = area.width - gap - leftWidth;
+    const apply = (win: BrowserWindow, x: number, width: number) => {
+      if (win.isMaximized()) win.unmaximize();
+      win.setBounds({ x, y: area.y, width, height: area.height });
+      win.show();
+    };
+    apply(left, area.x, leftWidth);
+    apply(right, area.x + leftWidth + gap, rightWidth);
+    for (const key of [leftKey!, rightKey!]) {
+      const entry = this.profileWindows.get(key);
+      if (entry) {
+        this.saveWindowBoundsNow(entry.window, key);
+        continue;
+      }
+      const relay = this.relayWindows.get(key);
+      if (relay) {
+        this.saveWindowBoundsNow(relay.window, `relay:${key}`);
+      }
+    }
+    this.callbacks?.onStateChanged?.();
+    return true;
+  }
+
+  private directTokenFingerprint(profileId: string): string | undefined {
+    const token = this.store.getDecryptedToken(profileId);
+    if (!token) return undefined;
+    return crypto.createHash("sha256").update(token).digest("hex");
+  }
+
+  private connectGeneration(profileId: string): number {
+    return this.connectGenerations.get(profileId) ?? 0;
+  }
+
+  private bumpConnectGeneration(profileId: string): number {
+    const next = this.connectGeneration(profileId) + 1;
+    this.connectGenerations.set(profileId, next);
+    return next;
+  }
+
+  private connectionFieldsChanged(
+    previous: ConnectionProfile,
+    next: ConnectionProfile,
+    previousTokenFingerprint: string | undefined,
+    nextTokenFingerprint: string | undefined,
+  ): boolean {
+    return (
+      next.kind !== previous.kind ||
+      next.kind === "relay" ||
+      previous.kind === "relay" ||
+      next.url !== previous.url ||
+      next.sshHost !== previous.sshHost ||
+      next.workspace !== previous.workspace ||
+      next.binaryPath !== previous.binaryPath ||
+      next.preferredPort !== previous.preferredPort ||
+      (previous.kind === "direct" || next.kind === "direct") &&
+        previousTokenFingerprint !== nextTokenFingerprint
+    );
+  }
+
+  private confirmReload(
+    profile: ConnectionProfile,
+    window: BrowserWindow,
+    hasUnsavedEdits: boolean,
+    relay = false,
+  ): { ok: boolean; error?: string } {
+    return confirmUnsavedProfileReload(
+      { profile, window, hasUnsavedEdits },
+      {
+        showMessageBoxSync: (win, options) =>
+          getElectron().dialog.showMessageBoxSync(win, options),
+        focusWindow: (id) => this.focusProfileWindow(id),
+      },
+      { relay },
+    );
+  }
+
+  private async clearDirectSessionCookies(
+    partition: string,
+    origin: string,
+  ): Promise<void> {
+    try {
+      const ses = getElectron().session.fromPartition(partition);
+      const cookies = await ses.cookies.get({ url: origin });
+      await Promise.all(
+        cookies.map((cookie) =>
+          ses.cookies.remove(origin, cookie.name).catch(() => {}),
+        ),
+      );
+    } catch {
+      // Best effort: a cleared token still requires the next request to fail auth.
+    }
+  }
+
+  /// Ask before persisting edits that would reload a live window with unsaved
+  /// content. Called by the Hub save IPC before the profile is written.
+  confirmProfileSave(input: ProfileInput): { ok: boolean; error?: string } {
+    const id = input.id?.trim();
+    if (!id) return { ok: true };
+    const old = this.store.listProfiles().find((profile) => profile.id === id);
+    if (!old) return { ok: true };
+    const normalizeText = (value: string | undefined) => (value ?? "").trim();
+    const normalizeUrl = (value: string | undefined) => {
+      const text = normalizeText(value);
+      if (!text) return "";
+      try {
+        const parsed = new URL(text);
+        parsed.hash = "";
+        return parsed.toString();
+      } catch {
+        return text;
+      }
+    };
+    const oldTokenFingerprint =
+      old.kind === "direct" ? this.directTokenFingerprint(id) : undefined;
+    let newTokenFingerprint: string | undefined;
+    if (input.kind === "direct") {
+      const token = input.token?.trim();
+      if (token) {
+        newTokenFingerprint = crypto.createHash("sha256").update(token).digest("hex");
+      } else if (input.clearToken) {
+        newTokenFingerprint = undefined;
+      } else {
+        newTokenFingerprint = oldTokenFingerprint;
+      }
+    }
+    const fieldsChanged =
+      input.kind !== old.kind ||
+      normalizeUrl(input.url) !== normalizeUrl(old.url) ||
+      normalizeText(input.sshHost) !== normalizeText(old.sshHost) ||
+      normalizeText(input.workspace) !== normalizeText(old.workspace) ||
+      normalizeText(input.binaryPath) !== normalizeText(old.binaryPath) ||
+      ((old.kind === "direct" || input.kind === "direct") &&
+        oldTokenFingerprint !== newTokenFingerprint);
+    const name = normalizeText(input.name) || old.name;
+    const entry = this.profileWindows.get(id);
+    if (entry && !entry.window.isDestroyed()) {
+      const reloads =
+        fieldsChanged || input.kind === "relay" || old.kind === "relay";
+      if (!reloads) return { ok: true };
+      return this.confirmReload(
+        { ...entry.profile, name },
+        entry.window,
+        entry.hasUnsavedEdits,
+      );
+    }
+    const relay = this.relayWindows.get(id);
+    if (relay && !relay.window.isDestroyed()) {
+      const reloads =
+        input.kind !== old.kind ||
+        (input.kind === "relay" &&
+          normalizeUrl(input.url) !== normalizeUrl(old.url));
+      if (!reloads) return { ok: true };
+      return this.confirmReload({ ...old, name }, relay.window, true, true);
+    }
+    return { ok: true };
+  }
+
+  /// Update live windows after the Hub edits a saved profile. Connection
+  /// fields that changed reopen the host so the new target takes effect;
+  /// a rename only updates the title. Returns an error message when live
+  /// application was blocked or failed; the profile is already stored.
+  async handleProfileSaved(
+    profile: ConnectionProfile,
+    confirmed = false,
+  ): Promise<string | undefined> {
+    const currentTokenFingerprint =
+      profile.kind === "direct" ? this.directTokenFingerprint(profile.id) : undefined;
+
+    // A save during an in-flight connect must not let the old target mount.
+    const inflight = this.connectingPromises.get(profile.id);
+    const connecting = this.connectingProfiles.get(profile.id);
+    if (
+      inflight &&
+      connecting &&
+      this.connectionFieldsChanged(
+        connecting.profile,
+        profile,
+        connecting.tokenFingerprint,
+        currentTokenFingerprint,
+      )
+    ) {
+      this.bumpConnectGeneration(profile.id);
+      const connectingWin =
+        this.connectingWindows.get(profile.id) ??
+        this.profileWindows.get(profile.id)?.window;
+      if (connectingWin && !connectingWin.isDestroyed()) {
+        connectingWin.destroy();
+      }
+      try {
+        await inflight;
+      } catch {
+        // The stale connection reports its own cancellation.
+      }
+      const res = await this.connectProfile(profile.id, { newWindow: true });
+      return res.ok ? undefined : (res.error ?? "连接配置已更新，重新连接失败");
+    }
+
+    const entry = this.profileWindows.get(profile.id);
+    if (entry && !entry.window.isDestroyed()) {
+      const previous = entry.profile;
+      const connectionChanged = this.connectionFieldsChanged(
+        previous,
+        profile,
+        entry.tokenFingerprint,
+        currentTokenFingerprint,
+      );
+      if (connectionChanged) {
+        if (!confirmed) {
+          const confirmRes = this.confirmReload(
+            previous,
+            entry.window,
+            entry.hasUnsavedEdits,
+          );
+          if (!confirmRes.ok) {
+            return confirmRes.error;
+          }
+        }
+        this.profileWindows.delete(profile.id);
+        entry.forceDestroy = true;
+        entry.browser?.dispose();
+        entry.browser = null;
+        this.closeEntryPreviews(entry);
+        if (!entry.window.isDestroyed()) {
+          entry.window.destroy();
+        }
+        if (entry.gateway) {
+          await entry.gateway.stop();
+        }
+        if (
+          previous.kind === "direct" &&
+          entry.tokenFingerprint !== currentTokenFingerprint
+        ) {
+          await this.clearDirectSessionCookies(entry.partition, entry.origin);
+        }
+        const res = await this.connectProfile(profile.id, { newWindow: true });
+        if (!res.ok) return res.error ?? "重新连接失败";
+      } else {
+        entry.profile = profile;
+        entry.window.setTitle(`[${profile.name}] Praxis Desktop`);
+        entry.window.webContents.send("desktop:profile-name", profile.name);
+      }
+    }
+
+    const relay = this.relayWindows.get(profile.id);
+    if (relay && !relay.window.isDestroyed()) {
+      if (profile.kind !== "relay") {
+        if (!confirmed) {
+          const confirmRes = this.confirmReload(
+            profile,
+            relay.window,
+            true,
+            true,
+          );
+          if (!confirmRes.ok) return confirmRes.error;
+        }
+        this.relayWindows.delete(profile.id);
+        relay.window.destroy();
+        const res = await this.connectProfile(profile.id, { newWindow: true });
+        if (!res.ok) return res.error ?? "重新连接失败";
+      } else {
+        const nextUrl = profile.url ?? "";
+        const urlChanged = Boolean(nextUrl) && nextUrl !== relay.url;
+        if (urlChanged) {
+          let parsed: URL;
+          try {
+            parsed = new URL(nextUrl);
+          } catch {
+            return "Relay 地址无效";
+          }
+          if (!confirmed) {
+            const confirmRes = this.confirmReload(
+              profile,
+              relay.window,
+              true,
+              true,
+            );
+            if (!confirmRes.ok) return confirmRes.error;
+          }
+          const nav = await this.navigateRelayWindow(
+            relay,
+            parsed.toString(),
+            parsed.toString(),
+            true,
+          );
+          if (!nav.ok) return nav.error;
+        }
+        relay.name = profile.name;
+        relay.window.setTitle(`[${profile.name}] Praxis Relay`);
+      }
+    }
+
+    const hibernated = this.hibernatedProfiles.get(profile.id);
+    if (hibernated) {
+      const tokenChanged =
+        (hibernated.profile.kind === "direct" || profile.kind === "direct") &&
+        hibernated.tokenFingerprint !== currentTokenFingerprint;
+      const same =
+        profile.kind === hibernated.profile.kind &&
+        profile.url === hibernated.profile.url &&
+        profile.sshHost === hibernated.profile.sshHost &&
+        profile.workspace === hibernated.profile.workspace &&
+        profile.binaryPath === hibernated.profile.binaryPath &&
+        profile.preferredPort === hibernated.profile.preferredPort &&
+        !tokenChanged;
+      if (same && profile.kind !== "relay") {
+        hibernated.profile = profile;
+      } else {
+        this.hibernatedProfiles.delete(profile.id);
+        if (hibernated.gateway) {
+          await hibernated.gateway.stop();
+        }
+        if (tokenChanged && hibernated.profile.kind === "direct") {
+          await this.clearDirectSessionCookies(
+            hibernated.partition,
+            hibernated.origin,
+          );
+        }
+      }
+    }
+    return undefined;
+  }
+
+  async focusSession(profileId: string, sessionId: string): Promise<void> {
+    if (!this.focusProfileWindow(profileId)) {
+      const res = await this.connectProfile(profileId, { newWindow: true });
+      if (!res.ok) return;
+    }
+    this.sendActionToProfile(profileId, {
+      type: "focus-session",
+      sessionId,
+    });
+  }
+
+  private createRelayWindow(
+    profile: ConnectionProfile,
+    loadUrl: string,
+    storedUrl: string,
+  ): Promise<HubConnectResult> {
+    const parsed = new URL(loadUrl);
+    const boundsKey = `relay:${profile.id}`;
+    const saved = this.settingsStore.getWindowBounds(boundsKey);
+    const { BrowserWindow: ElectronBrowserWindow, shell } = getElectron();
+    const win = new ElectronBrowserWindow({
+      width: saved?.width ?? DEFAULT_WIDTH,
+      height: saved?.height ?? DEFAULT_HEIGHT,
+      x: saved?.x,
+      y: saved?.y,
+      minWidth: 860,
+      minHeight: 600,
+      show: false,
+      title: `[${profile.name}] Praxis Relay`,
+      icon: iconPath(),
+      ...buildChromeWindowOptions(),
+      webPreferences: {
+        // The saved profile's persistent isolated partition keeps paired device
+        // credentials across restarts. Remote pages never get a preload, IPC
+        // bridge or profile metadata in argv.
+        partition: `persist:relay-${profile.id}`,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        spellcheck: false,
+      },
+    });
+    const entry: RelayWindowEntry = {
+      profileId: profile.id,
+      name: profile.name,
+      url: storedUrl,
+      origin: parsed.origin,
+      window: win,
+      lastFocusedAt: Date.now(),
+      pendingOrigin: parsed.origin,
+    };
+    this.relayWindows.set(profile.id, entry);
+    this.wireBoundsPersistence(win, boundsKey);
+    win.on("focus", () => {
+      entry.lastFocusedAt = Date.now();
+    });
+    win.on("page-title-updated", (event) => {
+      event.preventDefault();
+    });
+    win.webContents.setWindowOpenHandler((details) => {
+      try {
+        const target = new URL(details.url);
+        if (target.protocol === "http:" || target.protocol === "https:") {
+          void shell.openExternal(details.url);
+        }
+      } catch {
+        // Ignore invalid URLs.
+      }
+      return { action: "deny" };
+    });
+    const blockForeignOrigin = (
+      event: { preventDefault(): void },
+      rawUrl: string,
+    ) => {
+      try {
+        const origin = new URL(rawUrl).origin;
+        if (origin !== entry.origin && origin !== entry.pendingOrigin) {
+          event.preventDefault();
+        }
+      } catch {
+        event.preventDefault();
+      }
+    };
+    win.webContents.on("will-navigate", (event) => {
+      if (!event.isMainFrame) return;
+      blockForeignOrigin(event, event.url);
+    });
+    win.webContents.on("will-redirect", (event) => {
+      if (!event.isMainFrame) return;
+      blockForeignOrigin(event, event.url);
+    });
+    win.on("closed", () => {
+      if (this.relayWindows.get(profile.id) === entry) {
+        this.relayWindows.delete(profile.id);
+      }
+      this.callbacks?.onStateChanged?.();
+    });
+    return win
+      .loadURL(loadUrl)
+      .then(() => {
+        entry.origin = parsed.origin;
+        entry.pendingOrigin = undefined;
+        if (!win.isDestroyed()) {
+          if (saved?.maximized) win.maximize();
+          win.show();
+          win.focus();
+        }
+        this.syncBadgeAndNotify();
+        return { ok: true };
+      })
+      .catch((err: unknown) => {
+        this.relayWindows.delete(profile.id);
+        if (!win.isDestroyed()) win.destroy();
+        const message =
+          err instanceof Error ? `加载 Relay 页面失败: ${err.message}` : "加载 Relay 页面失败";
+        this.lastError = { profileId: profile.id, message };
+        return { ok: false, error: message };
+      });
+  }
+
+  private async navigateRelayWindow(
+    entry: RelayWindowEntry,
+    loadUrl: string,
+    storedUrl: string,
+    allowOriginChange = false,
+  ): Promise<HubConnectResult> {
+    const parsed = new URL(loadUrl);
+    if (!allowOriginChange && parsed.origin !== entry.origin) {
+      return { ok: false, error: "Relay 地址与已打开主机的站点不一致" };
+    }
+    entry.pendingOrigin = parsed.origin;
+    try {
+      await entry.window.loadURL(loadUrl);
+    } catch (err) {
+      entry.pendingOrigin = undefined;
+      if (!entry.window.isDestroyed() && entry.url) {
+        await entry.window.loadURL(entry.url).catch(() => {});
+      }
+      const message =
+        err instanceof Error ? `加载 Relay 页面失败: ${err.message}` : "加载 Relay 页面失败";
+      this.lastError = { profileId: entry.profileId, message };
+      return { ok: false, error: message };
+    }
+    entry.origin = parsed.origin;
+    entry.url = storedUrl;
+    entry.pendingOrigin = undefined;
+    return { ok: true };
+  }
+
+  private async openRelayProfile(
+    profile: ConnectionProfile,
+    opts?: HubConnectOptions,
+  ): Promise<HubConnectResult> {
+    if (this.deletedProfileIds.has(profile.id)) {
+      return { ok: false, error: "配置已删除" };
+    }
+    if (this.focusProfileWindow(profile.id)) {
+      if (!opts?.newWindow) this.closeHubWindow();
+      return { ok: true };
+    }
+    const url = profile.url ?? "";
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return { ok: false, error: "Relay 地址无效" };
+    }
+    const res = await this.createRelayWindow(
+      profile,
+      parsed.toString(),
+      parsed.toString(),
+    );
+    if (!res.ok) return res;
+    this.store.touchProfile(profile.id);
+    if (opts?.sideBySide) {
+      const anchor = this.sideBySideAnchors.get(profile.id);
+      this.sideBySideAnchors.delete(profile.id);
+      this.tileProfileWindows(anchor, profile.id);
+    }
+    if (!opts?.newWindow) this.closeHubWindow();
+    return { ok: true };
+  }
+
+  /// Open a Hosted invite once in the saved profile's persistent isolated
+  /// partition so pairing credentials survive closing the window. The invite
+  /// fragment is only passed to loadURL; the stored profile and entry URL keep
+  /// the sanitized paired address.
+  async openRelayInvite(input: {
+    url: string;
+    name?: string;
+    profileId: string;
+  }): Promise<HubConnectResult> {
+    let url: string;
+    try {
+      url = relayInviteUrl(input.url);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.lastError = { message };
+      return { ok: false, error: message };
+    }
+    let profile: ConnectionProfile;
+    try {
+      profile = this.store.getProfileForConnect(input.profileId);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.lastError = { profileId: input.profileId, message };
+      return { ok: false, error: message };
+    }
+    if (profile.kind !== "relay" || !profile.url) {
+      return { ok: false, error: "所选配置不是 Relay 主机" };
+    }
+    if (new URL(url).origin !== new URL(profile.url).origin) {
+      return { ok: false, error: "邀请链接与所选 Relay 配置的站点不一致" };
+    }
+    const name = input.name?.trim() || profile.name;
+    const existing = this.relayWindows.get(profile.id);
+    if (existing && !existing.window.isDestroyed()) {
+      const res = await this.navigateRelayWindow(existing, url, profile.url);
+      if (!res.ok) return res;
+      existing.name = name;
+      existing.window.setTitle(`[${name}] Praxis Relay`);
+      if (existing.window.isMinimized()) existing.window.restore();
+      existing.window.show();
+      existing.window.focus();
+      existing.lastFocusedAt = Date.now();
+      this.closeHubWindow();
+      return { ok: true };
+    }
+    const res = await this.createRelayWindow({ ...profile, name }, url, profile.url);
+    if (!res.ok) return res;
+    this.store.touchProfile(profile.id);
+    this.closeHubWindow();
+    return { ok: true };
   }
 
   private async createHubWindow(): Promise<void> {
@@ -822,6 +1525,16 @@ export class DesktopWindowManager {
       entry.lastFocusedAt = Date.now();
       return true;
     }
+    const relay = this.relayWindows.get(profileId);
+    if (relay && !relay.window.isDestroyed()) {
+      if (relay.window.isMinimized()) {
+        relay.window.restore();
+      }
+      relay.window.show();
+      relay.window.focus();
+      relay.lastFocusedAt = Date.now();
+      return true;
+    }
     const connectingWin = this.connectingWindows.get(profileId);
     if (connectingWin && !connectingWin.isDestroyed()) {
       if (connectingWin.isMinimized()) {
@@ -844,6 +1557,15 @@ export class DesktopWindowManager {
     );
     if (waitingDecision) {
       this.focusProfileWindow(waitingDecision.profile.id);
+      const session = waitingDecision.busyState.activeSessions?.find(
+        (item) => item.waitingDecision,
+      );
+      if (session) {
+        this.sendActionToProfile(waitingDecision.profile.id, {
+          type: "focus-session",
+          sessionId: session.id,
+        });
+      }
       return;
     }
 
@@ -873,13 +1595,40 @@ export class DesktopWindowManager {
       this.focusProfileWindow(profileId);
       return inflight;
     }
+    let requested: ConnectionProfile;
+    try {
+      requested = this.store.getProfileForConnect(profileId);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.lastError = { profileId, message };
+      return { ok: false, error: message };
+    }
+    if (requested.kind === "relay") {
+      if (opts?.sideBySide) {
+        const anchor = this.getMostRecentHostKey(requested.id);
+        if (anchor) this.sideBySideAnchors.set(requested.id, anchor);
+      }
+      return this.openRelayProfile(requested, opts);
+    }
     if (this.focusProfileWindow(profileId)) {
       if (!opts?.newWindow) {
         this.closeHubWindow();
       }
       return { ok: true };
     }
+    if (opts?.sideBySide) {
+      const anchor = this.getMostRecentHostKey(profileId);
+      if (anchor) this.sideBySideAnchors.set(profileId, anchor);
+    }
 
+    const generation = this.connectGeneration(profileId);
+    this.connectingProfiles.set(profileId, {
+      profile: requested,
+      tokenFingerprint:
+        requested.kind === "direct"
+          ? this.directTokenFingerprint(profileId)
+          : undefined,
+    });
     const promise = (async (): Promise<HubConnectResult> => {
       try {
         const profile = this.store.getProfileForConnect(profileId);
@@ -889,7 +1638,9 @@ export class DesktopWindowManager {
           const canReuseTunnel =
             profile.kind === "direct"
               ? hibernated.profile.kind === "direct" &&
-                hibernated.profile.url === profile.url
+                hibernated.profile.url === profile.url &&
+                hibernated.tokenFingerprint ===
+                  this.directTokenFingerprint(profileId)
               : hibernated.profile.kind === profile.kind &&
                 hibernated.profile.workspace === profile.workspace &&
                 hibernated.profile.sshHost === profile.sshHost &&
@@ -915,6 +1666,9 @@ export class DesktopWindowManager {
                 wakeUrl = hibernated.origin;
               }
             }
+            if (this.connectGeneration(profileId) !== generation) {
+              return { ok: false, error: "连接配置已更新，正在重新连接" };
+            }
             return await this.openProfileWindowWithConnection({
               profile,
               origin: hibernated.origin,
@@ -925,13 +1679,17 @@ export class DesktopWindowManager {
                 ? hibernated.gateway.getStatus(profile.id)
                 : hibernated.gatewayStatus,
               opts,
+              generation,
             });
           }
           if (hibernated.gateway) {
             await hibernated.gateway.stop();
           }
         }
-        return await this.connectResolvedProfile(profile, opts);
+        if (this.connectGeneration(profileId) !== generation) {
+          return { ok: false, error: "连接配置已更新，正在重新连接" };
+        }
+        return await this.connectResolvedProfile(profile, opts, generation);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         this.lastError = { profileId, message };
@@ -939,6 +1697,7 @@ export class DesktopWindowManager {
       }
     })().finally(() => {
       this.connectingPromises.delete(profileId);
+      this.connectingProfiles.delete(profileId);
     });
 
     this.connectingPromises.set(profileId, promise);
@@ -996,7 +1755,11 @@ export class DesktopWindowManager {
   private async connectResolvedProfile(
     profile: ConnectionProfile,
     opts?: HubConnectOptions,
+    generation = this.connectGeneration(profile.id),
   ): Promise<HubConnectResult> {
+    if (profile.kind === "relay") {
+      return this.openRelayProfile(profile, opts);
+    }
     if (this.deletedProfileIds.has(profile.id)) {
       return { ok: false, error: "配置已删除" };
     }
@@ -1011,6 +1774,9 @@ export class DesktopWindowManager {
         if (token) {
           await injectDirectSessionCookie(ses, origin, token);
         }
+        if (this.connectGeneration(profile.id) !== generation) {
+          return { ok: false, error: "连接配置已更新，正在重新连接" };
+        }
         return await this.openProfileWindowWithConnection({
           profile,
           origin,
@@ -1023,6 +1789,7 @@ export class DesktopWindowManager {
             updatedAt: Date.now(),
           },
           opts,
+          generation,
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -1124,6 +1891,14 @@ export class DesktopWindowManager {
         await gateway.stop();
         return { ok: false, error: "配置已删除" };
       }
+      if (this.connectGeneration(profile.id) !== generation) {
+        cleanupConnecting();
+        if (!win.isDestroyed()) {
+          win.destroy();
+        }
+        await gateway.stop();
+        return { ok: false, error: "连接配置已更新，正在重新连接" };
+      }
       if (cancelled || win.isDestroyed()) {
         cleanupConnecting();
         await gateway.stop();
@@ -1168,6 +1943,7 @@ export class DesktopWindowManager {
       gatewayStatus: gateway.getStatus(profile.id),
       opts,
       existingWindow: win,
+      generation,
     });
   }
 
@@ -1180,6 +1956,7 @@ export class DesktopWindowManager {
     gatewayStatus: DesktopGatewayStatus;
     opts?: HubConnectOptions;
     existingWindow?: BrowserWindow;
+    generation?: number;
   }): Promise<HubConnectResult> {
     const {
       profile,
@@ -1190,6 +1967,7 @@ export class DesktopWindowManager {
       gatewayStatus,
       opts,
       existingWindow,
+      generation,
     } = params;
     if (this.deletedProfileIds.has(profile.id)) {
       if (existingWindow && !existingWindow.isDestroyed()) {
@@ -1199,6 +1977,18 @@ export class DesktopWindowManager {
         await gateway.stop();
       }
       return { ok: false, error: "配置已删除" };
+    }
+    if (
+      generation !== undefined &&
+      this.connectGeneration(profile.id) !== generation
+    ) {
+      if (existingWindow && !existingWindow.isDestroyed()) {
+        existingWindow.destroy();
+      }
+      if (gateway) {
+        await gateway.stop();
+      }
+      return { ok: false, error: "连接配置已更新，正在重新连接" };
     }
     const reusingWindow = Boolean(
       existingWindow && !existingWindow.isDestroyed(),
@@ -1228,6 +2018,10 @@ export class DesktopWindowManager {
       loaded: false,
       rendererReady: false,
       forceDestroy: false,
+      tokenFingerprint:
+        profile.kind === "direct"
+          ? this.directTokenFingerprint(profile.id)
+          : undefined,
     };
 
     entry.browser = this.createEmbeddedBrowser(entry);
@@ -1272,6 +2066,27 @@ export class DesktopWindowManager {
       ]);
     }
 
+    if (
+      generation !== undefined &&
+      this.connectGeneration(profile.id) !== generation
+    ) {
+      if (this.profileWindows.get(profile.id) === entry) {
+        this.profileWindows.delete(profile.id);
+      }
+      entry.forceDestroy = true;
+      entry.browser?.dispose();
+      entry.browser = null;
+      this.closeEntryPreviews(entry);
+      if (!win.isDestroyed()) {
+        win.destroy();
+      }
+      if (gateway) {
+        await gateway.stop();
+      }
+      this.syncBadgeAndNotify();
+      return { ok: false, error: "连接配置已更新，正在重新连接" };
+    }
+
     if (this.deletedProfileIds.has(profile.id)) {
       if (this.profileWindows.get(profile.id) === entry) {
         this.profileWindows.delete(profile.id);
@@ -1301,6 +2116,11 @@ export class DesktopWindowManager {
     entry.mounted = true;
     this.lastError = undefined;
     this.store.touchProfile(profile.id);
+    if (opts?.sideBySide) {
+      const anchor = this.sideBySideAnchors.get(profile.id);
+      this.sideBySideAnchors.delete(profile.id);
+      this.tileProfileWindows(anchor, profile.id);
+    }
     if (!opts?.newWindow) {
       this.closeHubWindow();
     }
@@ -1421,6 +2241,14 @@ export class DesktopWindowManager {
           await hibernated.gateway.stop();
         }
       }
+
+      const relay = this.relayWindows.get(profileId);
+      if (relay) {
+        this.relayWindows.delete(profileId);
+        if (!relay.window.isDestroyed()) {
+          relay.window.destroy();
+        }
+      }
     } finally {
       this.deletedProfileIds.delete(profileId);
       this.syncBadgeAndNotify();
@@ -1428,6 +2256,9 @@ export class DesktopWindowManager {
   }
 
   hibernateProfileWindow(profileId: string): { ok: boolean; error?: string } {
+    if (this.relayWindows.has(profileId)) {
+      return { ok: false, error: "Relay 窗口不支持休眠" };
+    }
     const entry = this.profileWindows.get(profileId);
     if (!entry || entry.window.isDestroyed()) {
       return { ok: false, error: "未找到对应的活跃主机窗口" };
@@ -1490,6 +2321,7 @@ export class DesktopWindowManager {
       gateway: entry.gateway,
       gatewayStatus: entry.gatewayStatus,
       hibernatedAt: Date.now(),
+      tokenFingerprint: entry.tokenFingerprint,
     });
 
     this.profileWindows.delete(profileId);
@@ -2042,6 +2874,21 @@ export class DesktopWindowManager {
         gatewayCrashed: entry.gatewayStatus.state === "crashed",
         hibernated: false,
         memoryMb: memoryMap[entry.profile.id],
+        waitingSessions: (entry.busyState.activeSessions ?? [])
+          .filter((item) => item.waitingDecision)
+          .map((item) => ({ sessionId: item.id, title: item.title })),
+      });
+    }
+    for (const [profileId, relay] of this.relayWindows.entries()) {
+      if (relay.window.isDestroyed()) continue;
+      summaries.push({
+        profileId,
+        name: relay.name,
+        kind: "relay",
+        busyCount: 0,
+        decisionCount: 0,
+        gatewayCrashed: false,
+        hibernated: false,
       });
     }
     for (const hibernated of this.hibernatedProfiles.values()) {
@@ -2094,6 +2941,7 @@ export class DesktopWindowManager {
     const entry = this.profileWindows.get(profileId);
     if (!entry || entry.window.isDestroyed()) return;
     entry.rendererReady = true;
+    entry.window.webContents.send("desktop:profile-name", entry.profile.name);
     if (entry.pendingActions.length === 0) return;
     const queued = entry.pendingActions.splice(0);
     for (const action of queued) {
@@ -2271,10 +3119,13 @@ export class DesktopWindowManager {
       }
     }
     this.connectingWindows.clear();
+    this.connectingProfiles.clear();
     const entries = Array.from(this.profileWindows.values());
     this.profileWindows.clear();
     const hibernatedEntries = Array.from(this.hibernatedProfiles.values());
     this.hibernatedProfiles.clear();
+    const relayEntries = Array.from(this.relayWindows.values());
+    this.relayWindows.clear();
 
     await Promise.allSettled([
       ...entries.map(async (entry) => {
@@ -2293,6 +3144,11 @@ export class DesktopWindowManager {
         if (entry.gateway) {
           await entry.gateway.stop();
         }
+      }),
+      ...relayEntries.map(async (entry) => {
+        if (entry.window.isDestroyed()) return;
+        this.saveWindowBoundsNow(entry.window, `relay:${entry.profileId}`);
+        entry.window.destroy();
       }),
     ]);
 

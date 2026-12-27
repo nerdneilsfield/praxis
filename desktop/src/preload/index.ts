@@ -38,7 +38,10 @@ function readProfileMetaFromArgv(): EncodedProfileMeta {
     const raw = decodeBase64UrlUtf8(arg.slice(prefix.length));
     const parsed = JSON.parse(raw) as Partial<EncodedProfileMeta>;
     const kind: DesktopProfileKind =
-      parsed.kind === "local" || parsed.kind === "ssh" || parsed.kind === "direct"
+      parsed.kind === "local" ||
+      parsed.kind === "ssh" ||
+      parsed.kind === "direct" ||
+      parsed.kind === "relay"
         ? parsed.kind
         : "direct";
     return {
@@ -54,6 +57,16 @@ function readProfileMetaFromArgv(): EncodedProfileMeta {
     return { id: "", name: "Praxis", kind: "direct" };
   }
 }
+
+let latestProfileName: string | null = null;
+const profileNameListeners = new Set<(name: string) => void>();
+ipcRenderer.on("desktop:profile-name", (_event, name: unknown) => {
+  if (typeof name !== "string" || !name) return;
+  latestProfileName = name;
+  for (const listener of profileNameListeners) {
+    listener(name);
+  }
+});
 
 const meta = readProfileMetaFromArgv();
 const capabilities = desktopBridgeCapabilities(meta.kind, process.platform);
@@ -134,6 +147,15 @@ const bridge: PraxisDesktopBridge = {
     ipcRenderer.on("desktop:action", handler);
     return () => {
       ipcRenderer.removeListener("desktop:action", handler);
+    };
+  },
+  onProfileNameChanged: (listener: (name: string) => void) => {
+    profileNameListeners.add(listener);
+    if (latestProfileName) {
+      listener(latestProfileName);
+    }
+    return () => {
+      profileNameListeners.delete(listener);
     };
   },
 };

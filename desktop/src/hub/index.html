@@ -80,12 +80,44 @@
             </div>
           </section>
 
+          <section id="relay-quick-card" class="card quick-card">
+            <div class="card-head">
+              <div>
+                <h2>Relay / Hosted</h2>
+                <p class="muted">粘贴 Hosted 邀请链接或已配对地址，在隔离窗口中打开，不把邀请密钥写入磁盘。</p>
+              </div>
+              <button
+                id="quick-relay-open"
+                type="button"
+                class="btn btn-signal"
+                title="一次邀请直接在隔离窗口打开；已配对地址可重复连接"
+              >
+                打开
+              </button>
+            </div>
+            <div class="quick-ws-row">
+              <input
+                id="quick-relay-url"
+                type="text"
+                class="input mono"
+                placeholder="https://praxis.example.com/#邀请片段 或 https://praxis.example.com/relay"
+                autocomplete="off"
+              />
+            </div>
+            <p class="hint">Hosted 邀请配对在对应主机的持久隔离分区内完成，设备凭证可保留；邀请片段只用于本次打开，不会保存。</p>
+          </section>
+
           <section class="card profiles-card">
             <div class="card-head">
               <h2>已保存的主机</h2>
-              <button id="new-profile-btn" type="button" class="btn btn-ghost btn-sm">
-                + 新建配置
-              </button>
+              <div class="input-group">
+                <button id="tile-windows-btn" type="button" class="btn btn-secondary btn-sm" title="将最近两台运行中的主机窗口左右并排；各自保留工作区草稿">
+                  并排窗口
+                </button>
+                <button id="new-profile-btn" type="button" class="btn btn-ghost btn-sm">
+                  + 新建配置
+                </button>
+              </div>
             </div>
             <div id="profiles-list" class="profiles-list"></div>
           </section>
@@ -179,6 +211,9 @@
               取消编辑
             </button>
           </div>
+          <p id="edit-live-note" class="hint hidden">
+            保存后：名称修改立即生效；连接参数（类型、地址、SSH、工作目录、二进制、端口）变化时，运行中的该主机窗口会自动重连。
+          </p>
 
           <form id="profile-form" class="profile-form" novalidate>
             <input id="form-id" type="hidden" />
@@ -189,6 +224,7 @@
                 <button type="button" class="seg-btn" data-kind="local">本机</button>
                 <button type="button" class="seg-btn active" data-kind="ssh">SSH 远程</button>
                 <button type="button" class="seg-btn" data-kind="direct">直连 URL</button>
+                <button type="button" class="seg-btn" data-kind="relay">Relay / Hosted</button>
               </div>
             </div>
 
@@ -210,6 +246,20 @@
                 <p id="ssh-wsl-note" class="hint hidden">
                   提示：Windows 连接 WSL2 需在 WSL2 内开启 <code>sshd</code>，或改用「直连 URL」连接。
                 </p>
+              </div>
+            </div>
+
+            <div id="relay-section" class="kind-section hidden">
+              <div class="field">
+                <label for="form-relay-url">Relay / Hosted 地址或邀请链接</label>
+                <input
+                  id="form-relay-url"
+                  type="text"
+                  class="input mono"
+                  placeholder="https://praxis.example.com/#邀请片段 或 https://praxis.example.com/relay"
+                  autocomplete="off"
+                />
+                <p class="hint">远端页面在无特权 preload 的隔离窗口打开，配对凭证保留在对应主机的持久隔离分区。Hosted 邀请片段仅用于一次性打开，绝不会写入配置或设置；保存的地址会去掉片段。</p>
               </div>
             </div>
 

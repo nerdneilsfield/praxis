@@ -48,6 +48,16 @@ export interface HubConnectResult {
 
 export interface HubConnectOptions {
   newWindow?: boolean;
+  /// Lay the newly focused host beside the previously focused host window.
+  sideBySide?: boolean;
+}
+
+export interface HubRelayInviteInput {
+  /// Hosted invite link (fragment carries the one-time invite).
+  url: string;
+  name?: string;
+  /// Saved Relay profile whose persistent isolated partition receives the pair.
+  profileId: string;
 }
 
 export interface HubErrorBanner {
@@ -92,4 +102,6 @@ export interface PraxisHubBridge {
   pickBinary(): Promise<string | null>;
   getSettings(): Promise<DesktopSettingsPayload>;
   updateSettings(patch: Partial<DesktopSettings>): Promise<DesktopSettings>;
+  openRelayInvite(input: HubRelayInviteInput): Promise<HubConnectResult>;
+  tileProfileWindows(leftId?: string, rightId?: string): Promise<boolean>;
 }

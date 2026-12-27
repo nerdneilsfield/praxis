@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, ArchiveRestore, ArrowLeft, Bot, ChevronLeft, Pencil, Plus, Shield, X } from "lucide-react";
+import { Archive, ArchiveRestore, Bot, ChevronLeft, Pencil, Plus, Shield, X } from "lucide-react";
 import { rpc } from "../../rpc/connection";
 import { PermissionControls, WorkspaceTrust } from "../overview/Permissions";
 import type { BotScope, ControlOp, SessionSummary } from "../../rpc/types.generated";
@@ -35,6 +35,7 @@ interface BotsViewProps {
 }
 
 interface BotEditor {
+  firstTask?: string;
   sessionId?: string;
   name: string;
   instructions: string;
@@ -47,7 +48,9 @@ function botHref(sessionId: string) {
 
 export function BotsView({ bots, chats, onJump, active, workspace, children }: BotsViewProps) {
   const queryClient = useQueryClient();
-  const [panel, setPanel] = useState<"permissions" | "history" | "tasks" | "schedules" | "receive" | "deliver" | null>(null);
+  const [panel, setPanel] = useState<
+    "permissions" | "history" | "tasks" | "schedules" | "receive" | "deliver" | null
+  >(null);
   const [query, setQuery] = useState("");
   const [attentionOnly, setAttentionOnly] = useState(false);
   const remoteHost = useAppStore((s) => s.remoteHost);
@@ -116,7 +119,10 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
       const result = await rpc.call("bot/create", params);
       return result.session_id;
     },
-    onSuccess: async (sessionId) => {
+    onSuccess: async (sessionId, draft) => {
+      if (!draft.sessionId && draft.firstTask?.trim()) {
+        useAppStore.getState().appendToDraft(sessionId, draft.firstTask.trim());
+      }
       await queryClient.invalidateQueries({ queryKey: ["sessions"] });
       setEditor(null);
       setQuery("");
@@ -240,22 +246,13 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
   return (
     <div
       data-phone-chat={Boolean(active) || undefined}
-      className="flex h-full min-h-0 w-full min-w-0 overflow-hidden bg-[var(--bg-shell)] pt-[env(safe-area-inset-top)]"
+      className="flex h-full min-h-0 w-full min-w-0 overflow-hidden bg-[var(--bg-shell)]"
     >
       <aside
         className={`${active ? "hidden md:flex" : "flex"} min-h-0 w-full shrink-0 flex-col border-r md:w-64 lg:w-72`}
         style={{ borderColor: "var(--border-subtle)" }}
       >
         <div className="shrink-0 px-3 pb-3 pt-3">
-          <a
-            href="#"
-            className="mb-4 inline-flex min-h-8 items-center gap-1.5 rounded-md px-1 text-xs hover:underline"
-            style={{ color: "var(--text-muted)" }}
-          >
-            <ArrowLeft size={14} />
-            返回项目
-          </a>
-
           <div className="flex items-center justify-between gap-2 px-1">
             <h1 className="flex items-center gap-2 text-base font-semibold">
               <Bot size={19} style={{ color: "var(--signal)" }} />
@@ -466,12 +463,12 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
             {!active.archived_at && (
               <button onClick={() => setPanel("tasks")}>
                 <Network size={14} />
-                协调 Chat
+                生成协调草稿
               </button>
             )}
             {!active.archived_at && active.bot_scope === "global" && (
               <button onClick={() => setPanel("deliver")}>
-                <ArrowLeftRight size={14} /> 跨机投递
+                <ArrowLeftRight size={14} /> 直接派发与审阅
               </button>
             )}
             <button onClick={() => setPanel("history")}>
@@ -498,7 +495,10 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
             <button
               onClick={() =>
                 createBot(
-                  { name: `${botName(active)} 副本`, instructions: active.bot_instructions ?? "" },
+                  {
+                    name: `${botName(active)} 副本`,
+                    instructions: active.bot_instructions ?? "",
+                  },
                   active,
                 )
               }
@@ -537,6 +537,14 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
               {available.length} 个活跃 Bot · {available.filter((s) => s.state === "running").length} 个运行中
               · {attention.length} 个待关注
             </p>
+            {!available.length && (
+              <button
+                className="mt-5 rounded-lg bg-[var(--signal-soft)] px-4 py-3 text-sm text-[var(--signal)]"
+                onClick={() => createBot()}
+              >
+                创建 Bot 并开始第一项任务
+              </button>
+            )}
             {attention.length > 0 && (
               <section className="mt-8">
                 <h3 className="mb-2 font-medium">待关注</h3>
@@ -682,6 +690,19 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
               描述 Bot 的职责、工作方式和需要遵守的约定。可以留空，之后随时修改。
             </p>
 
+            {!editor.sessionId && (
+              <label className="mt-4 text-sm font-medium">
+                第一项任务（可选）
+                <textarea
+                  rows={2}
+                  disabled={save.isPending}
+                  value={editor.firstTask ?? ""}
+                  onChange={(event) => setEditor({ ...editor, firstTask: event.target.value })}
+                  className="mt-1 block w-full rounded-lg border border-[var(--border-default)] p-2 font-normal"
+                  placeholder="创建后填入 Bot 对话，核对后手动发送，无需已有 Chat"
+                />
+              </label>
+            )}
             {save.isError && (
               <p role="alert" className="mt-3 text-sm text-red-500">
                 {save.error.message}
@@ -706,7 +727,7 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
                   backgroundColor: "color-mix(in srgb, var(--signal) 15%, transparent)",
                 }}
               >
-                {save.isPending ? "保存中…" : editor.sessionId ? "保存" : "创建 Bot"}
+                {save.isPending ? "保存中…" : editor.sessionId ? "保存" : "创建并进入对话"}
               </button>
             </div>
           </form>

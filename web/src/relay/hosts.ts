@@ -41,3 +41,26 @@ export const getHost = (alias: string) => hosts<Host | undefined>("readonly", (s
 export const forgetHost = (alias: string) => hosts("readwrite", (store) => store.delete(alias));
 export const saveHost = ({ alias, relay, down, route, key, name, device, pqRoot }: Host) =>
   hosts("readwrite", (store) => store.add({ alias, relay, down, route, key, name, device, pqRoot }));
+
+export function renameHost(alias: string, name: string) {
+  return hosts("readwrite", store => {
+    const request = store.openCursor(alias);
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (cursor) cursor.update({ ...cursor.value, name });
+      else store.transaction.abort();
+    };
+    return request;
+  });
+}
+
+export async function editHostName(host: Pick<Host, "alias" | "name">) {
+  const name = prompt("此浏览器中的主机显示名", host.name)?.trim();
+  if (!name || name === host.name) return;
+  try {
+    await renameHost(host.alias, name);
+    return name;
+  } catch {
+    alert("无法更新书签，请检查配对记录和浏览器存储权限。");
+  }
+}

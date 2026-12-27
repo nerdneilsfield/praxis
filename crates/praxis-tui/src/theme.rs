@@ -5,13 +5,9 @@
 
 use crate::config::TuiTheme;
 use ratatui::style::{Color, Modifier, Style};
-use std::{
-    sync::{
-        LazyLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+#[cfg(not(test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{sync::LazyLock, time::Duration};
 use tui_markdown::CodeTheme;
 
 /// The colors of marks and identifiers. Each has a pale shade for dark
@@ -46,6 +42,10 @@ static DARK_CODE: LazyLock<CodeTheme> =
 static LIGHT_CODE: LazyLock<CodeTheme> =
     LazyLock::new(|| CodeTheme::from_textmate(include_str!("theme/light.tmTheme")).unwrap());
 
+// Parallel render tests exercise both palettes in the same process.
+#[cfg(test)]
+thread_local! { static LIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(not(test))]
 static LIGHT: AtomicBool = AtomicBool::new(false);
 
 /// Choose the palette for the whole process. `Auto` asks the terminal for its
@@ -62,11 +62,21 @@ pub fn init(setting: TuiTheme) {
                 .is_ok_and(|color| color.perceived_lightness() > 0.5)
         }
     };
+    #[cfg(test)]
+    LIGHT.set(light);
+    #[cfg(not(test))]
     LIGHT.store(light, Ordering::Relaxed);
 }
 
 fn light() -> bool {
-    LIGHT.load(Ordering::Relaxed)
+    #[cfg(test)]
+    {
+        LIGHT.get()
+    }
+    #[cfg(not(test))]
+    {
+        LIGHT.load(Ordering::Relaxed)
+    }
 }
 
 pub fn palette() -> &'static Palette {

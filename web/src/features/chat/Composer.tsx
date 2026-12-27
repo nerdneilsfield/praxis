@@ -7,6 +7,7 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
+  Clock,
   CornerDownLeft,
   Cpu,
   FastForward,
@@ -17,6 +18,7 @@ import {
   Maximize2,
   MessageSquarePlus,
   Minimize2,
+  MoreHorizontal,
   Paperclip,
   Plus,
   Pause,
@@ -87,6 +89,50 @@ export function acpQueuedSteer(input: string, pending: Pick<InboxEntry, "seq" | 
 export function resolveSendMode(mode: SendMode, live: { busy: boolean; paused: boolean }) {
   if (mode !== "auto") return mode;
   return live.busy || live.paused ? "queue" : "start";
+}
+
+/** Primary action label follows the turn state; editing a queued item saves instead. */
+export function composerPrimaryLabel(busy: boolean, editingQueue: boolean) {
+  if (editingQueue) return "保存修改";
+  return busy ? "排队" : "发送";
+}
+
+/** Why a queued-item edit can no longer replace the original entry. */
+export function queueEditStatus(
+  queued: Pick<InboxEntry, "seq" | "text">[],
+  seq: number,
+  originalText: string,
+): "ok" | "started" | "changed" {
+  const item = queued.find((entry) => entry.seq === seq);
+  if (!item) return "started";
+  if (item.text !== originalText) return "changed";
+  return "ok";
+}
+
+/** Keep an existing draft when quoted text is appended; never overwrite it. */
+export function mergeDraftText(current: string, incoming: string): string {
+  const next = incoming.trim();
+  if (!next) return current;
+  if (!current.trim()) return next;
+  return `${current.replace(/\n+$/, "")}\n\n${next}`;
+}
+
+/** Signature of the composer draft shown in a redirect confirmation. */
+export function draftContentSignature(draft: SessionDraft): string {
+  return JSON.stringify([
+    draft.text,
+    draft.images.map((image) => [image.mime, image.data.length, image.name ?? ""]),
+    (draft.files ?? [])
+      .filter((file) => !file.uploading && !file.paused && !file.error && Boolean(file.path))
+      .map((file) => [file.id, file.path]),
+    (draft.comments ?? []).map((comment) => comment.id),
+  ]);
+}
+
+/** What redirecting does to pending queue items on the host. */
+export function redirectImpact(queuedCount: number): string {
+  if (queuedCount <= 0) return "当前没有待交付的排队消息。";
+  return `已有 ${queuedCount} 项待交付消息会被暂停并保留，不会自动发送；之后可在待交付列表恢复或移除。`;
 }
 
 // The subscription captures these settings on attach. session/show refreshes after controls.
@@ -277,10 +323,26 @@ export const Composer: React.FC<ComposerProps> = ({
   const [skillDismissed, setSkillDismissed] = useState(false);
   const [editingQueueSeq, setEditingQueueSeq] = useState<number | null>(null);
   const [editingQueueText, setEditingQueueText] = useState("");
+  const [editingQueueOriginalText, setEditingQueueOriginalText] = useState("");
   const editingQueueSeqRef = useRef<number | null>(null);
   editingQueueSeqRef.current = editingQueueSeq;
   const editingQueueTextRef = useRef("");
   editingQueueTextRef.current = editingQueueText;
+  const editingQueueOriginalTextRef = useRef("");
+  editingQueueOriginalTextRef.current = editingQueueOriginalText;
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const [redirectConfirm, setRedirectConfirm] = useState<{
+    text: string;
+    signature: string;
+    replaces?: number;
+  } | null>(null);
+  const [queueEditConflict, setQueueEditConflict] = useState<{
+    seq: number;
+    text: string;
+    reason: "started" | "changed";
+    priorDraft: string;
+  } | null>(null);
   const isEditingQueue = editingQueueSeq !== null;
   const activeInputText = isEditingQueue ? editingQueueText : draft.text;
   const setActiveInputText = useCallback(
@@ -297,6 +359,9 @@ export const Composer: React.FC<ComposerProps> = ({
     if (useAppStore.getState().submittingSessions.has(sessionId)) return;
     setEditingQueueSeq(item.seq);
     setEditingQueueText(item.text);
+    setEditingQueueOriginalText(item.text);
+    setQueueEditConflict(null);
+    setMoreMenuOpen(false);
     setHistoryIdx(null);
     setSlashDismissed(true);
     requestAnimationFrame(() => {
@@ -306,6 +371,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const cancelEditQueueItem = useCallback(() => {
     setEditingQueueSeq(null);
     setEditingQueueText("");
+    setEditingQueueOriginalText("");
   }, []);
   const [historyIdx, setHistoryIdx] = useState<number | null>(null);
   const [dragSeq, setDragSeq] = useState<number | null>(null);
@@ -332,6 +398,21 @@ export const Composer: React.FC<ComposerProps> = ({
   }, []);
 
   useEffect(() => clearLongPressTimer, [clearLongPressTimer]);
+
+  useEffect(() => {
+    if (!live.busy) setMoreMenuOpen(false);
+  }, [live.busy]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onPointer = (e: PointerEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointer, true);
+    return () => window.removeEventListener("pointerdown", onPointer, true);
+  }, [moreMenuOpen]);
 
   useEffect(() => {
     const onBlur = () => {
@@ -962,11 +1043,6 @@ export const Composer: React.FC<ComposerProps> = ({
     ) => {
       if (sessionIdRef.current !== capturedSessionId) return;
 
-      if (editingQueueSeqRef.current !== null) {
-        setEditingQueueSeq(null);
-        setEditingQueueText("");
-      }
-
       if (detail.imageDataUrl) {
         const imgFile = dataUrlToFile(
           detail.imageDataUrl,
@@ -980,11 +1056,10 @@ export const Composer: React.FC<ComposerProps> = ({
       }
 
       if (typeof detail.text === "string" && detail.text.length > 0) {
+        // Quoted or attached content appends to the draft; it never replaces the
+        // existing draft or an in-progress queue edit.
         const curText = conn.store.getState().drafts[capturedSessionId]?.text ?? "";
-        const nextText = curText.trim()
-          ? `${curText.replace(/\n+$/, "")}\n\n${detail.text}`
-          : detail.text;
-        setDraftText(capturedSessionId, nextText);
+        setDraftText(capturedSessionId, mergeDraftText(curText, detail.text));
       }
 
       requestAnimationFrame(() => {
@@ -1128,7 +1203,9 @@ export const Composer: React.FC<ComposerProps> = ({
   const sendAction = async (mode: SendMode) => {
     if (useAppStore.getState().submittingSessions.has(sessionId)) return;
 
-    // Editing an existing queued item in place (isolated from draft text/files/images/comments)
+    // Editing an existing queued item in place (isolated from draft text/files/images/comments).
+    // The host is re-read before replacing: if the item already started or another device
+    // changed it, the edit is kept as a new draft without overwriting the original draft.
     if (editingQueueSeq !== null) {
       const editedText = editingQueueText.trim();
       if (!editedText) return;
@@ -1139,6 +1216,34 @@ export const Composer: React.FC<ComposerProps> = ({
       }
       setComposerSubmitting(sessionId, true);
       try {
+        const p = await rpc.call("session/pending", { session_id: sessionId });
+        setPendingQueue(sessionId, p.pending, p.paused);
+        const status = queueEditStatus(
+          p.pending,
+          editingQueueSeq,
+          editingQueueOriginalTextRef.current,
+        );
+        if (status !== "ok") {
+          const priorDraft = useAppStore.getState().drafts[sessionId]?.text ?? "";
+          setDraftText(sessionId, mergeDraftText(priorDraft, editedText));
+          setEditingQueueSeq(null);
+          setEditingQueueText("");
+          setEditingQueueOriginalText("");
+          setExpandedEditorOpen(false);
+          setQueueEditConflict({
+            seq: editingQueueSeq,
+            text: editedText,
+            reason: status,
+            priorDraft,
+          });
+          pushToast(
+            "warn",
+            status === "started"
+              ? `待交付消息 #${editingQueueSeq} 已开始执行，改动已保留为新草稿`
+              : `待交付消息 #${editingQueueSeq} 已在其他端修改，改动已保留为新草稿`,
+          );
+          return;
+        }
         await sendComposerMessage("inbox/queue", {
           session_id: sessionId,
           workspace,
@@ -1148,8 +1253,9 @@ export const Composer: React.FC<ComposerProps> = ({
         });
         setEditingQueueSeq(null);
         setEditingQueueText("");
-        const p = await rpc.call("session/pending", { session_id: sessionId });
-        setPendingQueue(sessionId, p.pending, p.paused);
+        setEditingQueueOriginalText("");
+        const updated = await rpc.call("session/pending", { session_id: sessionId });
+        setPendingQueue(sessionId, updated.pending, updated.paused);
         pushToast("ok", "已更新待交付消息");
         setExpandedEditorOpen(false);
       } catch (err) {
@@ -1269,6 +1375,7 @@ export const Composer: React.FC<ComposerProps> = ({
               text: submittedText,
               images: consumedImages ? submittedImages : undefined,
             });
+            setQueueEditConflict(null);
           }
           return;
         }
@@ -1291,6 +1398,7 @@ export const Composer: React.FC<ComposerProps> = ({
       if (rawText) pushComposerHistory(rawText);
       setHistoryIdx(null);
       finishSentDraft();
+      setQueueEditConflict(null);
       if ((useAppStore.getState().drafts[sessionId]?.text ?? "") === "") {
         setExpandedEditorOpen(false);
       }
@@ -1323,15 +1431,83 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   }, [sessionId, live.turnId, pushToast]);
 
-  // Allow single Esc to exit queue edit or cancel running turn when textarea isn't focused (and no modal/popup/input active)
+  const closeComposerOverlays = useCallback(() => {
+    let closed = false;
+    if (redirectConfirm) {
+      setRedirectConfirm(null);
+      closed = true;
+    }
+    if (moreMenuOpen) {
+      setMoreMenuOpen(false);
+      closed = true;
+    }
+    if (modelMenuOpen) {
+      setModelMenuOpen(false);
+      closed = true;
+    }
+    if (effortMenuOpen) {
+      setEffortMenuOpen(false);
+      closed = true;
+    }
+    if (modeMenuOpen) {
+      setModeMenuOpen(false);
+      closed = true;
+    }
+    if (openExtraOptId !== null) {
+      setOpenExtraOptId(null);
+      closed = true;
+    }
+    if (schedulePopoverOpen) {
+      setSchedulePopoverOpen(false);
+      closed = true;
+    }
+    if (expandedEditorOpen) {
+      setExpandedEditorOpen(false);
+      closed = true;
+    }
+    if (closed) {
+      requestAnimationFrame(() => textareaRef.current?.focus());
+    }
+    return closed;
+  }, [
+    redirectConfirm,
+    moreMenuOpen,
+    modelMenuOpen,
+    effortMenuOpen,
+    modeMenuOpen,
+    openExtraOptId,
+    schedulePopoverOpen,
+    expandedEditorOpen,
+  ]);
+
+  // Web Esc closes overlays, exits queue edit, and restores focus. It never cancels a turn.
   useEffect(() => {
     if (!isPrimary) return;
-    if (!live.busy && editingQueueSeq === null) return;
+    if (
+      editingQueueSeq === null &&
+      !redirectConfirm &&
+      !moreMenuOpen &&
+      !expandedEditorOpen &&
+      !schedulePopoverOpen &&
+      !modelMenuOpen &&
+      !effortMenuOpen &&
+      !modeMenuOpen &&
+      openExtraOptId === null
+    ) {
+      return;
+    }
     const onWindowKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (e.target === textareaRef.current) return;
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (e.target === textareaRef.current || e.target === expandedTextareaRef.current) return;
       if (useAppStore.getState().activeModal) return;
-      if (lightboxImage || document.body.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (lightboxImage) return;
+      if (expandedEditorOpen) {
+        e.preventDefault();
+        setExpandedEditorOpen(false);
+        requestAnimationFrame(() => textareaRef.current?.focus());
+        return;
+      }
+      if (document.body.querySelector('[role="dialog"][aria-modal="true"]')) return;
       if (slashMatches.length > 0 || atFiles.length > 0 || skillMatches.length > 0) return;
       const activeEl = document.activeElement as HTMLElement | null;
       if (
@@ -1345,28 +1521,35 @@ export const Composer: React.FC<ComposerProps> = ({
       ) {
         return;
       }
+      if (closeComposerOverlays()) {
+        e.preventDefault();
+        return;
+      }
       if (editingQueueSeq !== null) {
         e.preventDefault();
         cancelEditQueueItem();
-        return;
-      }
-      if (live.busy) {
-        e.preventDefault();
-        void cancelTurn();
+        requestAnimationFrame(() => textareaRef.current?.focus());
       }
     };
     window.addEventListener("keydown", onWindowKey);
     return () => window.removeEventListener("keydown", onWindowKey);
   }, [
     isPrimary,
-    live.busy,
     editingQueueSeq,
+    redirectConfirm,
+    moreMenuOpen,
+    expandedEditorOpen,
+    schedulePopoverOpen,
+    modelMenuOpen,
+    effortMenuOpen,
+    modeMenuOpen,
+    openExtraOptId,
     lightboxImage,
     slashMatches.length,
     atFiles.length,
     skillMatches.length,
     cancelEditQueueItem,
-    cancelTurn,
+    closeComposerOverlays,
   ]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1388,19 +1571,16 @@ export const Composer: React.FC<ComposerProps> = ({
         setSkillDismissed(true);
         return;
       }
+      if (closeComposerOverlays()) {
+        e.preventDefault();
+        return;
+      }
       if (editingQueueSeq !== null) {
         e.preventDefault();
         cancelEditQueueItem();
         return;
       }
-      if (live.busy) {
-        if (lightboxImage || document.body.querySelector('[role="dialog"][aria-modal="true"]')) {
-          return;
-        }
-        e.preventDefault();
-        void cancelTurn();
-        return;
-      }
+      // No overlay: Esc leaves the draft and turn alone; use the Stop button to cancel.
     }
 
     if (slashMatches.length > 0) {
@@ -1593,6 +1773,86 @@ export const Composer: React.FC<ComposerProps> = ({
       }
     }
     pushToast("ok", `已将 #${item.seq} 转为旁白提问`);
+  };
+
+  const confirmQueueRedirect = async (text: string, replaces: number) => {
+    setComposerSubmitting(sessionId, true);
+    try {
+      await sendComposerMessage("inbox/redirect", {
+        session_id: sessionId,
+        text,
+        turn_id: live.turnId,
+        replaces,
+      });
+      const res = await rpc.call("session/pending", { session_id: sessionId });
+      setPendingQueue(sessionId, res.pending, res.paused);
+      pushToast("ok", `已打断当前回合并改为 #${replaces} 的内容`);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setComposerSubmitting(sessionId, false);
+    }
+  };
+
+  // Only undo the merge we added when the draft is still exactly that merge.
+  // Anything typed after the conflict is kept.
+  const dropConflictTextFromDraft = (conflict: {
+    priorDraft: string;
+    text: string;
+  }) => {
+    const merged = mergeDraftText(conflict.priorDraft, conflict.text);
+    const current = useAppStore.getState().drafts[sessionId]?.text ?? "";
+    if (current === merged) setDraftText(sessionId, conflict.priorDraft);
+  };
+
+  const resolveQueueEditConflict = async (action: "steer" | "fork") => {
+    const conflict = queueEditConflict;
+    if (!conflict) return;
+    const text = conflict.text.trim();
+    if (!text) {
+      setQueueEditConflict(null);
+      return;
+    }
+    setComposerSubmitting(sessionId, true);
+    try {
+      if (action === "steer") {
+        if (isAcp) {
+          pushToast("warn", "ACP 会话仅支持排队，不能作为下一步补充");
+          return;
+        }
+        if (live.busy) {
+          await sendComposerMessage("inbox/steer", {
+            session_id: sessionId,
+            text,
+            turn_id: live.turnId,
+          });
+          dropConflictTextFromDraft(conflict);
+          setQueueEditConflict(null);
+          pushToast("ok", "已作为下一步补充发送");
+        } else {
+          setQueueEditConflict(null);
+          pushToast("info", "当前没有运行中的回合，内容保留在草稿中");
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        }
+        return;
+      }
+      const forked = await rpc.call("session/fork", {
+        session_id: sessionId,
+        workspace,
+        prompt: text,
+      });
+      dropConflictTextFromDraft(conflict);
+      setQueueEditConflict(null);
+      useAppStore.getState().selectSession(forked.session_id, {
+        workspace: forked.workspace || workspace,
+      });
+      onRefreshSession();
+      pushToast("ok", "已分叉新会话并带入该改动");
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setComposerSubmitting(sessionId, false);
+    }
   };
 
   const handleQueueDrop = (targetSeq: number, pos: "before" | "after") => {
@@ -2014,18 +2274,24 @@ export const Composer: React.FC<ComposerProps> = ({
                             onClick={() => void promoteQueueItem(item, "steer")}
                             className="inline-flex min-h-7 items-center rounded px-2 py-0.5 text-[10px] font-medium hover:bg-[var(--bg-hover)] sm:min-h-0 sm:px-1"
                             style={{ color: "var(--warn)" }}
-                            title="提升为引导 (Steer)：下一步注入而不中断当前工具"
+                            title="下一步补充：注入当前回合下一步，不中断工具"
                           >
-                            引导
+                            下一步补充
                           </button>
                           <button
                             type="button"
-                            onClick={() => void promoteQueueItem(item, "redirect")}
+                            onClick={() =>
+                              setRedirectConfirm({
+                                text: item.text,
+                                signature: "",
+                                replaces: item.seq,
+                              })
+                            }
                             className="inline-flex min-h-7 items-center rounded px-2 py-0.5 text-[10px] font-medium hover:bg-[var(--bg-hover)] sm:min-h-0 sm:px-1"
                             style={{ color: "var(--accent)" }}
-                            title="提升为改道 (Redirect)：立即打断当前回合并执行此消息"
+                            title="打断并改做：确认后停止当前回合并执行此消息"
                           >
-                            改道
+                            打断并改做
                           </button>
                           <button
                             type="button"
@@ -2235,17 +2501,186 @@ export const Composer: React.FC<ComposerProps> = ({
           )}
           {editingQueueSeq !== null && (
             <div
-              className="mb-1.5 flex items-center justify-between rounded px-2 py-1 text-xs"
+              className="mb-1.5 flex items-center justify-between gap-2 rounded px-2 py-1 text-xs"
               style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
             >
-              <span>正在编辑待交付消息 #{editingQueueSeq}</span>
+              <span className="min-w-0 truncate">
+                正在编辑待交付消息 #{editingQueueSeq} · 原草稿已单独保留
+                {draft.text.trim() ? `（${draft.text.length} 字）` : ""}
+              </span>
               <button
                 type="button"
                 onClick={cancelEditQueueItem}
-                className="hover:underline"
+                className="shrink-0 hover:underline"
               >
                 取消编辑
               </button>
+            </div>
+          )}
+
+          {queueEditConflict && (
+            <div
+              role="status"
+              className="mb-1.5 rounded-md border p-2 text-xs"
+              style={{
+                borderColor: "var(--warn)",
+                background: "var(--warn-soft)",
+                color: "var(--warn)",
+              }}
+            >
+              <div className="mb-1.5">
+                {queueEditConflict.reason === "started"
+                  ? `待交付消息 #${queueEditConflict.seq} 已开始执行`
+                  : `待交付消息 #${queueEditConflict.seq} 已在其他端修改`}
+                ，改动已保留为新草稿，未覆盖原草稿，也未重复发送。
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void resolveQueueEditConflict("steer")}
+                  className="inline-flex h-7 items-center gap-1 rounded border px-2 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                  style={{ borderColor: "var(--border-default)", color: "var(--warn)" }}
+                  title={live.busy ? "作为下一步补充发送" : "当前没有运行中的回合，内容保留在草稿"}
+                >
+                  <CornerDownLeft size={11} />
+                  <span>下一步补充</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void resolveQueueEditConflict("fork")}
+                  className="inline-flex h-7 items-center gap-1 rounded border px-2 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                  style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                  title="带上该改动分叉新会话"
+                >
+                  <FastForward size={11} />
+                  <span>分叉重问</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQueueEditConflict(null)}
+                  className="h-7 rounded px-2 hover:bg-[var(--bg-hover)]"
+                >
+                  保留为草稿
+                </button>
+              </div>
+            </div>
+          )}
+
+          {redirectConfirm && (
+            <div
+              role="alertdialog"
+              aria-label="确认打断并改做"
+              className="mb-1.5 rounded-md border p-2 text-xs"
+              style={{
+                borderColor: "var(--accent-border, var(--accent))",
+                background: "var(--bg-surface)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <div className="mb-1.5 font-medium" style={{ color: "var(--text-primary)" }}>
+                打断并改做？
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div
+                  className="rounded border p-2"
+                  style={{ borderColor: "var(--border-subtle)", background: "var(--bg-elevated)" }}
+                >
+                  <div className="mb-0.5 text-[10px] font-medium" style={{ color: "var(--text-muted)" }}>
+                    当前工作
+                  </div>
+                  <div className="max-h-24 overflow-y-auto whitespace-pre-wrap break-words">
+                    {live.turnId ? `回合 ${live.turnId}` : "当前回合"}
+                    {[
+                      live.progress?.text,
+                      live.progress?.command,
+                      live.progress?.tool,
+                      live.progress?.phase,
+                    ].find((part) => Boolean(part && String(part).trim()))
+                      ? ` · ${[
+                          live.progress?.text,
+                          live.progress?.command,
+                          live.progress?.tool,
+                          live.progress?.phase,
+                        ].find((part) => Boolean(part && String(part).trim()))}`
+                      : ""}
+                  </div>
+                </div>
+                <div
+                  className="rounded border p-2"
+                  style={{ borderColor: "var(--border-subtle)", background: "var(--bg-elevated)" }}
+                >
+                  <div className="mb-0.5 text-[10px] font-medium" style={{ color: "var(--text-muted)" }}>
+                    替换内容
+                  </div>
+                  <div className="max-h-24 overflow-y-auto whitespace-pre-wrap break-words">
+                    {redirectConfirm.text || "（仅附件）"}
+                  </div>
+                </div>
+              </div>
+              <div className="mt-1.5">
+                {redirectImpact(
+                  Math.max(
+                    0,
+                    queued.length -
+                      (redirectConfirm.replaces !== undefined &&
+                      queued.some((item) => item.seq === redirectConfirm.replaces)
+                        ? 1
+                        : 0),
+                  ),
+                )}
+              </div>
+              <div className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                停止当前回合与暂停队列由主机处理，本端不承诺原子生效；若请求响应丢失，请以主机状态为准。
+              </div>
+              <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRedirectConfirm(null);
+                    requestAnimationFrame(() => textareaRef.current?.focus());
+                  }}
+                  className="h-7 rounded border px-2 hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-default)" }}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => {
+                    const pendingRedirect = redirectConfirm;
+                    if (pendingRedirect.replaces !== undefined) {
+                      setRedirectConfirm(null);
+                      void confirmQueueRedirect(pendingRedirect.text, pendingRedirect.replaces);
+                      return;
+                    }
+                    const current = useAppStore.getState().drafts[sessionId] ?? EMPTY_DRAFT;
+                    if (draftContentSignature(current) !== pendingRedirect.signature) {
+                      const hasExtras =
+                        current.images.length > 0 ||
+                        (current.files ?? []).some(
+                          (file) => !file.uploading && !file.paused && !file.error && Boolean(file.path),
+                        ) ||
+                        (current.comments ?? []).length > 0;
+                      setRedirectConfirm({
+                        text: current.text.trim() || (hasExtras ? "（仅附件）" : "（空白草稿）"),
+                        signature: draftContentSignature(current),
+                      });
+                      pushToast("info", "草稿已变更，请确认最新内容后再改做");
+                      return;
+                    }
+                    setRedirectConfirm(null);
+                    void sendAction("redirect");
+                  }}
+                  className="inline-flex h-7 items-center gap-1 rounded px-2 font-medium disabled:opacity-40"
+                  style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
+                >
+                  <FastForward size={11} />
+                  <span>停止并改做</span>
+                </button>
+              </div>
             </div>
           )}
 
@@ -2280,15 +2715,17 @@ export const Composer: React.FC<ComposerProps> = ({
               onKeyDown={handleKeyDown}
               onPaste={(e) => handleComposerPaste(e, textareaRef.current)}
               placeholder={
-                live.busy
-                  ? isAcp
-                    ? "ACP 运行中，发送或 /steer 将排队，不插入当前回合…"
+                isEditingQueue
+                  ? `编辑待交付消息 #${editingQueueSeq}…`
+                  : live.busy
+                    ? isAcp
+                      ? "ACP 运行中仅支持排队，不插入当前回合…"
+                      : isCoarse
+                        ? "运行中，Enter 排队；更多操作可选下一步补充或打断并改做…"
+                        : "回合运行中 — Enter 排队，「更多」中可选下一步补充、打断并改做、旁白提问或定时发送…"
                     : isCoarse
-                      ? "运行中，输入消息…"
-                      : "回合运行中 — Enter 排队，或点击下方「引导」「改道」「旁白」· Esc 取消..."
-                  : isCoarse
-                    ? "输入消息…"
-                    : "输入消息、/命令、@文件、$技能，或 !sh / !py 直接执行..."
+                      ? "输入消息…"
+                      : "输入消息、/命令、@文件、$技能，或 !sh / !py 直接执行..."
               }
               className="praxis-composer-input min-w-0 flex-1 resize-none bg-transparent px-1.5 py-0.5 text-[var(--prose-size)] leading-relaxed focus:outline-none sm:py-1"
             />
@@ -3097,7 +3534,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   <button
                     type="button"
                     data-phone-action="stop"
-                    aria-label="取消当前回合"
+                    aria-label="停止当前回合"
                     onClick={() => void cancelTurn()}
                     className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--danger-soft)] sm:h-7 sm:px-2.5"
                     style={{
@@ -3105,61 +3542,155 @@ export const Composer: React.FC<ComposerProps> = ({
                       color: "var(--danger)",
                       background: "transparent",
                     }}
-                    title="取消当前运行中的回合 (Esc)"
+                    title="停止当前回合"
                   >
                     <Square size={11} />
-                    <span>取消</span>
+                    <span>停止</span>
                   </button>
-                  {!isAcp && (
+                  {isAcp && (
+                    <span
+                      className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                      style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
+                      title="ACP 会话不能插入当前回合"
+                    >
+                      仅支持排队
+                    </span>
+                  )}
+                  <div ref={moreMenuRef} className="relative inline-flex shrink-0">
                     <button
                       type="button"
-                      disabled={submitting || isEditingQueue || !draft.text.trim()}
-                      onClick={sendBtwFromDraft}
-                      title="旁白 (BTW)：不影响主回合，发起旁路快问"
-                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
-                      style={{ borderColor: "var(--border-default)", color: "var(--signal)" }}
+                      aria-haspopup="menu"
+                      aria-expanded={moreMenuOpen}
+                      onClick={() => setMoreMenuOpen((v) => !v)}
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] sm:h-7"
+                      style={{
+                        borderColor: moreMenuOpen ? "var(--accent-border, var(--accent))" : "var(--border-default)",
+                        color: "var(--text-secondary)",
+                      }}
+                      title="更多操作"
                     >
-                      <MessageSquarePlus size={12} />
-                      <span>旁白</span>
+                      <MoreHorizontal size={13} />
+                      <span>更多</span>
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    disabled={
-                      submitting ||
-                      isEditingQueue ||
-                      hasPendingAttachments ||
-                      isAcp ||
-                      !hasSendableContent
-                    }
-                    onClick={() => void sendAction("steer")}
-                    title={
-                      isAcp
-                        ? "ACP 会话不支持引导 (Steer)，请使用排队或改道"
-                        : "引导 (Steer)：在下一步注入指令，不中断当前工具执行"
-                    }
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
-                    style={{ borderColor: "var(--border-default)", color: "var(--warn)" }}
-                  >
-                    <CornerDownLeft size={12} />
-                    <span>引导</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={
-                      submitting ||
-                      isEditingQueue ||
-                      hasPendingAttachments ||
-                      !hasSendableContent
-                    }
-                    onClick={() => void sendAction("redirect")}
-                    title="改道 (Redirect)：立即打断当前回合并转向新目标"
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
-                    style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
-                  >
-                    <FastForward size={12} />
-                    <span>改道</span>
-                  </button>
+                    {moreMenuOpen && (
+                      <div
+                        role="menu"
+                        aria-label="更多操作"
+                        className="absolute bottom-full right-0 z-40 mb-1 w-56 rounded-xl border p-1 text-xs"
+                        style={{
+                          background: "var(--bg-surface)",
+                          borderColor: "var(--border-default)",
+                          boxShadow: "var(--shadow-popover)",
+                        }}
+                      >
+                        {isAcp && (
+                          <div
+                            className="px-2 py-1 text-[12px]"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            ACP 会话仅支持排队
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={
+                            submitting ||
+                            isEditingQueue ||
+                            hasPendingAttachments ||
+                            isAcp ||
+                            !hasSendableContent
+                          }
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void sendAction("steer");
+                          }}
+                          className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                          title={
+                            isAcp
+                              ? "ACP 会话仅支持排队，不能插入当前回合"
+                              : "在下一步注入指令，不中断当前工具执行"
+                          }
+                        >
+                          <CornerDownLeft size={13} className="mt-0.5 shrink-0" style={{ color: "var(--warn)" }} />
+                          <span className="min-w-0">
+                            <span className="block font-medium">下一步补充</span>
+                            <span className="block text-[10px]" style={{ color: "var(--text-muted)" }}>
+                              {isAcp ? "仅支持排队" : "注入当前回合下一步，不打断工具"}
+                            </span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={submitting || isEditingQueue || hasPendingAttachments || !hasSendableContent}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            const hasExtras =
+                              draft.images.length > 0 ||
+                              readyDraftFiles.length > 0 ||
+                              draftComments.length > 0;
+                            setRedirectConfirm({
+                              text:
+                                draft.text.trim() ||
+                                (hasExtras ? "（仅附件）" : ""),
+                              signature: draftContentSignature(
+                                useAppStore.getState().drafts[sessionId] ?? EMPTY_DRAFT,
+                              ),
+                            });
+                          }}
+                          className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                          title="停止当前回合转向新目标"
+                        >
+                          <FastForward size={13} className="mt-0.5 shrink-0" style={{ color: "var(--accent)" }} />
+                          <span className="min-w-0">
+                            <span className="block font-medium">打断并改做</span>
+                            <span className="block text-[10px]" style={{ color: "var(--text-muted)" }}>
+                              确认后停止当前回合并替换目标
+                            </span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={submitting || isEditingQueue || isAcp || !draft.text.trim()}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            sendBtwFromDraft();
+                          }}
+                          className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                          title="发起旁路快问，不影响主回合"
+                        >
+                          <MessageSquarePlus size={13} className="mt-0.5 shrink-0" style={{ color: "var(--signal)" }} />
+                          <span className="min-w-0">
+                            <span className="block font-medium">旁白提问</span>
+                            <span className="block text-[10px]" style={{ color: "var(--text-muted)" }}>
+                              {isAcp ? "仅原生会话可用" : "另开旁路问答，不打断主回合"}
+                            </span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={submitting || isEditingQueue}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            setSchedulePopoverOpen(true);
+                          }}
+                          className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                          title="定时或周期发送当前草稿"
+                        >
+                          <Clock size={13} className="mt-0.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
+                          <span className="min-w-0">
+                            <span className="block font-medium">定时发送</span>
+                            <span className="block text-[10px]" style={{ color: "var(--text-muted)" }}>
+                              按设定时间或周期发送
+                            </span>
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </>
               )}
               <button
@@ -3246,13 +3777,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 }}
               >
                 <Send size={12} />
-                <span>
-                  {editingQueueSeq !== null
-                    ? "保存修改"
-                    : live.busy
-                      ? "排队"
-                      : "发送"}
-                </span>
+                <span>{composerPrimaryLabel(live.busy, isEditingQueue)}</span>
               </button>
             </div>
           </div>
@@ -3351,6 +3876,12 @@ export const Composer: React.FC<ComposerProps> = ({
                 }}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setExpandedEditorOpen(false);
+                    requestAnimationFrame(() => textareaRef.current?.focus());
+                    return;
+                  }
                   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                     e.preventDefault();
                     void sendAction("auto");
@@ -3384,6 +3915,27 @@ export const Composer: React.FC<ComposerProps> = ({
                   </span>
                 </div>
                 <div className="praxis-no-scrollbar flex shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto">
+                  {live.busy && (
+                    <button
+                      type="button"
+                      aria-label="停止当前回合"
+                      onClick={() => void cancelTurn()}
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--danger-soft)] sm:h-7"
+                      style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+                      title="停止当前回合"
+                    >
+                      <Square size={11} />
+                      <span>停止</span>
+                    </button>
+                  )}
+                  {live.busy && isAcp && (
+                    <span
+                      className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                      style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
+                    >
+                      仅支持排队
+                    </span>
+                  )}
                   {live.busy && !isAcp && (
                     <button
                       type="button"
@@ -3391,21 +3943,35 @@ export const Composer: React.FC<ComposerProps> = ({
                       onClick={() => void sendAction("steer")}
                       className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
                       style={{ borderColor: "var(--border-default)", color: "var(--warn)" }}
+                      title="下一步补充：注入当前回合下一步，不打断工具"
                     >
                       <CornerDownLeft size={12} />
-                      <span>引导</span>
+                      <span>下一步补充</span>
                     </button>
                   )}
                   {live.busy && (
                     <button
                       type="button"
                       disabled={submitting || isEditingQueue || hasPendingAttachments || !hasSendableContent}
-                      onClick={() => void sendAction("redirect")}
+                      onClick={() => {
+                        const hasExtras =
+                          draft.images.length > 0 ||
+                          readyDraftFiles.length > 0 ||
+                          draftComments.length > 0;
+                        setExpandedEditorOpen(false);
+                        setRedirectConfirm({
+                          text: draft.text.trim() || (hasExtras ? "（仅附件）" : ""),
+                          signature: draftContentSignature(
+                            useAppStore.getState().drafts[sessionId] ?? EMPTY_DRAFT,
+                          ),
+                        });
+                      }}
                       className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
                       style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                      title="打断并改做：确认后停止当前回合并替换目标"
                     >
                       <FastForward size={12} />
-                      <span>改道</span>
+                      <span>打断并改做</span>
                     </button>
                   )}
                   <button
@@ -3419,13 +3985,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     }}
                   >
                     <Send size={12} />
-                    <span>
-                      {editingQueueSeq !== null
-                        ? "保存修改"
-                        : live.busy
-                          ? "排队"
-                          : "发送"}
-                    </span>
+                    <span>{composerPrimaryLabel(live.busy, isEditingQueue)}</span>
                   </button>
                 </div>
               </div>
