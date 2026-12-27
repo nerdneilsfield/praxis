@@ -184,7 +184,13 @@ describe("app store session synchronization invariants", () => {
 
   test("Japanese palettes synchronize light/dark mode and density/font preferences", () => {
     const store = useAppStore.getState();
-    expect(JAPANESE_PALETTES.length).toBe(6);
+    for (const p of JAPANESE_PALETTES.filter(p=>p.pair)) {
+      store.setPalette(p.id);
+      store.toggleTheme();
+      expect(useAppStore.getState().palette).toBe(p.pair);
+      store.toggleTheme();
+      expect(useAppStore.getState().palette).toBe(p.id);
+    }
 
     store.setPalette("kinari");
     expect(useAppStore.getState().palette).toBe("kinari");

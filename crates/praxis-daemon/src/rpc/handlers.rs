@@ -1780,6 +1780,13 @@ pub(super) fn session_search(
     if let Some(id) = &resolved.session_id {
         authorize_session(svc, origin, Permission::Read, id, None)?;
     }
+    if origin.is_some()
+        && let Some(ids) = &resolved.session_ids
+    {
+        for id in ids {
+            authorize_session(svc, origin, Permission::Read, id, None)?;
+        }
+    }
     let admitted = origin.map(|_| daemon::admitted(svc));
     if admitted.as_ref().is_some_and(Vec::is_empty) {
         return Err(rpc_error(RpcErrorCode::Denied, "no admitted projects"));

@@ -100,6 +100,7 @@ impl ParsedQuery {
 pub struct ResolvedSearch {
     pub contains: Option<String>,
     pub include_bots: bool,
+    pub session_ids: Option<Vec<String>>,
     pub workspace: Option<String>,
     pub positive: Vec<TermMatcher>,
     pub negative: Vec<TermMatcher>,
@@ -512,6 +513,7 @@ pub fn resolve_search(
     let include_bots = params.scope.include_bots.unwrap_or(true);
     let has_any_filter = parsed.contains.is_some()
         || workspace.is_some()
+        || params.scope.session_ids.is_some()
         || !include_bots
         || session_id.is_some()
         || project.is_some()
@@ -528,6 +530,7 @@ pub fn resolve_search(
     Ok(ResolvedSearch {
         contains: parsed.contains,
         include_bots,
+        session_ids: params.scope.session_ids.clone(),
         workspace: workspace.map(str::to_owned),
         positive: parsed.positive,
         negative: parsed.negative,

@@ -226,8 +226,10 @@ function AppearanceOptions() {
             <span>{theme === "dark" ? "切至浅色" : "切至深色"}</span>
           </button>
         </div>
-        <div className="grid grid-cols-3 gap-1.5">
-          {JAPANESE_PALETTES.map((p) => {
+        {[false,true].map(high=><section key={String(high)}>
+          <h4 className="mb-1.5 text-xs font-medium text-[var(--text-secondary)]">{high ? "高对比" : "经典"}</h4>
+          <div className="grid grid-cols-3 gap-1.5">
+          {JAPANESE_PALETTES.filter(p=>!!p.pair===high).map((p) => {
             const active = p.id === palette;
             const shortName = p.name.split(" · ")[0];
             return (
@@ -265,7 +267,10 @@ function AppearanceOptions() {
             );
           })}
         </div>
-
+        </section>)}
+        <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] p-2 text-sm leading-relaxed">
+          纸上有墨，窗外有光。<br/><code className="font-mono text-[var(--code-size)] text-[var(--accent)]">0O 1Il · 文件_02.ts</code>
+        </div>
         <div className="mt-2 grid grid-cols-2 gap-2">
           <div>
             <div className="mb-1 text-[10px]" style={{ color: "var(--text-muted)" }}>

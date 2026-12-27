@@ -39,7 +39,7 @@ export function memoryStorage(): KeyValueStorage {
 }
 
 export type ThemeMode = "dark" | "light";
-export type JapanesePaletteId = "kinari" | "seiji" | "rikyu" | "sumi" | "kachi" | "kintsugi";
+export type JapanesePaletteId = "kinari" | "seiji" | "rikyu" | "sumi" | "kachi" | "kintsugi" | "yuki" | "sakura" | "kohaku" | "ruri" | "fuji" | "matsu";
 export type DensityMode = "compact" | "comfortable" | "spacious";
 export type FontScale = "sm" | "md" | "lg";
 export type StatusModalTab = "daemon" | "doctor" | "mcp" | "skills" | "config" | "auth" | "logs";
@@ -110,6 +110,7 @@ export interface JapanesePaletteMeta {
   id: JapanesePaletteId;
   mode: ThemeMode;
   name: string;
+  pair?: JapanesePaletteId;
   jp: string;
   desc: string;
   swatches: [string, string, string];
@@ -122,7 +123,7 @@ export const JAPANESE_PALETTES: JapanesePaletteMeta[] = [
     name: "生成 · 藍朱",
     jp: "Kinari",
     desc: "和纸生成底，日本蓝架构与朱色信号",
-    swatches: ["#fbfaf5", "#165e83", "#eb6101"],
+    swatches: ["#fbfaf5", "#165e83", "#a34300"],
   },
   {
     id: "seiji",
@@ -130,7 +131,7 @@ export const JAPANESE_PALETTES: JapanesePaletteMeta[] = [
     name: "青磁 · 月白",
     jp: "Seiji",
     desc: "月白瓷器感，青磁深绿与茜红点缀",
-    swatches: ["#f3f6f4", "#1d6b62", "#d14e38"],
+    swatches: ["#f3f6f4", "#1d6b62", "#a33523"],
   },
   {
     id: "rikyu",
@@ -138,7 +139,7 @@ export const JAPANESE_PALETTES: JapanesePaletteMeta[] = [
     name: "利休 · 和紙",
     jp: "Rikyu",
     desc: "砂色茶室和纸，利休茶绿与柿渋暖调",
-    swatches: ["#f5f1e8", "#4a6242", "#bd4b29"],
+    swatches: ["#f5f1e8", "#4a6242", "#98391d"],
   },
   {
     id: "sumi",
@@ -162,8 +163,14 @@ export const JAPANESE_PALETTES: JapanesePaletteMeta[] = [
     name: "黒曜 · 金継ぎ",
     jp: "Kintsugi",
     desc: "黑漆曜石基底，温润金继与青竹绿",
-    swatches: ["#11100f", "#dfa84c", "#e86f4c"],
+    swatches: ["#11100f", "#dfa84c", "#ff956f"],
   },
+  {"id": "yuki", "mode": "light", "name": "雪白 · 紺青", "jp": "Yuki", "desc": "高对比 · 雪白纸面、深靛蓝与朱印", "swatches": ["#fbfdff", "#00366d", "#912115"], "pair": "ruri"},
+  {"id": "sakura", "mode": "light", "name": "桜白 · 臙脂", "jp": "Sakura", "desc": "高对比 · 樱白纸面、胭脂与松叶绿", "swatches": ["#fff8fa", "#7a123f", "#004a3e"], "pair": "fuji"},
+  {"id": "kohaku", "mode": "light", "name": "琥珀 · 焦茶", "jp": "Kohaku", "desc": "高对比 · 暖米黄、焦茶与深青", "swatches": ["#fffbef", "#653600", "#004854"], "pair": "matsu"},
+  {"id": "ruri", "mode": "dark", "name": "瑠璃 · 山吹", "jp": "Ruri", "desc": "高对比 · 深瑠璃、浅蓝与山吹黄", "swatches": ["#050e22", "#96d9ff", "#ffcf54"], "pair": "yuki"},
+  {"id": "fuji", "mode": "dark", "name": "藤夜 · 桃花", "jp": "Fuji", "desc": "高对比 · 深紫墨、浅藤与桃花粉", "swatches": ["#130b1c", "#d5c2ff", "#ffaccb"], "pair": "sakura"},
+  {"id": "matsu", "mode": "dark", "name": "松葉 · 金茶", "jp": "Matsu", "desc": "高对比 · 松林深绿、青竹与金茶", "swatches": ["#021712", "#78f5c3", "#ffd188"], "pair": "kohaku"},
 ];
 
 export const PALETTE_MODE_MAP: Record<JapanesePaletteId, ThemeMode> = {
@@ -173,6 +180,12 @@ export const PALETTE_MODE_MAP: Record<JapanesePaletteId, ThemeMode> = {
   sumi: "dark",
   kachi: "dark",
   kintsugi: "dark",
+  yuki: "light",
+  sakura: "light",
+  kohaku: "light",
+  ruri: "dark",
+  fuji: "dark",
+  matsu: "dark",
 };
 
 export const PALETTE_THEME_COLOR: Record<JapanesePaletteId, string> = {
@@ -182,6 +195,12 @@ export const PALETTE_THEME_COLOR: Record<JapanesePaletteId, string> = {
   sumi: "#131519",
   kachi: "#0d121c",
   kintsugi: "#11100f",
+  yuki: "#fbfdff",
+  sakura: "#fff8fa",
+  kohaku: "#fffbef",
+  ruri: "#050e22",
+  fuji: "#130b1c",
+  matsu: "#021712",
 };
 
 export function docksRightPanel(state: Pick<AppStore, "viewMode" | "activeTerminalTabId">, width: number) {
@@ -1433,14 +1452,15 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   pendingComposerAttaches: [],
 
   setTheme: (theme) => {
+    const pair = JAPANESE_PALETTES.find(p => p.id === get().palette)?.pair;
     const nextPalette: JapanesePaletteId =
       theme === "light"
         ? PALETTE_MODE_MAP[get().palette] === "light"
           ? get().palette
-          : "kinari"
+          : pair ?? "kinari"
         : PALETTE_MODE_MAP[get().palette] === "dark"
           ? get().palette
-          : "sumi";
+          : pair ?? "sumi";
     get().setPalette(nextPalette);
   },
   toggleTheme: () => {

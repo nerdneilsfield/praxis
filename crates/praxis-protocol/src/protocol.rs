@@ -1110,6 +1110,9 @@ pub struct SearchScope {
     /// Omit Bot conversations when false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_bots: Option<bool>,
+    /// Restrict to this set of session IDs before ranking and pagination. An empty set matches nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ids: Option<Vec<String>>,
     pub session_id: Option<String>,
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1130,7 +1133,7 @@ pub struct SessionSearchParams {
     pub query: String,
     #[serde(default)]
     pub scope: SearchScope,
-    /// title, question, answer, report, tool or error.
+    /// title, question, answer, report, tool, output or error.
     pub kinds: Option<Vec<String>>,
     /// Exclusive global event cursor, not a session sequence.
     pub before: Option<i64>,

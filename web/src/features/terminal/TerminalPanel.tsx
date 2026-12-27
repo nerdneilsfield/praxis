@@ -177,8 +177,8 @@ function readCssVar(styles: CSSStyleDeclaration, name: string, fallback: string)
 }
 
 function fontSizeForScale(scale: FontScale, compactMobile = false): number {
-  const base = scale === "sm" ? 12 : scale === "lg" ? 14 : 13;
-  return compactMobile ? base - 2 : base;
+  const base = scale === "sm" ? 13 : scale === "lg" ? 16 : 14;
+  return compactMobile ? base - 1 : base;
 }
 
 function isCoarseOrNarrowViewport(): boolean {
@@ -224,10 +224,6 @@ function resolveMonoFontFamily(): string {
   );
 }
 
-/**
- * Sync xterm.js colors with all 6 Japanese pigment palettes (kinari, seiji, rikyu,
- * sumi, kachi, kintsugi) by reading live CSS tokens plus calibrated ANSI-16 pigments.
- */
 function buildTerminalTheme(palette: JapanesePaletteId, theme: ThemeMode): ITheme {
   const styles =
     typeof document !== "undefined" ? getComputedStyle(document.documentElement) : null;
@@ -279,14 +275,7 @@ function buildTerminalTheme(palette: JapanesePaletteId, theme: ThemeMode): IThem
       ? "#745399"
       : "#b7a8d6";
 
-  const selectionByPalette: Record<JapanesePaletteId, string> = {
-    kinari: "rgba(22, 94, 131, 0.22)",
-    seiji: "rgba(29, 107, 98, 0.22)",
-    rikyu: "rgba(74, 98, 66, 0.22)",
-    sumi: "rgba(111, 179, 210, 0.28)",
-    kachi: "rgba(124, 192, 235, 0.28)",
-    kintsugi: "rgba(223, 168, 76, 0.28)",
-  };
+  const selectionBackground = accent + (isLight ? "38" : "47");
 
   if (isLight) {
     return {
@@ -294,7 +283,7 @@ function buildTerminalTheme(palette: JapanesePaletteId, theme: ThemeMode): IThem
       foreground: fg,
       cursor: signal,
       cursorAccent: bg,
-      selectionBackground: selectionByPalette[palette],
+      selectionBackground,
       selectionForeground: fg,
       black: "#262626",
       red: danger,
@@ -320,7 +309,7 @@ function buildTerminalTheme(palette: JapanesePaletteId, theme: ThemeMode): IThem
     foreground: fg,
     cursor: signal,
     cursorAccent: bg,
-    selectionBackground: selectionByPalette[palette],
+    selectionBackground,
     selectionForeground: fg,
     black: "#1b1f27",
     red: danger,
@@ -739,7 +728,8 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       cursorStyle: "bar",
       fontFamily: resolveMonoFontFamily(),
       fontSize: fontSizeForScale(st.fontScale, isNarrowMobileViewport()),
-      lineHeight: 1.28,
+      lineHeight: 1.4,
+      minimumContrastRatio: 4.5,
       scrollback: 5000,
       theme: buildTerminalTheme(st.palette, st.theme),
     });
@@ -832,6 +822,13 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       }, 80);
     };
     fitAndScheduleResizeRef.current = fitTerminal;
+    // Xterm caches cell measurements taken before the webfont finishes loading.
+    void document.fonts.load(`${term.options.fontSize}px "Praxis Mono"`).then(() => {
+      if (disposed) return;
+      term.options.fontFamily = resolveMonoFontFamily();
+      term.refresh(0, term.rows - 1);
+      fitTerminal();
+    });
 
     const claimCurrentSize = () => {
       if (

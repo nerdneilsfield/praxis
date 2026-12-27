@@ -9,7 +9,7 @@ function createEditorTheme(isDark: boolean): Extension {
       "&": {
         color: "var(--text-primary)",
         backgroundColor: "var(--bg-canvas)",
-        fontSize: "12.5px",
+        fontSize: "var(--code-size)",
         fontFamily: "var(--font-mono)",
       },
       "&.cm-focused": {
@@ -17,7 +17,8 @@ function createEditorTheme(isDark: boolean): Extension {
       },
       ".cm-scroller": {
         fontFamily: "var(--font-mono)",
-        lineHeight: "1.6",
+        lineHeight: "1.65",
+        fontVariantLigatures: "none",
       },
       ".cm-content": {
         caretColor: "var(--signal)",
@@ -206,7 +207,7 @@ const lightThemeExtension: Extension = [
 ];
 
 /**
- * CodeMirror 6 theme bound to Praxis's 6 Japanese pigment palettes via CSS custom properties.
+ * CodeMirror 6 theme bound to the active palette via CSS custom properties.
  */
 export function praxisCodeMirrorTheme(isDark: boolean): Extension {
   return isDark ? darkThemeExtension : lightThemeExtension;

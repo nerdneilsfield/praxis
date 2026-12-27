@@ -18,8 +18,8 @@
     <script>
       (function () {
         try {
-          var darkPalettes = { sumi: 1, kachi: 1, kintsugi: 1 };
-          var lightPalettes = { kinari: 1, seiji: 1, rikyu: 1 };
+          var darkPalettes = { sumi: 1, kachi: 1, kintsugi: 1, ruri: 1, fuji: 1, matsu: 1 };
+          var lightPalettes = { kinari: 1, seiji: 1, rikyu: 1, yuki: 1, sakura: 1, kohaku: 1 };
           var savedPalette = localStorage.getItem("praxis-palette");
           var savedTheme = localStorage.getItem("praxis-theme");
           var palette = savedPalette;
@@ -44,6 +44,12 @@
             sumi: "#131519",
             kachi: "#0d121c",
             kintsugi: "#11100f",
+            yuki: "#fbfdff",
+            sakura: "#fff8fa",
+            kohaku: "#fffbef",
+            ruri: "#050e22",
+            fuji: "#130b1c",
+            matsu: "#021712",
           };
           document.documentElement.dataset.theme = theme;
           document.documentElement.dataset.palette = palette;

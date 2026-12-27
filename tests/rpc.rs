@@ -727,9 +727,12 @@ async fn bot_manages_registered_workspaces_and_keeps_its_role() -> Result<()> {
     let mut sub = client.subscribe_session(id, 0).await?;
     let first = gateway.next_request().await?;
     assert!(first.to_string().contains("verify-every-result"));
+    assert!(first.to_string().contains("session_ids=ids"));
     let code = format!(
         r#"from pathlib import Path
 assert Path('shared.txt').read_text() == 'draft'
+assert not (await praxis.history.search(session_ids=[])).items
+assert (await praxis.history.search(session_ids=[praxis.self.id], kinds=['question'])).items[0].snippet == 'coordinate'
 assert not (await praxis.history.search(since='1h', include_bots=False)).items
 assert any(x.snippet == 'coordinate' for x in (await praxis.history.search(since='1h')).items)
 paths = await praxis.workspaces()

@@ -461,6 +461,7 @@ class history:
         project=None,
         workspace=None,
         include_bots=True,
+        session_ids=None,
         group=None,
         kinds=None,
         exclude=None,
@@ -473,7 +474,7 @@ class history:
         """搜索历史，不标记已读。kinds 可选 title、question、answer、report、error、tool（命令）、output（结果）。
         用 contains:片段 搜索字面子串。返回 SearchPage，可将 items 中的 Hit 交给 history.around。
         已有过滤条件时可省略关键词。workspace 精确匹配目录，project 覆盖同一项目。
-        include_bots=False 排除 Bot 对话。sort 可选 recent 或 relevance。
+        session_ids 限定多个会话 ID，空列表无结果。include_bots=False 排除 Bot 对话。sort 可选 recent 或 relevance。
         将 next_before 传给 before 翻页（仅 recent 排序），None 表示已到末页。
         工作区 Bot 只搜索本工作区，其他会话默认搜索守护进程可见的会话，独立运行时默认只搜当前会话。
         """
@@ -484,6 +485,8 @@ class history:
         }
         if workspace is not None:
             scope["workspace"] = os.path.abspath(workspace)
+        if session_ids is not None:
+            scope["session_ids"] = list(session_ids)
         if not include_bots:
             scope["include_bots"] = False
         if group is not None:

@@ -1687,7 +1687,7 @@ export interface SessionSearchParams {
   query?: string;
   scope?: SearchScope;
   /**
-   * title, question, answer, report, tool or error.
+   * title, question, answer, report, tool, output or error.
    */
   kinds?: string[] | null;
   /**
@@ -1713,6 +1713,10 @@ export interface SearchScope {
    * Omit Bot conversations when false.
    */
   include_bots?: boolean | null;
+  /**
+   * Restrict to this set of session IDs before ranking and pagination. An empty set matches nothing.
+   */
+  session_ids?: string[] | null;
   session_id?: string | null;
   project?: string | null;
   group?: string | null;
@@ -1732,6 +1736,10 @@ export interface SearchScope1 {
    * Omit Bot conversations when false.
    */
   include_bots?: boolean | null;
+  /**
+   * Restrict to this set of session IDs before ranking and pagination. An empty set matches nothing.
+   */
+  session_ids?: string[] | null;
   session_id?: string | null;
   project?: string | null;
   group?: string | null;

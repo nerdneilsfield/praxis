@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, X } from "lucide-react";
 import { rpc } from "../../rpc/connection";
-import type { ScheduleKind, SessionSummary } from "../../rpc/types.generated";
+import type { ScheduleKind, ScheduleInfo, SessionSummary } from "../../rpc/types.generated";
 import { botSchedulesApi } from "./BotSchedulesApi";
 
 const kinds = {
@@ -66,6 +66,17 @@ function Tasks({ api, id }: { api: NonNullable<ReturnType<typeof botSchedulesApi
   const [kind, setKind] = useState<ScheduleKind>("at");
   const [spec, setSpec] = useState("");
   const [prompt, setPrompt] = useState("");
+  const [editing, setEditing] = useState<ScheduleInfo>();
+  const form = useRef<HTMLFormElement>(null);
+  function edit(row?: ScheduleInfo) {
+    setEditing(row);
+    setConfirm(undefined);
+    setKind(row?.kind ?? "at");
+    setSpec(row?.spec ?? "");
+    setPrompt(row?.prompt ?? "");
+    save.reset();
+    form.current?.scrollIntoView({ block: "nearest" });
+  }
   const [confirm, setConfirm] = useState<string>();
   const [history, setHistory] = useState(false);
   const listKey = ["schedules", id, "bot"];
@@ -76,11 +87,13 @@ function Tasks({ api, id }: { api: NonNullable<ReturnType<typeof botSchedulesApi
     enabled: history,
     staleTime: 0,
   });
-  const refresh = () => client.invalidateQueries({ queryKey: ["schedules", id] });
-  const add = useMutation({
-    mutationFn: api.add,
+  const refresh = () => client.invalidateQueries({ queryKey: ["schedules"] });
+  const save = useMutation({
+    mutationFn: () =>
+      editing ? api.update(editing, { kind, spec, prompt }) : api.add({ kind, spec, prompt }),
     onSuccess: () => {
       setHistory(false);
+      setEditing(undefined);
       setSpec("");
       setPrompt("");
       return refresh();
@@ -90,26 +103,32 @@ function Tasks({ api, id }: { api: NonNullable<ReturnType<typeof botSchedulesApi
     mutationFn: api.remove,
     onSuccess: () => {
       setConfirm(undefined);
-      add.reset();
+      save.reset();
       return refresh();
     },
   });
-  const busy = add.isPending || remove.isPending;
+  const busy = save.isPending || remove.isPending;
   const view = history ? runs : list;
   return (
     <>
       <form
+        ref={form}
         onSubmit={(event) => {
           event.preventDefault();
           if (!busy && spec.trim() && prompt.trim()) {
             setConfirm(undefined);
             remove.reset();
-            add.mutate({ kind, spec, prompt });
+            save.mutate();
           }
         }}
       >
         <fieldset disabled={busy} className="grid gap-2">
-          <legend className="mb-2 font-medium">新建任务</legend>
+          <legend className="mb-2 font-medium">{editing ? "修改计划" : "新建任务"}</legend>
+          {editing && (
+            <button type="button" onClick={() => edit()} className="justify-self-end text-[var(--accent)]">
+              取消修改
+            </button>
+          )}
           <div className="grid grid-cols-[auto_1fr] gap-2">
             <select
               aria-label="触发方式"
@@ -150,12 +169,12 @@ function Tasks({ api, id }: { api: NonNullable<ReturnType<typeof botSchedulesApi
               className={`${button} shrink-0 bg-[var(--signal)]/15 text-[var(--signal)]`}
               disabled={!spec.trim() || !prompt.trim()}
             >
-              {add.isPending ? "创建中…" : "创建任务"}
+              {save.isPending ? "保存中…" : editing ? "保存修改" : "创建任务"}
             </button>
           </div>
         </fieldset>
-        {add.error && <p role="alert">{add.error.message}</p>}
-        {add.data && <p role="status">已创建，首次触发时间为 {time(add.data.next_at)}</p>}
+        {save.error && <p role="alert">{save.error.message}</p>}
+        {save.data && <p role="status">已保存，下次触发时间为 {time(save.data.next_at)}</p>}
       </form>
       <section>
         <div className="flex items-center gap-1 border-b border-[var(--border-subtle)] pb-1">
@@ -214,6 +233,9 @@ function Tasks({ api, id }: { api: NonNullable<ReturnType<typeof botSchedulesApi
                   <br />
                   下次触发 {time(row.next_at)}
                 </p>
+                <button className={button} disabled={busy} onClick={() => edit(row)}>
+                  修改
+                </button>
                 {confirm === row.id ? (
                   <div>
                     <button className={button} disabled={busy} onClick={() => setConfirm(undefined)}>
@@ -228,7 +250,11 @@ function Tasks({ api, id }: { api: NonNullable<ReturnType<typeof botSchedulesApi
                     </button>
                   </div>
                 ) : (
-                  <button className={button} disabled={busy} onClick={() => setConfirm(row.id)}>
+                  <button
+                    className={button}
+                    disabled={busy || editing?.id === row.id}
+                    onClick={() => setConfirm(row.id)}
+                  >
                     移除
                   </button>
                 )}

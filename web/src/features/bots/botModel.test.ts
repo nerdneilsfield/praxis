@@ -1,6 +1,15 @@
 import { expect, test } from "bun:test";
 import type { SessionSummary } from "../../rpc/types.generated";
-import { targetsFor, taskDraft, needsAttention, status } from "./botModel";
+import {
+  defaultSetup,
+  roles,
+  scheduleSpec,
+  taskPrompt,
+  targetsFor,
+  taskDraft,
+  needsAttention,
+  status,
+} from "./botModel";
 
 const chat = { session_id: "a", workspace: "/project", name: "同名", state: "idle" } as SessionSummary;
 const other = { ...chat, session_id: "b", workspace: "/tree" };
@@ -28,4 +37,29 @@ test("等待确认优先于运行状态，未读和失败均需关注", () => {
   expect(status({ ...running, waiting: true })).toBe("等你确认");
   expect(needsAttention({ ...bot, unread_count: 2 })).toBe(true);
   expect(needsAttention({ ...bot, failed: true })).toBe(true);
+});
+
+test("模板提供可编辑的任务和交付要求，存草稿与立即执行不会创建定时任务", () => {
+  expect(new Set(roles.map((r) => r.name)).size).toBe(roles.length);
+  for (const role of roles) {
+    const task = { ...defaultSetup, ...role, sources: [chat.session_id, other.session_id] };
+    const prompt = taskPrompt(task);
+    expect(prompt).toContain(role.firstTask);
+    expect(prompt).toContain(role.output);
+    expect(prompt).toContain('["a","b"]');
+    expect(scheduleSpec(task)).toBeNull();
+  }
+  expect(scheduleSpec({ ...defaultSetup, cadence: "now" })).toBeNull();
+  expect(scheduleSpec({ ...defaultSetup, cadence: "weekdays", time: "08:05" })).toEqual({
+    kind: "cron",
+    spec: "5 8 * * 1-5",
+  });
+  expect(scheduleSpec({ ...defaultSetup, cadence: "weekly", weekday: 0 })).toEqual({
+    kind: "cron",
+    spec: "0 9 * * 0",
+  });
+  expect(scheduleSpec({ ...defaultSetup, cadence: "every", interval: "30m" })).toEqual({
+    kind: "every",
+    spec: "30m",
+  });
 });

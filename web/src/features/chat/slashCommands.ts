@@ -119,7 +119,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   },
   {
     name: "/theme",
-    usage: "/theme <kinari|seiji|rikyu|sumi|kachi|kintsugi>",
+    usage: "/theme <kinari|seiji|rikyu|sumi|kachi|kintsugi|yuki|sakura|kohaku|ruri|fuji|matsu>",
     desc: "切换日本传统色主题",
     needsArg: true,
     group: "system",

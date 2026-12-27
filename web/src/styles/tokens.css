@@ -1,10 +1,31 @@
-/* Hallmark · shape: app screen · genre: modern-minimal · theme: japanese-avant-garde (custom) · contrast: pass · v2.0.0 */
-/* Critique: Japanese traditional pigment palette (kinari/sumi/ai/shu/tokiwa/edo-murasaki) with architectural hairline geometry, warm tonal depth, and crisp tabular telemetry. */
-
+/* Local Latin subsets. Native CJK fonts supply Chinese glyphs and punctuation. */
+@font-face {
+  font-family: "Praxis Sans";
+  src: url("./fonts/inter.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+0300-036F;
+}
+@font-face {
+  font-family: "Praxis Mono";
+  src: url("./fonts/jetbrains-mono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+0300-036F;
+}
+/* JetBrains Mono advances 0.6 em. Match a full-width CJK glyph to two Latin cells. */
+@font-face {
+  font-family: "Praxis Mono SC";
+  src: local("PingFangSC-Regular"), local("PingFang SC"), local("Noto Sans CJK SC"), local("Noto Sans SC"), local("Source Han Sans SC"), local("Microsoft YaHei");
+  size-adjust: 120%;
+  unicode-range: U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF01-FF60, U+FFE0-FFE6, U+20000-323AF;
+}
 :root {
-  --font-sans: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Hiragino Kaku Gothic ProN", sans-serif;
-  --font-display: "Inter", "SF Pro Display", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif;
-  --font-mono: "JetBrains Mono", "SF Mono", "Fira Code", Menlo, Monaco, Consolas, monospace;
+  --font-zh: "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Hiragino Sans GB";
+  --font-sans: "Praxis Sans", var(--font-zh), system-ui, sans-serif;
+  --font-display: var(--font-sans);
+  --font-mono: "Praxis Mono", "Praxis Mono SC", "SF Mono", Menlo, Consolas, "Sarasa Mono SC", "Noto Sans Mono CJK SC", var(--font-zh), monospace;
+  --code-size: .875rem;
 
   --radius-sm: 4px;
   --radius-md: 7px;
@@ -71,7 +92,7 @@
 
   --text-primary: #f2f0ea;     /* 胡粉 Gofun */
   --text-secondary: #b9b8b3;   /* 銀鼠 Gin-nezumi */
-  --text-muted: #7f838c;       /* 鈍色 Nibi-iro */
+  --text-muted: #a5acb7;       /* 鈍色 Nibi-iro */
   --text-inverse: #131519;
 
   --accent: #6fb3d2;           /* 浅縹 Asahanada (light indigo) */
@@ -128,7 +149,7 @@
 
   --text-primary: #262626;     /* 墨黒 Sumi */
   --text-secondary: #545351;   /* 消炭 Keshizumi */
-  --text-muted: #7a7977;       /* 鉛色 Namari */
+  --text-muted: #5b5955;       /* 鉛色 Namari */
   --text-inverse: #fbfaf5;
 
   --accent: #165e83;           /* 藍色 Ai-iro */
@@ -136,7 +157,7 @@
   --accent-soft: #e3ecf1;
   --accent-border: rgba(22, 94, 131, 0.36);
 
-  --signal: #eb6101;           /* 朱色 Shu-iro */
+  --signal: #a34300;           /* 朱色 Shu-iro */
   --signal-soft: #fbe6d9;
   --signal-border: rgba(235, 97, 1, 0.38);
 
@@ -156,7 +177,7 @@
   --diff-hunk-bg: #e3ecf1;
   --diff-hunk-fg: #124b69;
 
-  --focus-ring: #eb6101;
+  --focus-ring: #a34300;
   --shadow-popover: 0 14px 36px rgba(38, 38, 38, 0.12), 0 1px 3px rgba(38, 38, 38, 0.06);
 }
 
@@ -184,7 +205,7 @@
 
   --text-primary: #1c2421;
   --text-secondary: #4a5751;
-  --text-muted: #707f78;
+  --text-muted: #4c5f56;
   --text-inverse: #fbfdfc;
 
   --accent: #1d6b62;           /* 青磁・深緑 Seiji */
@@ -192,7 +213,7 @@
   --accent-soft: #d9ece8;
   --accent-border: rgba(29, 107, 98, 0.36);
 
-  --signal: #d14e38;           /* 茜・珊瑚 Akane */
+  --signal: #a33523;           /* 茜・珊瑚 Akane */
   --signal-soft: #fae4e0;
   --signal-border: rgba(209, 78, 56, 0.38);
 
@@ -212,7 +233,7 @@
   --diff-hunk-bg: #d9ece8;
   --diff-hunk-fg: #14524b;
 
-  --focus-ring: #d14e38;
+  --focus-ring: #a33523;
   --shadow-popover: 0 14px 36px rgba(28, 36, 33, 0.12);
 }
 
@@ -240,7 +261,7 @@
 
   --text-primary: #29251f;     /* 焦茶墨 */
   --text-secondary: #575046;
-  --text-muted: #7f776a;
+  --text-muted: #5e5547;
   --text-inverse: #fdfbf6;
 
   --accent: #4a6242;           /* 利休茶・千歳緑 Rikyu */
@@ -248,7 +269,7 @@
   --accent-soft: #e1eadc;
   --accent-border: rgba(74, 98, 66, 0.36);
 
-  --signal: #bd4b29;           /* 柿渋 Kakishibu */
+  --signal: #98391d;           /* 柿渋 Kakishibu */
   --signal-soft: #f7e2da;
   --signal-border: rgba(189, 75, 41, 0.38);
 
@@ -268,7 +289,7 @@
   --diff-hunk-bg: #e1eadc;
   --diff-hunk-fg: #384c31;
 
-  --focus-ring: #bd4b29;
+  --focus-ring: #98391d;
   --shadow-popover: 0 14px 36px rgba(41, 37, 31, 0.13);
 }
 
@@ -296,7 +317,7 @@
 
   --text-primary: #edf1f7;
   --text-secondary: #a8b5ca;
-  --text-muted: #707f99;
+  --text-muted: #a5b6cf;
   --text-inverse: #0d121c;
 
   --accent: #7cc0eb;           /* 勿忘草 Wasurenagusa */
@@ -352,7 +373,7 @@
 
   --text-primary: #f4efe6;     /* 象牙 Zoge */
   --text-secondary: #bcb4a7;
-  --text-muted: #847c71;
+  --text-muted: #b5ab9f;
   --text-inverse: #11100f;
 
   --accent: #dfa84c;           /* 金継ぎ Kin */
@@ -360,7 +381,7 @@
   --accent-soft: rgba(223, 168, 76, 0.15);
   --accent-border: rgba(223, 168, 76, 0.38);
 
-  --signal: #e86f4c;           /* 朱漆 Shu-urushi */
+  --signal: #ff956f;           /* 朱漆 Shu-urushi */
   --signal-soft: rgba(232, 111, 76, 0.16);
   --signal-border: rgba(232, 111, 76, 0.4);
 
@@ -382,4 +403,97 @@
 
   --focus-ring: #dfa84c;
   --shadow-popover: 0 18px 44px rgba(0, 0, 0, 0.62);
+}
+
+/* High contrast pairs share state colors and derive surfaces from their own ink and paper. */
+[data-palette="yuki"] {
+  --bg-canvas: #fbfdff;
+  --text-primary: #0b1422;
+  --accent: #00366d;
+  --signal: #912115;
+}
+[data-palette="sakura"] {
+  --bg-canvas: #fff8fa;
+  --text-primary: #200b14;
+  --accent: #7a123f;
+  --signal: #004a3e;
+}
+[data-palette="kohaku"] {
+  --bg-canvas: #fffbef;
+  --text-primary: #1c1305;
+  --accent: #653600;
+  --signal: #004854;
+}
+[data-palette="ruri"] {
+  --bg-canvas: #050e22;
+  --text-primary: #f6fbff;
+  --accent: #96d9ff;
+  --signal: #ffcf54;
+}
+[data-palette="fuji"] {
+  --bg-canvas: #130b1c;
+  --text-primary: #fffbff;
+  --accent: #d5c2ff;
+  --signal: #ffaccb;
+}
+[data-palette="matsu"] {
+  --bg-canvas: #021712;
+  --text-primary: #f5fffa;
+  --accent: #78f5c3;
+  --signal: #ffd188;
+}
+[data-palette="yuki"],
+[data-palette="sakura"],
+[data-palette="kohaku"] {
+  --text-secondary: #243044;
+  --text-muted: #343b4a;
+  --ok: #004931;
+  --warn: #603600;
+  --danger: #850d27;
+  --user-bar: #572774;
+}
+[data-palette="ruri"],
+[data-palette="fuji"],
+[data-palette="matsu"] {
+  --text-secondary: #e1e9fd;
+  --text-muted: #becbe1;
+  --ok: #95edb9;
+  --warn: #ffd48d;
+  --danger: #ffb4bc;
+  --user-bar: #e7bfff;
+}
+[data-palette="yuki"],
+[data-palette="sakura"],
+[data-palette="kohaku"],
+[data-palette="ruri"],
+[data-palette="fuji"],
+[data-palette="matsu"] {
+  --text-inverse: var(--bg-canvas);
+  --bg-shell: color-mix(in srgb, var(--accent) 5%, var(--bg-canvas));
+  --bg-surface: color-mix(in srgb, var(--accent) 3%, var(--bg-canvas));
+  --bg-surface-glass: color-mix(in srgb, var(--bg-surface) 96%, transparent);
+  --bg-elevated: color-mix(in srgb, var(--accent) 7%, var(--bg-canvas));
+  --bg-hover: color-mix(in srgb, var(--accent) 9%, var(--bg-canvas));
+  --bg-active: color-mix(in srgb, var(--accent) 11%, var(--bg-canvas));
+  --bg-code: var(--bg-canvas);
+  --bg-input: var(--bg-canvas);
+  --border-subtle: color-mix(in srgb, var(--text-primary) 24%, var(--bg-canvas));
+  --border-default: color-mix(in srgb, var(--text-primary) 55%, var(--bg-canvas));
+  --border-strong: var(--text-muted);
+  --accent-hover: var(--text-primary);
+  --accent-soft: color-mix(in srgb, var(--accent) 10%, var(--bg-canvas));
+  --accent-border: var(--accent);
+  --signal-soft: color-mix(in srgb, var(--signal) 10%, var(--bg-canvas));
+  --signal-border: var(--signal);
+  --assistant-bar: var(--accent);
+  --focus-ring: var(--signal);
+  --ok-soft: color-mix(in srgb, var(--ok) 10%, var(--bg-canvas));
+  --warn-soft: color-mix(in srgb, var(--warn) 10%, var(--bg-canvas));
+  --danger-soft: color-mix(in srgb, var(--danger) 10%, var(--bg-canvas));
+  --diff-add-bg: var(--ok-soft);
+  --diff-add-fg: var(--ok);
+  --diff-del-bg: var(--danger-soft);
+  --diff-del-fg: var(--danger);
+  --diff-hunk-bg: var(--warn-soft);
+  --diff-hunk-fg: var(--warn);
 }

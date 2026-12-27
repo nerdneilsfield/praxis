@@ -2598,6 +2598,8 @@ export const App: React.FC = () => {
       <div className="studio flex h-full min-h-0 flex-col">
         <WorkbenchNav {...navigation} />
         <BotsView
+          key={conn.key}
+          mobile={isMobile}
           chats={sessionsData?.sessions ?? []}
           onJump={(sid, seq) => void conn.sync.jumpWithinSession(sid, seq)}
           bots={bots}
@@ -2618,7 +2620,7 @@ export const App: React.FC = () => {
             />
           )}
         </BotsView>
-        <Toaster theme={theme} position={isMobile ? "top-center" : "bottom-right"} />
+        <Toaster theme={theme} position={isMobile ? "bottom-center" : "bottom-right"} mobileOffset={{bottom: "calc(6rem + env(safe-area-inset-bottom))"}} />
       </div>
     );
   }

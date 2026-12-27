@@ -178,6 +178,12 @@ fn search_conn(
         // Keep a direct equality on session_id for the (session_id, seq) index.
         inner_where.push(format!("e.session_id = {}", push(sid.clone().into())));
     }
+    if let Some(ids) = &resolved.session_ids {
+        inner_where.push(format!(
+            "e.session_id IN (SELECT value FROM json_each({}))",
+            push(serde_json::to_string(ids)?.into())
+        ));
+    }
     if !resolved.include_bots {
         inner_where.push("s.bot_instructions IS NULL".to_owned());
     }
@@ -434,6 +440,27 @@ mod tests {
         let literal = find("kind:tool contains:skQUE")?;
         assert_eq!(literal.items[0].match_ranges, [(16, 21)]);
         h.event_in("t2", "user_message", &json!({"content":"首问标题\n第二行"}))?;
+        let results = |ids| {
+            run_search(
+                &state,
+                SessionSearchParams {
+                    scope: praxis_protocol::protocol::SearchScope {
+                        session_ids: Some(ids),
+                        ..Default::default()
+                    },
+                    kinds: Some(vec!["question".into()]),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+        };
+        assert!(results(Vec::new())?.items.is_empty());
+        assert!(results(vec!["other".into()])?.items.is_empty());
+        assert_eq!(
+            results(vec!["other".into(), h.session.clone()])?.items[0].seq,
+            4
+        );
         assert_eq!(find("kind:title 首问标题")?.items[0].seq, 4);
         assert!(find("kind:title 第二行")?.items.is_empty());
         assert!(

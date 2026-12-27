@@ -147,6 +147,7 @@ history.search(
     query: str = "",
     *,
     session=None,
+    session_ids: list[str] | None = None,
     workspace: str | None = None,
     include_bots: bool = True,
     project: str | None = None,
@@ -291,7 +292,7 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 
 `praxis.handoff` 是活跃 Praxis 回合内的可选补充 API（接手方本身无需 Python，主流程应使用 `praxis handoff show <id> --json`、`praxis history around <session> <seq> --before N --after N --json`、`praxis search <query> --session <session> --json`、`praxis artifacts read <id>` 与 `praxis skill praxis-handoff` 等纯 shell CLI 指针）：`handoff.create(*, through_seq=None, before=None, after=None, files=(), format=None, note=None)` 发送 `handoff.create`，`handoff.read(handoff_id, *, session=None)` 发送 `handoff.read`（线协议字段为 `session_id`），二者均需要 Daemon 并返回 `Handoff` dataclass（`handoff_id`、`session_id`、`workspace`、`workspace_label`、`through_seq`、`before`、`after`、`format`、`history_command`、`prompt`、`artifacts: list[Artifact]`、`created_at`）。
 
-`history.search` 支持关键字及内联过滤（`group`、`exclude`、`since`、`until`、`sort` 与 `session`/`project`/`kinds`/`before`/`limit`），返回 `SearchPage(items, next_before)`；`history.around(session, seq=None, *, before=20, after=20)` 读取指定 `seq` 前后的只读事件窗口（支持直接传入 `Hit` 对象或 `Session`/会话 ID，不标记已读），返回 `HistoryWindow`。
+`await praxis.history.search(session_ids=[a.id, b.id], kinds=["answer"])` 一次检索多个会话，先按 ID 与其他条件取交集，再排序和分页。空 ID 列表无命中。`history.search` 支持关键字及内联过滤（`group`、`exclude`、`since`、`until`、`sort` 与 `session`/`project`/`kinds`/`before`/`limit`），返回 `SearchPage(items, next_before)`；`history.around(session, seq=None, *, before=20, after=20)` 读取指定 `seq` 前后的只读事件窗口（支持直接传入 `Hit` 对象或 `Session`/会话 ID，不标记已读），返回 `HistoryWindow`。
 
 `praxis.ui` 提供结构化交互与展示，兼容原有 `ask_user`：`ui.select(title, options, *, multi=False, header=None)` 复用 `user.ask` 单次决定（`type="select"`），`options` 接受字符串或含 `label`/`value`/`description` 的字典，空选项抛 `ValueError`，单选返回稳定 `value`（选“其他”时返回自由输入 `text`），多选返回 `value` 列表；`ui.form(title, fields, *, header=None)` 复用 `user.ask`（`type="form"`），每项须有唯一非空 `name`、`type` 取 `text | number | select`（宿主默认 `text`，`select` 须含非空 `options`），空字段列表抛 `ValueError`，非法表单校验失败不会消耗决定，成功返回按 `name` 组织的字典；`ui.table(columns, rows, *, title=None)` 写入只读展示事件 `ui_table`（不等待用户回答，空 `columns` 返回 `invalid`）；`ui.panel(title, *, body="", actions=(), key=None)` 写入 `ui_panel` 事件并返回 `Panel`（`revision` 从 `1` 起），`Panel.update(*, title=None, body=None, actions=None)` 保留省略字段并递增 `revision`，`actions` 每项需有唯一非空 `name`、展示 `label` 及可选 `kind`（`view | answer | action`），未知 `id` 返回 `not_found`。`ui.open_file(path, mode="preview", line=None)` 向所属会话写入 `ui_open_file` 提示事件（`mode` 取 `preview | source | table`，`line` 为正整数或 `None`），只渲染可点击路径提示，不抢焦点也不授予额外文件访问权限。
 

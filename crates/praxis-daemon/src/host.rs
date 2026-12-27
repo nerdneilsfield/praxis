@@ -1920,6 +1920,7 @@ fn to_request(action: Action) -> Result<Request> {
                 scope: crate::rpc::types::SearchScope {
                     workspace,
                     include_bots: exclude_bots.then_some(false),
+                    session_ids: None,
                     session_id: session,
                     project,
                     group,

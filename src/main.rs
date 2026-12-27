@@ -3357,6 +3357,7 @@ fn search_command(target: &RpcTarget, args: SearchArgs) -> Result<()> {
             scope: SearchScope {
                 workspace: args.workspace,
                 include_bots: args.exclude_bots.then_some(false),
+                session_ids: None,
                 session_id,
                 project: args.project,
                 group: args.group,
