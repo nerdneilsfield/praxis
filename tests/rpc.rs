@@ -10578,7 +10578,8 @@ allow = ["read", "message"]
                     );
                     assert_eq!(payload["context_used"], 100);
                     assert_eq!(payload["context_window"], 128000);
-                    assert_eq!(payload["input_tokens"], 0);
+                    assert!(payload["input_tokens"].is_null());
+                    assert!(payload["output_tokens"].is_null());
                     saw_usage = true;
                 }
                 "turn_finished" => {

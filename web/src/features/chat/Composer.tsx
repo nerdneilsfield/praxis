@@ -242,7 +242,7 @@ export interface ComposerProps {
   activeShow?: Record<string, unknown> | null;
   activeUsage?: Record<string, unknown> | null;
   live: LiveSessionState;
-  onStartBtw: (question: string) => void;
+  onStartBtw: (question: string, onDone?: () => void) => void;
   onRefreshSession: () => void;
   onOpenPermissions?: () => void;
   onJumpToSeq?: (sessionId: string, seq: number) => void;
@@ -288,7 +288,6 @@ export const Composer: React.FC<ComposerProps> = ({
   const consumeSubmittedDraft = useAppStore((s) => s.consumeSubmittedDraft);
   const queued = live.pending.filter((item) => !item.retained);
   const retained = live.pending.filter((item) => item.retained);
-  const setPendingQueue = useAppStore((s) => s.setPendingQueue);
   const setBtwOpen = useAppStore((s) => s.setBtwOpen);
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -1220,8 +1219,7 @@ export const Composer: React.FC<ComposerProps> = ({
       }
       setComposerSubmitting(sessionId, true);
       try {
-        const p = await rpc.call("session/pending", { session_id: sessionId });
-        setPendingQueue(sessionId, p.pending, p.paused);
+        const p = await conn.sync.refreshPending(sessionId);
         const status = queueEditStatus(
           p.pending,
           editingQueueSeq,
@@ -1258,8 +1256,7 @@ export const Composer: React.FC<ComposerProps> = ({
         setEditingQueueSeq(null);
         setEditingQueueText("");
         setEditingQueueOriginalText("");
-        const updated = await rpc.call("session/pending", { session_id: sessionId });
-        setPendingQueue(sessionId, updated.pending, updated.paused);
+        void conn.sync.refreshPending(sessionId).catch(() => pushToast("warn", "收件箱刷新失败"));
         pushToast("ok", "已更新待交付消息");
         setExpandedEditorOpen(false);
       } catch (err) {
@@ -1720,11 +1717,10 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const togglePauseQueue = async () => {
     try {
-      const res = await rpc.call(live.paused ? "inbox/resume" : "inbox/pause", {
+      await conn.sync.refreshPending(sessionId, conn.client.call(live.paused ? "inbox/resume" : "inbox/pause", {
         session_id: sessionId,
         workspace,
-      });
-      setPendingQueue(sessionId, res.pending, res.paused);
+      }));
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     }
@@ -1732,8 +1728,9 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const moveQueueItem = async (seq: number, before: number | null) => {
     try {
-      const res = await rpc.call("inbox/move", { session_id: sessionId, workspace, seq, before });
-      setPendingQueue(sessionId, res.pending, res.paused);
+      await conn.sync.refreshPending(sessionId, conn.client.call("inbox/move", {
+        session_id: sessionId, workspace, seq, before,
+      }));
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     }
@@ -1742,8 +1739,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const dismissQueueItem = async (seq: number) => {
     try {
       await rpc.call("inbox/dismiss", { session_id: sessionId, seq });
-      const res = await rpc.call("session/pending", { session_id: sessionId });
-      setPendingQueue(sessionId, res.pending, res.paused);
+      void conn.sync.refreshPending(sessionId).catch(() => pushToast("warn", "收件箱刷新失败"));
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     }
@@ -1757,26 +1753,16 @@ export const Composer: React.FC<ComposerProps> = ({
         turn_id: live.turnId,
         replaces: item.seq,
       });
-      const res = await rpc.call("session/pending", { session_id: sessionId });
-      setPendingQueue(sessionId, res.pending, res.paused);
+      void conn.sync.refreshPending(sessionId).catch(() => pushToast("warn", "收件箱刷新失败"));
       pushToast("ok", mode === "steer" ? `已将 #${item.seq} 提升为引导` : `已将 #${item.seq} 提升为改道`);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     }
   };
 
-  const promoteQueueItemToBtw = async (item: InboxEntry) => {
-    onStartBtw(item.text);
-    if (!item.from) {
-      try {
-        await rpc.call("inbox/dismiss", { session_id: sessionId, seq: item.seq });
-        const res = await rpc.call("session/pending", { session_id: sessionId });
-        setPendingQueue(sessionId, res.pending, res.paused);
-      } catch (err) {
-        pushToast("error", err instanceof Error ? err.message : String(err));
-      }
-    }
-    pushToast("ok", `已将 #${item.seq} 转为旁白提问`);
+  const promoteQueueItemToBtw = (item: InboxEntry) => {
+    const copy = !!item.from || !!item.images?.length;
+    onStartBtw(item.text, copy ? undefined : () => void dismissQueueItem(item.seq));
   };
 
   const confirmQueueRedirect = async (text: string, replaces: number) => {
@@ -1788,8 +1774,7 @@ export const Composer: React.FC<ComposerProps> = ({
         turn_id: live.turnId,
         replaces,
       });
-      const res = await rpc.call("session/pending", { session_id: sessionId });
-      setPendingQueue(sessionId, res.pending, res.paused);
+      void conn.sync.refreshPending(sessionId).catch(() => pushToast("warn", "收件箱刷新失败"));
       pushToast("ok", `已打断当前回合并改为 #${replaces} 的内容`);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
@@ -2312,9 +2297,9 @@ export const Composer: React.FC<ComposerProps> = ({
                             onClick={() => void promoteQueueItemToBtw(item)}
                             className="inline-flex min-h-7 items-center rounded px-2 py-0.5 text-[10px] font-medium hover:bg-[var(--bg-hover)] sm:min-h-0 sm:px-1"
                             style={{ color: "var(--signal)" }}
-                            title="转为旁白 (BTW)：在旁路抽屉中提问并从队列移除"
+                            title={item.from || item.images?.length ? "复制文字到旁白，保留原消息" : "旁白回答成功后从队列移除"}
                           >
-                            旁白
+                            {item.from || item.images?.length ? "复制文字到旁白" : "旁白"}
                           </button>
                         </>
                       )}

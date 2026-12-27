@@ -294,7 +294,7 @@ pub fn usage_report(usage: &Value) -> String {
         .unwrap_or_default();
     let mut report = context_stats_line(&usage["context"]);
     report.push_str(&format!(
-        "\nusage · {} requests · {} compact · input {} · {} · output {} · cost {cost} · first token {} · tools {} calls / {}",
+        "\nusage · {} requests incl. subagents · {} local compactions · input {} · {} · output {} · cost {cost} · first token {} · tools {} calls / {}",
         requests.len(),
         usage["compactions"].as_u64().unwrap_or_default(),
         count(usage["input_tokens"].as_u64()),
@@ -315,7 +315,7 @@ pub fn usage_report(usage: &Value) -> String {
             .map(|n| format!(" · cache write {}", compact(n)))
             .unwrap_or_default();
         report.push_str(&format!(
-            "\nrequest {}#{} · purpose {} · model {} · input {} · {}{write} · output {} · cost {} · first token {}",
+            "\nrequest {}#{} · purpose {} · model {} · input {} · {}{write} · output {} · cost {} · first token {} · session {}",
             request["turn"].as_str().unwrap_or_default(),
             request["seq"].as_i64().unwrap_or_default(),
             request["purpose"].as_str().unwrap_or_default(),
@@ -332,6 +332,7 @@ pub fn usage_report(usage: &Value) -> String {
             request["first_token_ms"]
                 .as_u64()
                 .map_or_else(|| "unknown".into(), format_latency),
+            request["session_id"].as_str().unwrap_or_default(),
         ));
     }
     report

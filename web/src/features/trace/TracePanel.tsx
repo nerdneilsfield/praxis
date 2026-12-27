@@ -294,11 +294,6 @@ export const TracePanel: React.FC<TracePanelProps> = ({
         string,
         { input: number; cached: number; output: number; cost: number }
       >();
-      let reqInputSum = 0;
-      let reqCachedSum = 0;
-      let reqOutputSum = 0;
-      let reqCostSum = 0;
-
       if (usage && Array.isArray(usage.requests)) {
         for (const r of usage.requests) {
           if (!r || typeof r !== "object") continue;
@@ -309,11 +304,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({
             typeof req.cached_input_tokens === "number" ? req.cached_input_tokens : 0;
           const out = typeof req.output_tokens === "number" ? req.output_tokens : 0;
           const cost = typeof req.cost_usd === "number" ? req.cost_usd : 0;
-          reqInputSum += inp;
-          reqCachedSum += cached;
-          reqOutputSum += out;
-          reqCostSum += cost;
-          if (tid) {
+          if (tid && req.session_id === sessionId) {
             const cur = turnUsageMap.get(tid) ?? { input: 0, cached: 0, output: 0, cost: 0 };
             cur.input += inp;
             cur.cached += cached;
@@ -335,22 +326,11 @@ export const TracePanel: React.FC<TracePanelProps> = ({
         };
       });
 
-      const uInput =
-        typeof usage?.input_tokens === "number" ? usage.input_tokens : reqInputSum;
-      const uCached =
-        typeof usage?.cached_input_tokens === "number"
-          ? usage.cached_input_tokens
-          : reqCachedSum;
-      const uOutput =
-        typeof usage?.output_tokens === "number" ? usage.output_tokens : reqOutputSum;
-      const uCost =
-        typeof usage?.total_cost_usd === "number"
-          ? usage.total_cost_usd
-          : typeof usage?.cost_usd === "number"
-            ? usage.cost_usd
-            : reqCostSum;
-
-      const hitRate = uInput > 0 ? Math.min(100, Math.round((uCached / uInput) * 100)) : 0;
+      const input = usage?.input_tokens;
+      const cached = usage?.cached_input_tokens;
+      const output = usage?.output_tokens;
+      const hitRate = typeof input === "number" && input > 0 && typeof cached === "number"
+        ? Math.min(100, Math.round((cached / input) * 100)) : null;
 
       return {
         turns: hydratedTurns,
@@ -358,12 +338,12 @@ export const TracePanel: React.FC<TracePanelProps> = ({
           typeof usage?.tool_calls === "number" && usage.tool_calls > parsedEvents.callCounter
             ? usage.tool_calls
             : parsedEvents.callCounter,
-        totalTokens: uInput + uOutput,
-        cacheHitRate: hitRate,
-        hasCacheTelemetry: uInput > 0,
-        totalCostUsd: uCost,
+        totalTokens: typeof input === "number" && typeof output === "number" ? input + output : null,
+        cacheHitRate: hitRate ?? 0,
+        hasCacheTelemetry: hitRate !== null,
+        totalCostUsd: typeof usage?.cost_usd === "number" ? usage.cost_usd : null,
       };
-    }, [parsedEvents, usage]);
+    }, [parsedEvents, usage, sessionId]);
 
   const toggleTurn = (turnId: string) => {
     setCollapsedTurns((prev) => ({ ...prev, [turnId]: !prev[turnId] }));
@@ -382,7 +362,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({
         >
           <div className="flex items-center gap-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
             <Layers size={11} />
-            <span>总回合</span>
+            <span>已加载回合</span>
           </div>
           <div className="mono tabular mt-0.5 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
             {turns.length}
@@ -395,7 +375,7 @@ export const TracePanel: React.FC<TracePanelProps> = ({
         >
           <div className="flex items-center gap-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
             <Terminal size={11} />
-            <span>工具调用</span>
+            <span>工具调用（含子代理）</span>
           </div>
           <div className="mono tabular mt-0.5 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
             {totalCalls}
@@ -408,10 +388,10 @@ export const TracePanel: React.FC<TracePanelProps> = ({
         >
           <div className="flex items-center gap-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
             <Cpu size={11} />
-            <span>总 Token</span>
+            <span>累计 Token（含子代理）</span>
           </div>
           <div className="mono tabular mt-0.5 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
-            {formatTokens(totalTokens)}
+            {totalTokens === null ? "—" : formatTokens(totalTokens)}
           </div>
         </div>
 
@@ -448,10 +428,10 @@ export const TracePanel: React.FC<TracePanelProps> = ({
         >
           <div className="flex items-center gap-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
             <Coins size={11} />
-            <span>预估费用</span>
+            <span>估费（含子代理）{Number(usage?.unpriced_requests) > 0 && " · 部分未计价"}</span>
           </div>
           <div className="mono tabular mt-0.5 text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
-            {formatCostUsd(totalCostUsd)}
+            {totalCostUsd === null ? "—" : formatCostUsd(totalCostUsd)}
           </div>
         </div>
       </div>

@@ -330,6 +330,7 @@ pub(crate) fn goal_check(
 
 #[derive(serde::Serialize)]
 pub struct RequestUsage {
+    pub session_id: String,
     pub turn: String,
     pub seq: i64,
     pub purpose: String,
@@ -344,6 +345,7 @@ pub struct RequestUsage {
 
 #[derive(serde::Serialize)]
 pub struct Usage {
+    pub turns: usize,
     pub requests: Vec<RequestUsage>,
     pub compactions: usize,
     pub input_tokens: Option<u64>,
@@ -1223,13 +1225,22 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         Ok(())
     }
 
-    /// Token, cost and latency totals of the session. A figure that some
+    /// Requests, tool and usage totals include descendants. Turns, completed compactions
+    /// and context belong to this session alone. A token count that some
     /// request did not report is `None`, never 0.
     pub fn usage(&self) -> Result<Usage> {
         let events = self.history.usage_events()?;
+        let (turns, compactions) = self.history.db.query_row(
+            "SELECT count(*) FILTER (WHERE kind='turn_started' AND json_extract(payload,'$.kind')='message'),
+                    count(*) FILTER (WHERE kind='context_compact')
+             FROM events WHERE session_id=?1 AND kind IN ('turn_started','context_compact')",
+            [self.id()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         let mut usage = Usage {
+            turns,
             requests: Vec::new(),
-            compactions: 0,
+            compactions,
             input_tokens: Some(0),
             cached_input_tokens: Some(0),
             output_tokens: Some(0),
@@ -1246,6 +1257,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         for event in events.iter().filter(|event| event.kind == "model_usage") {
             let payload = &event.payload;
             let request = RequestUsage {
+                session_id: payload["session_id"].as_str().unwrap().to_owned(),
                 turn: event.turn.clone(),
                 seq: event.seq,
                 purpose: payload["purpose"].as_str().unwrap().to_owned(),
@@ -1263,9 +1275,6 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             add(&mut usage.input_tokens, request.input_tokens);
             add(&mut usage.cached_input_tokens, request.cached_input_tokens);
             add(&mut usage.output_tokens, request.output_tokens);
-            if request.purpose == "compact" {
-                usage.compactions += 1;
-            }
             if let Some(request_cost) = request.cost_usd {
                 cost += request_cost;
                 priced += 1;
@@ -1914,8 +1923,6 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         if is_acp && let Some(payload) = latest_usage.as_ref() {
             let persisted_measured = payload["context_used"]
                 .as_u64()
-                .filter(|&n| n > 0)
-                .or_else(|| payload["input_tokens"].as_u64().filter(|&n| n > 0))
                 .and_then(|n| usize::try_from(n).ok());
             if let Some(measured) = persisted_measured {
                 measured_input_tokens = Some(measured);
@@ -1923,8 +1930,12 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 budget_estimated = false;
             }
         }
-        let auto_compact_at =
-            budget::auto_compact_threshold(context_window, self.fixed.context.auto_compact);
+        // ACP controls its own context and does not run the native compaction loop.
+        let auto_compact_at = if is_acp {
+            None
+        } else {
+            budget::auto_compact_threshold(context_window, self.fixed.context.auto_compact)
+        };
         let current_output_budget = budget::dynamic_output_budget(
             context_window,
             self.fixed.model.reserve_output_tokens,
@@ -5808,6 +5819,8 @@ mod tests {
         })?;
         let mut s = Session::resume(&config, &id)?;
         let stats = s.context_stats()?;
+        let read = Session::read_only(&config, &id)?.usage()?;
+        assert_eq!(read.context.estimated_tokens, stats.estimated_tokens);
         assert_eq!(stats.measured_input_tokens, Some(2_000));
         assert!((2_000..2_200).contains(&stats.estimated_tokens));
         let mut next = script([vec![text("done")]]);

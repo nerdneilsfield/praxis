@@ -506,10 +506,10 @@ export const OverviewPanel: React.FC<{
   };
 
   const totalCost = typeof usage.cost_usd === "number" ? usage.cost_usd : null;
-  const inputTokens = Number(usage.input_tokens ?? 0);
-  const outputTokens = Number(usage.output_tokens ?? 0);
-  const cachedTokens = Number(usage.cached_input_tokens ?? 0);
-  const cacheRate = inputTokens > 0 ? Math.round((cachedTokens / inputTokens) * 100) : 0;
+  const inputTokens = typeof usage.input_tokens === "number" ? usage.input_tokens : null;
+  const outputTokens = typeof usage.output_tokens === "number" ? usage.output_tokens : null;
+  const cacheRate = inputTokens && typeof usage.cached_input_tokens === "number"
+    ? Math.round((usage.cached_input_tokens / inputTokens) * 100) : null;
 
   return (
     <div className="space-y-4 p-3 text-xs">
@@ -770,15 +770,15 @@ export const OverviewPanel: React.FC<{
         <div className="grid grid-cols-3 gap-1.5 text-[11px]">
           <div className="rounded p-1.5" style={{ background: "var(--bg-surface)" }}>
             <div style={{ color: "var(--text-muted)" }}>输入</div>
-            <div className="tabular font-medium">{inputTokens.toLocaleString()}</div>
+            <div className="tabular font-medium">{inputTokens?.toLocaleString() ?? "—"}</div>
           </div>
           <div className="rounded p-1.5" style={{ background: "var(--bg-surface)" }}>
             <div style={{ color: "var(--text-muted)" }}>输出</div>
-            <div className="tabular font-medium">{outputTokens.toLocaleString()}</div>
+            <div className="tabular font-medium">{outputTokens?.toLocaleString() ?? "—"}</div>
           </div>
           <div className="rounded p-1.5" style={{ background: "var(--bg-surface)" }}>
             <div style={{ color: "var(--text-muted)" }}>缓存命中</div>
-            <div className="tabular font-medium">{cacheRate}%</div>
+            <div className="tabular font-medium">{cacheRate === null ? "—" : `${cacheRate}%`}</div>
           </div>
         </div>
         <div className="flex flex-wrap gap-1.5 pt-1">

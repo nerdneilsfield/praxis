@@ -1772,6 +1772,23 @@ except TimeoutError:
             json!({"session_id": parent}),
         )
     };
+    let usage = rpc_request(
+        &layout.state,
+        "session/usage",
+        json!({"session_id": parent}),
+    )?;
+    let requests = usage["requests"].as_array().unwrap();
+    assert_eq!(usage["turns"], 1);
+    assert_eq!(requests.len(), 5);
+    for (id, count) in [(&parent, 2), (child, 3)] {
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r["session_id"] == id.as_str() && r["turn"] == "t1")
+                .count(),
+            count
+        );
+    }
     let entries = pending()?;
     let reports = entries["pending"].as_array().unwrap();
     assert_eq!(reports.len(), 2, "{entries}");

@@ -3089,14 +3089,8 @@ fn drive_acp_prompt(
             if latest_usage.is_none() && prompt_usage.is_none() {
                 return;
             }
-            let input_tokens = prompt_usage
-                .as_ref()
-                .and_then(|u| u.input_tokens)
-                .unwrap_or(0);
-            let output_tokens = prompt_usage
-                .as_ref()
-                .and_then(|u| u.output_tokens)
-                .unwrap_or(0);
+            let input_tokens = prompt_usage.as_ref().and_then(|u| u.input_tokens);
+            let output_tokens = prompt_usage.as_ref().and_then(|u| u.output_tokens);
             let mut payload = json!({
                 "at": crate::schedule::now_millis(),
                 "input_tokens": input_tokens,

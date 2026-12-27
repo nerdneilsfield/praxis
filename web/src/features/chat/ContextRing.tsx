@@ -34,32 +34,6 @@ function formatCost(usd: number): string {
   return `$${usd.toFixed(2)}`;
 }
 
-function extractTurnCount(
-  usage: Record<string, unknown> | null | undefined,
-  show: Record<string, unknown> | null | undefined,
-): number | null {
-  if (typeof usage?.turns === "number" && Number.isFinite(usage.turns)) {
-    return usage.turns;
-  }
-  if (Array.isArray(usage?.requests)) {
-    const turnIds = new Set<string>();
-    for (const req of usage.requests) {
-      if (req && typeof req === "object") {
-        const t = (req as Record<string, unknown>).turn;
-        if (typeof t === "string" && t) turnIds.add(t);
-      }
-    }
-    if (turnIds.size > 0) return turnIds.size;
-  }
-  if (typeof show?.turns === "number" && Number.isFinite(show.turns)) {
-    return show.turns;
-  }
-  if (typeof show?.turn_count === "number" && Number.isFinite(show.turn_count)) {
-    return show.turn_count;
-  }
-  return null;
-}
-
 export const ContextRing: React.FC<ContextRingProps> = ({
   sessionId,
   workspace,
@@ -115,10 +89,7 @@ export const ContextRing: React.FC<ContextRingProps> = ({
   const rawCost =
     activeUsage?.total_cost_usd ?? activeUsage?.cost_usd;
   const costUsd = typeof rawCost === "number" && Number.isFinite(rawCost) ? rawCost : null;
-  const turnCount = extractTurnCount(activeUsage, activeShow);
-  const requestCount = Array.isArray(activeUsage?.requests)
-    ? activeUsage.requests.length
-    : null;
+  const turnCount = typeof activeUsage?.turns === "number" ? activeUsage.turns : null;
   const compactions =
     typeof activeUsage?.compactions === "number" && activeUsage.compactions > 0
       ? activeUsage.compactions
@@ -281,18 +252,15 @@ export const ContextRing: React.FC<ContextRingProps> = ({
               )}
               {turnCount !== null && (
                 <div className="flex items-center justify-between">
-                  <span style={{ color: "var(--text-muted)" }}>对话回合</span>
+                  <span style={{ color: "var(--text-muted)" }}>本会话对话回合</span>
                   <span className="mono tabular" style={{ color: "var(--text-primary)" }}>
                     {turnCount}
-                    {requestCount !== null && requestCount !== turnCount
-                      ? ` (${requestCount} 次请求)`
-                      : ""}
                   </span>
                 </div>
               )}
               {compactions !== null && (
                 <div className="flex items-center justify-between">
-                  <span style={{ color: "var(--text-muted)" }}>已压缩次数</span>
+                  <span style={{ color: "var(--text-muted)" }}>本会话压缩次数</span>
                   <span className="mono tabular" style={{ color: "var(--text-primary)" }}>
                     {compactions}
                   </span>

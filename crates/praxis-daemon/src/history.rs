@@ -953,12 +953,12 @@ impl History {
             "SELECT rowid,seq, turn_id, kind,
                 CASE WHEN kind='execution_finished'
                      THEN json_object('duration_ms', json_extract(payload,'$.duration_ms'))
-                     ELSE payload END,
+                     ELSE json_set(payload,'$.session_id',session_id) END,
                 at
              FROM events WHERE session_id IN (WITH RECURSIVE tree(id) AS (
                 SELECT ?1 UNION ALL SELECT s.id FROM sessions s JOIN tree ON s.parent_session=tree.id
              ) SELECT id FROM tree) AND kind IN ('model_usage','execution_finished')
-             ORDER BY seq",
+             ORDER BY rowid",
             params![&self.session],
         )
     }

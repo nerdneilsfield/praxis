@@ -1692,6 +1692,22 @@ fn the_status_line_shows_cache_hits_and_their_rate() {
 }
 
 #[test]
+fn acp_prompt_charges_do_not_replace_reported_context() {
+    let mut app = app();
+    app.backend = Some("acp".into());
+    app.apply(event(
+        1,
+        "t1",
+        "model_usage",
+        json!({"context_window":80000,"context_used":900,"input_tokens":100}),
+    ));
+    app.apply(event(2, "t2", "model_usage", json!({"input_tokens":150})));
+    assert_eq!(app.context_window, Some(80000));
+    assert_eq!(app.context_tokens, 900);
+    assert_eq!(app.usage.input, 250);
+}
+
+#[test]
 fn usage_persists_across_turns_guards_context_tokens_and_computes_cache_rate() {
     let mut app = app();
     app.apply(event(

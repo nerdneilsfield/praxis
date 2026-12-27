@@ -2125,12 +2125,19 @@ impl Tab {
                         *entry.cost.get_or_insert(0.0) += cost;
                     }
                 }
-                if payload["purpose"].as_str().is_none_or(|p| p == "turn")
-                    && let Some(reported) = payload["context_used"]
-                        .as_u64()
-                        .or_else(|| payload["input_tokens"].as_u64())
-                {
-                    self.context_tokens = reported;
+                if payload["purpose"].as_str().is_none_or(|p| p == "turn") {
+                    let reported = if self.backend.as_deref() == Some("acp") {
+                        if let Some(window) = payload["context_window"].as_u64().filter(|&n| n > 0)
+                        {
+                            self.context_window = Some(window as usize);
+                        }
+                        payload["context_used"].as_u64()
+                    } else {
+                        payload["input_tokens"].as_u64().filter(|&n| n > 0)
+                    };
+                    if let Some(used) = reported {
+                        self.context_tokens = used;
+                    }
                 }
             }
             "turn_started" => {

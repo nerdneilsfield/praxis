@@ -202,7 +202,10 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
     let second = session.compact(&mut model)?;
     assert!(second.compacted_through_seq > first.compacted_through_seq);
     let usage = session.usage_report()?;
-    assert!(usage.contains("7 requests · 2 compact"), "{usage}");
+    assert!(
+        usage.contains("7 requests incl. subagents · 2 local compactions"),
+        "{usage}"
+    );
     assert!(usage.contains("cached unknown"), "{usage}");
     let second_request = model.requests.last().unwrap();
     assert_constraint(second_request);

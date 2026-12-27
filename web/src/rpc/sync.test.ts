@@ -29,3 +29,17 @@ test("replayed cancellation from a previous turn preserves the next frame's text
     sync.stop();
   }
 });
+
+test("late pending reads cannot undo pause or replace another session's inbox", async () => {
+  const store = createAppStore({ storage: memoryStorage(), uploads: new UploadTable() });
+  const sync = new SessionSyncManager({ client: new WsRpcClient(), store, queryClient: new QueryClient() });
+  const old = { session_id: "first", pending: [], paused: false };
+  let resolveOld!: (res: typeof old) => void;
+  const pending = sync.refreshPending("first", new Promise((resolve) => { resolveOld = resolve; }));
+  await sync.refreshPending("first", Promise.resolve({ ...old, paused: true }));
+  await sync.refreshPending("second", Promise.resolve({ ...old, session_id: "second" }));
+  resolveOld(old);
+  await pending;
+  expect(store.getState().sessions.first.paused).toBe(true);
+  expect(store.getState().sessions.second.paused).toBe(false);
+});

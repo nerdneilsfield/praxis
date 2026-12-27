@@ -5,6 +5,7 @@ import { RpcError, type ActiveSubscription, type WsRpcClient } from "./client";
 import type {
   SessionEvent,
   SessionNotification,
+  SessionPendingResult,
   SessionsListResult,
   WatchNotification,
 } from "./types.generated";
@@ -143,6 +144,7 @@ export class SessionSyncManager {
   private sessionSub: { sessionId: string; sub: ActiveSubscription } | null = null;
   private desiredSessionId: string | null = null;
   private attachGen = 0;
+  private pendingReads = new Map<string, Promise<SessionPendingResult>>();
   private deltaQueue = new Map<string, { text: string; reasoning: string }>();
   private rafId: number | null = null;
   private unsubConnected: (() => void) | null = null;
@@ -180,6 +182,7 @@ export class SessionSyncManager {
     this.running = false;
     this.flushDeltasNow();
     this.attachGen++;
+    this.pendingReads.clear();
     this.watchGen++;
     this.desiredSessionId = null;
     this.unsubConnected?.();
@@ -349,6 +352,19 @@ export class SessionSyncManager {
     }
   }
 
+  async refreshPending(sessionId: string, request = this.client.call("session/pending", { session_id: sessionId })) {
+    this.pendingReads.set(sessionId, request);
+    try {
+      const res = await request;
+      if (this.pendingReads.get(sessionId) === request) {
+        this.store.getState().setPendingQueue(sessionId, res.pending, res.paused);
+      }
+      return res;
+    } finally {
+      if (this.pendingReads.get(sessionId) === request) this.pendingReads.delete(sessionId);
+    }
+  }
+
   private async attachSession(sessionId: string, gen: number): Promise<void> {
     if (this.sessionSub?.sessionId === sessionId) return;
     const store = this.store.getState();
@@ -398,13 +414,7 @@ export class SessionSyncManager {
         : { session_id: sessionId, after: afterSeq };
 
     // Fetch pending inbox + ui panels in parallel with subscription.
-    void this.client
-      .call("session/pending", { session_id: sessionId })
-      .then((res) => {
-        if (gen !== this.attachGen) return;
-        this.store.getState().setPendingQueue(sessionId, res.pending, res.paused);
-      })
-      .catch(() => {});
+    void this.refreshPending(sessionId).catch(() => {});
 
     void this.client
       .call("ui/panels", { session_id: sessionId })
@@ -666,6 +676,7 @@ export class SessionSyncManager {
         kind: notif.kind,
         payload: notif.payload,
       };
+      if (ev.seq <= (store.sessions[sessionId]?.lastSeq ?? 0)) return;
       store.applySessionEvent(sessionId, ev);
       if (ev.kind === "acp_commands_updated") {
         const { commands } = ev.payload as { commands: unknown[] };
@@ -692,13 +703,7 @@ export class SessionSyncManager {
         ev.kind === "turn_cancelled" ||
         ev.kind === "user_message"
       ) {
-        const gen = this.attachGen;
-        void this.client
-          .call("session/pending", { session_id: sessionId })
-          .then((res) => {
-            if (gen === this.attachGen) this.store.getState().setPendingQueue(sessionId, res.pending, res.paused);
-          })
-          .catch(() => {});
+        void this.refreshPending(sessionId).catch(() => {});
       }
       if (
         ev.kind === "acp_config_updated" || ev.kind === "mode_changed" ||
@@ -715,14 +720,15 @@ export class SessionSyncManager {
         const usage = ev.payload as Record<string, unknown>;
         const measured = usage.context_used ?? usage.input_tokens;
         // Only the active session's own turn requests measure its prompt.
-        if (usage.purpose === "turn" && typeof measured === "number" && measured > 0 &&
-            (usage.estimated_at_send != null || usage.context_used != null)) {
+        if (usage.purpose === "turn" && typeof measured === "number" &&
+            (usage.context_used != null || (usage.estimated_at_send != null && measured > 0))) {
           this.queryClient.setQueryData<Record<string, unknown>>(["session-usage", sessionId], (prev) => {
             if (!prev?.context) return prev;
             return { ...prev, context: {
               ...prev.context,
               measured_input_tokens: measured,
               estimated_tokens: measured,
+              ...(typeof usage.context_window === "number" && { context_window: usage.context_window }),
             } };
           });
         }

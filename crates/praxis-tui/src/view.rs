@@ -3607,9 +3607,9 @@ pub(super) fn status_overview_lines(
                 Some(c) => format!("{} + {unpriced} unpriced", rpc_format::format_cost(c)),
             };
             lines.push(kv(
-                "本会话用量",
+                "累计用量（含子代理）",
                 format!(
-                    "{reqs} requests · {compactions} compact · input {} · {cache_str} · output {} · cost {cost}",
+                    "{reqs} requests · {compactions} local compactions · input {} · {cache_str} · output {} · cost {cost}",
                     input.map_or_else(|| "unknown".to_owned(), compact),
                     output.map_or_else(|| "unknown".to_owned(), compact),
                 ),

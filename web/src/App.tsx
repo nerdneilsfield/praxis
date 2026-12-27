@@ -281,7 +281,7 @@ const SplitSecondarySessionPane: React.FC<{
   summary?: SessionSummary;
   onLoadOlder: (sid: string) => void;
   onReloadLatest: (sid: string) => void;
-  onStartBtw: (sid: string, workspace: string, question: string) => void;
+  onStartBtw: (sid: string, workspace: string, question: string, onDone?: () => void) => void;
   onCancelBtw: (sid: string, clearTopic?: boolean) => void;
   onOpenPermissions?: () => void;
   onJumpToSeq: (sid: string, seq: number) => void;
@@ -400,7 +400,7 @@ const SplitSecondarySessionPane: React.FC<{
         live={secLive}
         activeShow={secShow}
         activeUsage={secUsage}
-        onStartBtw={(q) => onStartBtw(sessionId, secWorkspace, q)}
+        onStartBtw={(q, onDone) => onStartBtw(sessionId, secWorkspace, q, onDone)}
         onJumpToSeq={onJumpToSeq}
         onOpenPermissions={onOpenPermissions}
         onRefreshSession={() =>
@@ -1779,6 +1779,7 @@ export const App: React.FC = () => {
         .call("session/btwCancel", { session_id: sessionId, request_id: reqId })
         .catch(() => {});
     }
+    if (btwSubsRef.current.get(sessionId)?.gen !== nextGen) return;
     if (clearTopic) {
       conn.store.getState().clearBtw(sessionId);
     } else {
@@ -1787,7 +1788,7 @@ export const App: React.FC = () => {
   }, []);
 
   const startBtwFor = useCallback(
-    async (targetSid: string, targetWorkspace: string, question: string) => {
+    async (targetSid: string, targetWorkspace: string, question: string, onDone?: () => void) => {
       if (!targetSid) return;
       const store = conn.store.getState();
       const prevTurns = (store.sessions[targetSid]?.btw.turns ?? []).filter(
@@ -1801,6 +1802,7 @@ export const App: React.FC = () => {
         await prevEntry.sub.unsubscribe().catch(() => {});
       }
 
+      if (btwSubsRef.current.get(targetSid)?.gen !== gen) return;
       store.startBtwRequest(targetSid, question, reqId);
       let finishedEarly = false;
       try {
@@ -1815,7 +1817,7 @@ export const App: React.FC = () => {
           },
           (notif) => {
             const curEntry = btwSubsRef.current.get(targetSid);
-            if (!curEntry || curEntry.gen !== gen) return;
+            if (finishedEarly || !curEntry || curEntry.gen !== gen) return;
             const st = conn.store.getState();
             const finishSub = () => {
               finishedEarly = true;
@@ -1828,6 +1830,7 @@ export const App: React.FC = () => {
             else if (notif.type === "done") {
               st.finishBtwRequest(targetSid, notif.text);
               finishSub();
+              onDone?.();
             } else if (notif.type === "cancelled") {
               st.failBtwRequest(targetSid, "已取消");
               finishSub();
@@ -1856,9 +1859,9 @@ export const App: React.FC = () => {
   );
 
   const startBtw = useCallback(
-    async (question: string) => {
+    async (question: string, onDone?: () => void) => {
       if (!activeSessionId) return;
-      await startBtwFor(activeSessionId, activeWorkspace, question);
+      await startBtwFor(activeSessionId, activeWorkspace, question, onDone);
     },
     [activeSessionId, activeWorkspace, startBtwFor],
   );
@@ -2597,7 +2600,7 @@ export const App: React.FC = () => {
               summary={active}
               onLoadOlder={(sid) => void conn.sync.loadOlderPage(sid)}
               onReloadLatest={(sid) => void conn.sync.reloadLatestPage(sid)}
-              onStartBtw={(sid, ws, q) => void startBtwFor(sid, ws, q)}
+              onStartBtw={startBtwFor}
               onCancelBtw={(sid, clear) => void cancelBtwFor(sid, clear)}
               onJumpToSeq={(sid, seq) => void conn.sync.jumpWithinSession(sid, seq)}
             />
@@ -3518,7 +3521,7 @@ export const App: React.FC = () => {
                       workspace={activeWorkspace}
                       isPrimary
                       isAcp={isActiveAcp}
-                      onStartBtw={(q) => void startBtw(q)}
+                      onStartBtw={startBtw}
                       onLoadOlder={() => void conn.sync.loadOlderPage(activeSessionId)}
                       onReloadLatest={() => void conn.sync.reloadLatestPage(activeSessionId)}
                     />
@@ -3541,7 +3544,7 @@ export const App: React.FC = () => {
                       live={activeLive}
                       activeShow={activeShow as Record<string, unknown> | null}
                       activeUsage={activeUsage as Record<string, unknown> | null}
-                      onStartBtw={(q) => void startBtw(q)}
+                      onStartBtw={startBtw}
                       onJumpToSeq={(sid, seq) => void conn.sync.jumpToSeq(sid, seq)}
                       onRefreshSession={() =>
                         Promise.all([
@@ -3616,7 +3619,7 @@ export const App: React.FC = () => {
                       summary={sessionsById.get(secSid)}
                       onLoadOlder={(sid) => void conn.sync.loadOlderPage(sid)}
                       onReloadLatest={(sid) => void conn.sync.reloadLatestPage(sid)}
-                      onStartBtw={(sid, ws, q) => void startBtwFor(sid, ws, q)}
+                      onStartBtw={startBtwFor}
                       onCancelBtw={(sid, clear) => void cancelBtwFor(sid, clear)}
                       onJumpToSeq={(sid, seq) => void conn.sync.jumpToSeq(sid, seq)}
                     />
