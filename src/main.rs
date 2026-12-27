@@ -29,6 +29,7 @@ use praxis::{
         SessionNameParams, SessionNameResult, SessionPendingResult, SessionReplyResult,
         SessionUnwatchParams, SessionWatchesParams, SessionWatchesResult,
         SessionWorktreeRemoveParams, TurnCancelParams, TurnCancelResult, WorkspaceConfigParams,
+        WorkspaceTrustDefaultResult,
     },
     schedule::{ScheduleKind, format_local},
     todo::{TodoInput, TodoItem},
@@ -424,7 +425,7 @@ enum Action {
         /// Maximum number of hits to return (1..=100)
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: i64,
-        /// Filter by kind (question, answer, report, error; repeatable)
+        /// Filter by kind (title, question, answer, report, tool, error; repeatable)
         #[arg(short = 'k', long, value_name = "KIND")]
         kind: Vec<String>,
         /// Restrict to one session (id, prefix, or nickname)
@@ -433,6 +434,9 @@ enum Action {
         /// Restrict to one project directory
         #[arg(long, value_name = "DIR")]
         project: Option<String>,
+        /// Omit Bot conversations from the results
+        #[arg(long)]
+        exclude_bots: bool,
         /// Restrict to one session group
         #[arg(long, value_name = "NAME")]
         group: Option<String>,
@@ -658,6 +662,11 @@ enum AuthAction {
 #[cfg(feature = "local")]
 #[derive(Subcommand)]
 enum TrustAction {
+    /// Set the default for all present and future projects on this host
+    All {
+        #[arg(value_parser = ["on", "off"])]
+        value: Option<String>,
+    },
     /// Show whether this project is trusted
     Status,
     /// Trust this project
@@ -1303,7 +1312,7 @@ async fn pick_bot(
             };
             eprintln!("  {}. [{scope}] {}", index + 1, name);
         }
-        eprintln!("  n. 新建全局 Bot");
+        eprintln!("  n. 新建全局 Bot（共用 bots/shared 工作区）");
         if let Some(ws) = &workspace {
             eprintln!("  w. 新建当前工作区 Bot（{ws}）");
         } else {
@@ -2290,12 +2299,29 @@ fn cli() -> Result<ExitCode> {
         }
         #[cfg(feature = "local")]
         Action::Trust(action) => {
-            let ws = workspace_arg(&global, &target, true)?.unwrap();
             let set = match action {
+                TrustAction::All { value } => {
+                    let result: WorkspaceTrustDefaultResult = runtime()?.block_on(async {
+                        let client = connect_required_rpc(&target, true).await?;
+                        client
+                            .request(
+                                "workspace/trustDefault",
+                                json!({"set": value.map(|v|v=="on")}),
+                            )
+                            .await
+                            .map_err(rpc_error)
+                    })?;
+                    out(format!(
+                        "trust all: {} (explicit project decisions take precedence)",
+                        if result.trust_all { "on" } else { "off" }
+                    ))?;
+                    return Ok(ExitCode::SUCCESS);
+                }
                 TrustAction::Status => None,
                 TrustAction::Allow => Some(true),
                 TrustAction::Deny => Some(false),
             };
+            let ws = workspace_arg(&global, &target, true)?.unwrap();
             let res: WorkspaceTrustResult = runtime()?.block_on(async {
                 let client = connect_required_rpc(&target, true).await?;
                 client
@@ -2467,6 +2493,7 @@ fn cli() -> Result<ExitCode> {
         }
         Action::Search {
             query,
+            exclude_bots,
             limit,
             kind,
             session,
@@ -2483,6 +2510,12 @@ fn cli() -> Result<ExitCode> {
             &target,
             SearchArgs {
                 query: query.join(" "),
+                workspace: if global.workspace.is_some() {
+                    workspace_arg(&global, &target, false)?
+                } else {
+                    None
+                },
+                exclude_bots,
                 limit,
                 kind,
                 session,
@@ -3282,6 +3315,8 @@ fn search_sort_arg(raw: &str) -> std::result::Result<SearchSort, String> {
 }
 
 struct SearchArgs {
+    workspace: Option<String>,
+    exclude_bots: bool,
     query: String,
     limit: i64,
     kind: Vec<String>,
@@ -3320,6 +3355,8 @@ fn search_command(target: &RpcTarget, args: SearchArgs) -> Result<()> {
         let params = SessionSearchParams {
             query: args.query,
             scope: SearchScope {
+                workspace: args.workspace,
+                include_bots: args.exclude_bots.then_some(false),
                 session_id,
                 project: args.project,
                 group: args.group,

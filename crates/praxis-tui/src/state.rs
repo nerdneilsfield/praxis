@@ -307,6 +307,7 @@ pub enum Effect {
     Query(Query),
     /// `/trust`: `None` shows the picker, `Some` sets the decision.
     Trust(Option<bool>),
+    TrustAll(bool),
     /// `/name`
     Name {
         session: String,
@@ -4921,7 +4922,11 @@ impl Tab {
                 };
                 vec![Effect::Login(command)]
             }
-            PickerKind::Trust => vec![Effect::Trust(Some(id == "on"))],
+            PickerKind::Trust => match id.as_str() {
+                "all-on" => vec![Effect::TrustAll(true)],
+                "all-off" => vec![Effect::TrustAll(false)],
+                _ => vec![Effect::Trust(Some(id == "on"))],
+            },
             PickerKind::Files => vec![Effect::PreviewFile(id)],
             PickerKind::FileOutline
             | PickerKind::FileLinks
@@ -6035,6 +6040,7 @@ impl Tab {
                 }]
             }
             Command::Trust(set) => vec![Effect::Trust(set)],
+            Command::TrustAll(set) => vec![Effect::TrustAll(set)],
             Command::Name(name) => {
                 let session = self.session.clone().ok_or("没有活动会话")?;
                 vec![Effect::Name { session, name }]

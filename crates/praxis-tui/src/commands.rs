@@ -199,6 +199,7 @@ pub enum Command {
     Permissions,
     /// `/trust [on|off]`: show the trust picker, or set the trust directly.
     Trust(Option<bool>),
+    TrustAll(bool),
     /// `/schedule`
     Schedules,
     /// `/schedule <spec> <prompt>`
@@ -989,7 +990,9 @@ pub fn parse(input: &str) -> Result<Command> {
         "/trust" if arg.is_empty() => Ok(Command::Trust(None)),
         "/trust" if arg == "on" => Ok(Command::Trust(Some(true))),
         "/trust" if arg == "off" => Ok(Command::Trust(Some(false))),
-        "/trust" => Err("用法: /trust [on|off]".into()),
+        "/trust" if arg == "all on" => Ok(Command::TrustAll(true)),
+        "/trust" if arg == "all off" => Ok(Command::TrustAll(false)),
+        "/trust" => Err("用法: /trust [on|off|all on|all off]".into()),
         "/skills" => bare(Command::Query(Query::Skills)),
         "/mcp" => bare(Command::Query(Query::Mcp)),
         "/models" if arg.is_empty() => Ok(Command::Models { refresh: false }),
@@ -1155,6 +1158,7 @@ impl Command {
                 | Command::Plan(_)
                 | Command::Permissions
                 | Command::Trust(_)
+                | Command::TrustAll(_)
                 | Command::OpenFile(_)
                 | Command::PreviewFile(_)
                 | Command::EditFile(_)
@@ -1583,7 +1587,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/workspace",
         "新建或切换到工作区 · [--git] <路径>",
-        "新建、添加并信任工作区，随后在新标签页中打开。\n支持 `/workspace <路径>` 或 `/workspace --git <路径>`（自动执行 `git init`）。",
+        "添加工作区并在新标签页中打开，保留已有的项目信任决定。\n支持 `/workspace <路径>` 或 `/workspace --git <路径>`（自动执行 `git init`）。",
     ),
     (
         "/external",
@@ -1643,7 +1647,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/trust",
         "查看或设置工作区信任",
-        "`/trust` 打开选择框，`/trust on` 信任、`/trust off` 不信任当前项目。\n项目配置（project.toml、mcp.json、钩子、技能）变更后需要重新信任。\n信任只能由本机修改。",
+        "`/trust` 打开选择框，`/trust on` 信任、`/trust off` 不信任当前项目。\n`/trust all on` 信任当前主机已有和新增工作区，`/trust all off` 关闭默认信任。单项决定优先。",
     ),
     ("/skills", "列出技能", "列出发现的技能及其来源。"),
     (
@@ -1948,6 +1952,8 @@ mod tests {
             Command::Query(Query::Goal) => "goal",
             Command::Plan(_) => "plan",
             Command::Permissions => "permissions",
+            Command::TrustAll(true) => "trust all on",
+            Command::TrustAll(false) => "trust all off",
             Command::Trust(None) => "trust",
             Command::Trust(Some(true)) => "trust on",
             Command::Trust(Some(false)) => "trust off",

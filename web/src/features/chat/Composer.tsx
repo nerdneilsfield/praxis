@@ -3204,7 +3204,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       })
                       .then(() => {
                         onRefreshSession();
-                        pushToast("ok", `已切换至 ${currentMode === "plan" ? "Build" : "Plan"} 模式`);
+                        pushToast("ok", `已请求切换至 ${currentMode === "plan" ? "Build" : "Plan"} 模式`);
                       })
                       .catch((err) =>
                         pushToast("error", err instanceof Error ? err.message : String(err)),
@@ -3218,7 +3218,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   }}
                   title="点击切换 Build / Plan 工作模式 (/plan)"
                 >
-                  <span>{currentMode === "plan" ? "Plan" : "Build"}</span>
+                  <span>{currentMode === "plan" ? "Plan" : "Build"}{activeShow?.pending_mode ? " · 待生效" : ""}</span>
                 </button>
               )}
 

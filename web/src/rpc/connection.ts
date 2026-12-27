@@ -369,3 +369,18 @@ export const rpc = {
     return { id: sub.id, unsubscribe: () => sub.unsubscribe() };
   },
 };
+
+/** A toolbar action and a slash command must refresh the same host, including inactive views. */
+export async function setWorkspaceTrust(set: boolean, workspace?: string) {
+  const client = active().queryClient;
+  if (workspace === undefined) {
+    const result = await rpc.call("workspace/trustDefault", { set });
+    client.setQueryData(["trust-default"], result);
+  } else {
+    const result = await rpc.call("workspace/trust", { workspace, set });
+    client.setQueryData(["trust", workspace], result);
+  }
+  for (const key of ["trust", "workspaces", "session-show"]) {
+    void client.invalidateQueries({ queryKey: [key] });
+  }
+}

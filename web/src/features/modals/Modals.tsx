@@ -1223,8 +1223,8 @@ export const Modals: React.FC<{
       overrideScope?: "all" | "project" | "session" | "forum",
     ) => {
       const q = append ? submittedSearchQuery.trim() : searchQuery.trim();
-      if (!q) return;
       const scopeMode = overrideScope ?? searchScope;
+      if (!q && (scopeMode === "forum" || !searchKinds.length)) return;
       if (unavailable(scopeMode)) return;
       const reqId = ++searchReqIdRef.current;
 
@@ -1388,7 +1388,7 @@ export const Modals: React.FC<{
                   <span className="mx-1" style={{ color: "var(--border-strong)" }}>
                     |
                   </span>
-                  {["question", "answer", "report", "error"].map((k) => {
+                  {Object.entries({title:"标题", question:"提问", answer:"回复", report:"报告", tool:"工具调用", error:"错误"}).map(([k,label]) => {
                     const active = searchKinds.includes(k);
                     return (
                       <button
@@ -1407,7 +1407,7 @@ export const Modals: React.FC<{
                           color: active ? "var(--accent)" : "var(--text-secondary)",
                         }}
                       >
-                        {k}
+                        {label}
                       </button>
                     );
                   })}

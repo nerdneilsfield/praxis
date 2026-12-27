@@ -27,6 +27,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { chatMarkdown, downloadMarkdown, readChatMessages } from "../chat/chatMarkdown";
+import { WorkspaceTrustDefault } from "../overview/Permissions";
 import { rpc } from "../../rpc/connection";
 import type { SessionSummary } from "../../rpc/types.generated";
 import {
@@ -614,21 +615,13 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
     try {
       const dir = await localDesktop.pickDirectory();
       if (!dir) return;
-      const trustRes = await rpc.call("workspace/trust", { workspace: dir });
-      if (trustRes.trust !== "trusted") {
-        const msg =
-          trustRes.trust === "changed"
-            ? `工作区配置已变更，是否重新信任该项目目录？\n${dir}`
-            : `是否信任该项目目录以加载项目级配置与工具？\n${dir}`;
-        if (window.confirm(msg)) {
-          await rpc.call("workspace/trust", { workspace: dir, set: true });
-        }
-      }
+      const res = await rpc.call("workspace/create", { path: dir });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["workspaces"] }),
         queryClient.invalidateQueries({ queryKey: ["trust"] }),
       ]);
-      setSelectedWorkspace(dir);
+      setSelectedWorkspace(res.workspace);
+      if (!res.trusted) pushToast("info", "保留此项目原有的不信任设置");
     } catch (err) {
       pushToast("error", `选择目录失败: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -640,23 +633,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
     const formSession = wsFormSessionRef.current;
     setAddWsSubmitting(true);
     try {
-      const res = await (
-        rpc as unknown as {
-          call: (
-            method: "workspace/create",
-            params: { path: string; git_init?: boolean; trust?: boolean },
-          ) => Promise<{
-            workspace: string;
-            created: boolean;
-            git_initialized: boolean;
-            trusted: boolean;
-          }>;
-        }
-      ).call("workspace/create", {
-        path: trimmedPath,
-        git_init: addWsGitInit,
-        trust: true,
-      });
+      const res = await rpc.call("workspace/create", { path: trimmedPath, git_init: addWsGitInit });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["workspaces"] }),
         queryClient.invalidateQueries({ queryKey: ["trust"] }),
@@ -665,6 +642,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
       const summaryParts = [
         res.created ? "已创建工作区目录" : "已添加现有工作区",
         res.git_initialized ? "已初始化 Git 仓库" : null,
+        !res.trusted ? "保留此项目原有的不信任设置" : null,
       ].filter(Boolean);
       pushToast("ok", `${summaryParts.join("，")}：${res.workspace}`);
       if (
@@ -1240,6 +1218,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                   不存在的目录将自动创建
                 </span>
               </div>
+              <WorkspaceTrustDefault />
 
               <div className="space-y-1">
                 <label className="block text-[11px]" style={{ color: "var(--text-secondary)" }}>

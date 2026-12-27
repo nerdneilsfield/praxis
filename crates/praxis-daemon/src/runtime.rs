@@ -981,8 +981,16 @@ impl Kernels {
                                     }
                                     Request::HistorySearch(mut params) => {
                                         let mut resolved = history::resolve_search(&params)?;
-                                        resolved.workspace = history::bot_workspace(&history.state, &history.session)?;
-                                        if hosted && resolved.workspace.is_some() {
+                                        if let Some(path) = &resolved.workspace {
+                                            let path = history.workspace.join(path).canonicalize()?.display().to_string();
+                                            params.scope.workspace = Some(path.clone());
+                                            resolved.workspace = Some(path);
+                                        }
+                                        if hosted && let Some(bound) = history::bot_workspace(&history.state, &history.session)? {
+                                            if resolved.workspace.as_ref().is_some_and(|path| path != &bound) {
+                                                return Err(host::failure("denied", "outside this bot's workspace"));
+                                            }
+                                            resolved.workspace = Some(bound);
                                             if let Some(id) = &resolved.session_id {
                                                 let id = history::resolve_session(&history.state, id)?;
                                                 history::require_workspace(&history.workspace, &history.state, &id)?;

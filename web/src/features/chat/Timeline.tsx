@@ -1,4 +1,5 @@
 import { BotDraftDialog, BotDraftSource } from "./BotDraft";
+import { activityText } from "../../utils/activity";
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -2449,7 +2450,7 @@ const StreamingTurnTail: React.FC<{
       <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
         <Loader2 size={13} className="animate-spin" style={{ color: "var(--accent)" }} />
         <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-          {progress?.phase || "运行中"}
+          {activityText(streamToolStarted && !progress?.command ? "tool_call" : progress?.phase || "运行中")}
         </span>
         {progress?.tool && (
           <span className="mono" style={{ color: "var(--text-secondary)" }}>
@@ -2457,9 +2458,10 @@ const StreamingTurnTail: React.FC<{
           </span>
         )}
         {progress?.command && (
-          <span className="mono min-w-0 max-w-full truncate" style={{ color: "var(--text-muted)" }}>
-            {progress.command.split("\n")[0]}
-          </span>
+          <details className="min-w-0 max-w-full flex-1">
+            <summary className="mono cursor-pointer truncate" title="展开完整命令">{progress.command.trim().split("\n")[0]}</summary>
+            <pre className="mono mt-2 max-h-44 overflow-auto whitespace-pre-wrap break-all">{progress.command}</pre>
+          </details>
         )}
         {progress?.retry && (
           <span

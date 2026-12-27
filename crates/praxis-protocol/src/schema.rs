@@ -486,6 +486,13 @@ pub fn document() -> Value {
         .subschema_for::<types::WorkspaceTrustResult>()
         .to_value();
     add("workspace/trust", p, r);
+    let p = generator
+        .subschema_for::<types::WorkspaceTrustDefaultParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WorkspaceTrustDefaultResult>()
+        .to_value();
+    add("workspace/trustDefault", p, r);
 
     let p = generator
         .subschema_for::<types::WorkspaceCreateParams>()

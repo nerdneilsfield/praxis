@@ -329,6 +329,25 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 
 `fork`、`auto.start`、`refine`、`distill` 与 `revert` 需要 Daemon；在 `exec --foreground` 下调用返回 `denied`，消息说明需要 Daemon。
 
+## 按条件查询历史
+
+给出时间、范围或类型过滤条件即可省略关键词。下面按最近七天查询 Chat 的提问与回复，并保留来源。
+
+```python
+filters = dict(since="7d", kinds=["question", "answer"], include_bots=False)
+page = await praxis.history.search(**filters)
+for hit in page.items:
+    print(hit.at, hit.project, hit.session_id, hit.seq, hit.snippet)
+if page.items:
+    original = await praxis.history.around(page.items[0], before=0, after=0)
+if page.next_before is not None:
+    older = await praxis.history.search(**filters, before=page.next_before)
+```
+
+`workspace` 精确匹配目录，`project` 匹配同项目的工作区。可叠加 `group`、`session`、`until` 或 `query`。默认包含 Bot 对话。`since` 与 `until` 包含指定时间点，纯日期是主机当地零点。精确范围可传带时区的 RFC 3339 时间。使用 `recent` 时沿 `next_before` 翻页至空。
+
+查改名后的会话用 `kinds=["title"]`，查工具名和已执行命令用 `kinds=["tool"]`。默认正文搜索包含提问、回复、报告和错误；有关键词时也会匹配当前会话名。首问产生的展示标题随提问正文检索。工具命令按需查询，避免把执行查询的脚本本身当成对话结果。工具标准输出与模型内部推理不参与全文检索。`history.around` 读取命中点的持久化事件，`history.read` 可顺序读取本会话事件。模型没有输出或系统没有保存的内容无法还原。
+
 ## Bot 跨项目派活
 
 全局 Bot 可以跨项目派活。工作区 Bot 的 `workspaces()` 只返回自己绑定且仍已登记的目录。`sessions()`、`history.search()`、`create_chat()` 和会话间的派活均按实际工作区路径限定。即使已知其他目录的会话 ID，也不能用它读取摘要、查历史或派活。

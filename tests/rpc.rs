@@ -586,6 +586,66 @@ async fn new_chats_and_bots_default_to_auto() -> Result<()> {
 }
 
 #[tokio::test]
+async fn trust_default_applies_to_previous_and_future_workspaces_with_explicit_exceptions()
+-> Result<()> {
+    let root = TempDir::new()?;
+    let gateway = StubGateway::start()?;
+    let (workspace, state, _, _guard) = setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let _: Value = client
+        .request("session/create", json!({"workspace":workspace}))
+        .await?;
+    let read = || client.request::<_, Value>("workspace/trustDefault", json!({}));
+    assert_eq!(read().await?["trust_all"], false);
+    let _: Value = client
+        .request("workspace/trustDefault", json!({"set":true}))
+        .await?;
+    let future = root.path.join("new");
+    let added: Value = client
+        .request("workspace/create", json!({"path":future}))
+        .await?;
+    assert_eq!(added["trusted"], true);
+    let list: Value = client.request("workspace/list", json!({})).await?;
+    for path in [&workspace, &future] {
+        assert!(
+            list["workspaces"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(path.canonicalize()?))
+        );
+    }
+    let _: Value = client
+        .request(
+            "workspace/trust",
+            json!({"workspace":workspace,"set":false}),
+        )
+        .await?;
+    let added: Value = client
+        .request("workspace/create", json!({"path":workspace}))
+        .await?;
+    assert_eq!(added["trusted"], false);
+    let _: Value = client
+        .request("workspace/trustDefault", json!({"set":false}))
+        .await?;
+    assert_eq!(read().await?["trust_all"], false);
+    let status: Value = client
+        .request("workspace/trust", json!({"workspace":future}))
+        .await?;
+    assert_eq!(status["trust"], "unset");
+    let status: Value = client
+        .request("workspace/trust", json!({"workspace":workspace}))
+        .await?;
+    assert_eq!(status["trust"], "untrusted");
+    Ok(())
+}
+
+#[tokio::test]
 async fn bot_manages_registered_workspaces_and_keeps_its_role() -> Result<()> {
     let root = TempDir::new()?;
     let mut gateway = StubGateway::start()?;
@@ -608,6 +668,8 @@ async fn bot_manages_registered_workspaces_and_keeps_its_role() -> Result<()> {
         .request("bot/create", json!({"name":"dispatcher"}))
         .await?;
     let id = bot["session_id"].as_str().unwrap();
+    let shared = state.canonicalize()?.join("bots/shared");
+    assert_eq!(bot["workspace"], json!(shared));
     assert!(
         client
             .request::<_, Value>("bot/create", json!({"name":"dispatcher"}))
@@ -635,6 +697,16 @@ async fn bot_manages_registered_workspaces_and_keeps_its_role() -> Result<()> {
         listed.sessions[0].bot_instructions.as_deref(),
         Some("verify-every-result")
     );
+    assert!(
+        shared.is_dir(),
+        "a name conflict must not remove the shared workspace"
+    );
+    fs::write(shared.join("shared.txt"), "draft")?;
+    let other_bot: Value = client
+        .request("bot/create", json!({"name":"reader"}))
+        .await?;
+    assert_ne!(other_bot["session_id"], bot["session_id"]);
+    assert_eq!(other_bot["workspace"], bot["workspace"]);
     let turn: TurnStartResult = client
         .request(
             "turn/start",
@@ -656,7 +728,12 @@ async fn bot_manages_registered_workspaces_and_keeps_its_role() -> Result<()> {
     let first = gateway.next_request().await?;
     assert!(first.to_string().contains("verify-every-result"));
     let code = format!(
-        r#"paths = await praxis.workspaces()
+        r#"from pathlib import Path
+assert Path('shared.txt').read_text() == 'draft'
+assert not (await praxis.history.search(since='1h', include_bots=False)).items
+assert any(x.snippet == 'coordinate' for x in (await praxis.history.search(since='1h')).items)
+paths = await praxis.workspaces()
+assert str(Path.cwd()) not in paths
 assert {a:?} in paths and {b:?} in paths, paths
 try:
     await praxis.create_chat('/')
@@ -695,6 +772,15 @@ print('bot-directory-ok')"#,
     wait_turn_finished(&mut sub, &turn.turn_id).await?;
     let report = gateway.next_request().await?;
     assert!(report.to_string().contains("worker-completed-task"));
+    gateway.respond(json!([{"type":"function_call","name":"python","call_id":"search","arguments":json!({"code":r#"page = await praxis.history.search(workspace=row.workspace, limit=1)
+assert len(page.items)==1 and page.items[0].session_id == row.id and page.items[0].snippet=='worker-completed-task', page
+assert page.next_before is not None
+older = await praxis.history.search(workspace=row.workspace, before=page.next_before)
+assert [entry.snippet for entry in older.items] == ['task-from-lead'], older
+assert not (await praxis.history.search(until='1h')).items
+print('bot-search-ok')"#}).to_string()}]))?;
+    let output = call_output(&gateway.next_request().await?)?;
+    assert!(output.contains("bot-search-ok"), "{output}");
     gateway.respond(final_answer("verified"))?;
     Ok(())
 }
@@ -771,8 +857,10 @@ assert next(s for s in rows if s.is_bot).bot_scope == 'workspace'
 assert isinstance(await peer.recap(), str)
 assert not (await praxis.history.search('outsidework')).items
 assert (await praxis.history.search('insidework')).items
+assert not (await praxis.history.search(since='1h', include_bots=False)).items
+assert [x.snippet for x in (await praxis.history.search(kinds=['question'])).items] == ['insidework']
 outside = praxis.session({outside:?})
-for action in [lambda: praxis.create_chat({workspace:?}), outside.recap, lambda: outside.send_message('blocked'), lambda: praxis.history.search('outsidework', session=outside), lambda: praxis.history.around(outside, 1)]:
+for action in [lambda: praxis.history.search(session=outside), lambda: praxis.history.search(workspace={workspace:?}), lambda: praxis.create_chat({workspace:?}), outside.recap, lambda: outside.send_message('blocked'), lambda: praxis.history.search('outsidework', session=outside), lambda: praxis.history.around(outside, 1)]:
     try:
         await action()
     except Exception as exc:

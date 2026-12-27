@@ -1,18 +1,6 @@
-use crate::{Result, config::Permissions};
+use crate::Result;
 
 pub use praxis_protocol::values::{ControlOp, ReuseCompact, TurnOp};
-
-impl From<Permissions> for ControlOp {
-    fn from(permissions: Permissions) -> Self {
-        Self::SetPermissions {
-            sandbox: permissions.sandbox,
-            approval: permissions.approval,
-            network: permissions.network,
-            gpu: permissions.gpu,
-            writable_roots: permissions.writable_roots,
-        }
-    }
-}
 
 /// Parse and validate `/auto` budget options shared by CLI and TUI.
 /// `Some(0)` for turns, `"0"`/`"none"`/`"unlimited"` for time, or `Some(0.0)`

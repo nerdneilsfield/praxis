@@ -246,7 +246,8 @@ export const OverviewPanel: React.FC<{
 
   const currentModel = String(show.model ?? "");
   const currentEffort = String(show.effort ?? "medium");
-  const currentMode = String(show.mode ?? "build");
+  const [switching, setSwitching] = useState<string | null>(null);
+  const currentMode = String(switching ?? show.pending_mode ?? show.mode ?? "build");
   const backendProfile = show.backend_profile ? String(show.backend_profile) : null;
   const acpConfig = useMemo(
     () => (isAcp ? parseAcpConfigOptions(show) : null),
@@ -288,6 +289,7 @@ export const OverviewPanel: React.FC<{
 
   const applyControl = async (control: ControlOp) => {
     setBusyOp(true);
+    if (typeof control === "object" && "set_mode" in control) setSwitching(control.set_mode);
     try {
       const res = await rpc.call("control/apply", {
         session_id: sessionId,
@@ -295,11 +297,12 @@ export const OverviewPanel: React.FC<{
         control,
       });
       if (res.report) pushToast("ok", res.report);
-      void refetchShow();
+      await refetchShow();
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
+      setSwitching(null);
       setBusyOp(false);
     }
   };
@@ -711,6 +714,7 @@ export const OverviewPanel: React.FC<{
                   }}
                 >
                   {currentMode === "plan" ? "Plan 模式" : "Build 模式"}
+                  {switching ? " · 切换中" : show.pending_mode ? " · 下次请求生效" : ""}
                 </button>
               </div>
             </div>

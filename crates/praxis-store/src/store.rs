@@ -110,7 +110,7 @@ pub struct Watched {
 /// Serializes SQLite schema creation/migration inside this process.
 static MIGRATE: Mutex<()> = Mutex::new(());
 
-const SCHEMA_VERSION: i64 = 35;
+const SCHEMA_VERSION: i64 = 36;
 const MAX_POOLED_DBS: usize = 16;
 const MAX_IDLE_PER_DB: usize = 8;
 const MAX_MIGRATED_KEYS: usize = 128;
@@ -302,7 +302,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 33] = [
+const MIGRATIONS: [&str; 34] = [
     include_str!("../../../migrations/001.sql"),
     include_str!("../../../migrations/002.sql"),
     include_str!("../../../migrations/003.sql"),
@@ -336,6 +336,7 @@ const MIGRATIONS: [&str; 33] = [
     include_str!("../../../migrations/031.sql"),
     include_str!("../../../migrations/032.sql"),
     include_str!("../../../migrations/033.sql"),
+    include_str!("../../../migrations/034.sql"),
 ];
 
 fn open_configured(db_path: &Path) -> Result<Connection> {
@@ -484,6 +485,8 @@ fn ensure_migrated(db: &mut Connection) -> Result<()> {
             tx.execute_batch(MIGRATIONS[step as usize])?;
             if step == 18 {
                 search::backfill_fts(&tx)?;
+            } else if step == 33 {
+                search::backfill_calls(&tx)?;
             }
             let to_version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
             tx.commit()?;
@@ -668,6 +671,19 @@ pub fn check_bot_target(state: &Path, caller: &str, target: &str) -> Result<()> 
         require_workspace(Path::new(&ws), state, target)?;
     }
     Ok(())
+}
+
+/// Project roots already registered through a session, including archived ones.
+pub fn project_roots(state: &Path) -> Result<Vec<PathBuf>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(state)?;
+    let mut stmt =
+        db.prepare_cached("SELECT DISTINCT project FROM sessions WHERE project IS NOT NULL")?;
+    Ok(stmt
+        .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// The project of the session of that id, if this state directory holds it.

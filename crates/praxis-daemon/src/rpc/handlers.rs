@@ -60,7 +60,8 @@ use super::{
         WorkspaceGitStatusParams, WorkspaceGitStatusResult, WorkspaceListParams,
         WorkspaceListResult, WorkspacePrActionKind, WorkspacePrActionParams,
         WorkspacePrActionResult, WorkspacePrStatusParams, WorkspacePrStatusResult,
-        WorkspaceTrustParams, WorkspaceTrustResult,
+        WorkspaceTrustDefaultParams, WorkspaceTrustDefaultResult, WorkspaceTrustParams,
+        WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -817,28 +818,23 @@ pub(super) fn bot_create(
         }
         path
     } else {
-        let dir = svc.state.join("bots").join(history::new_id());
+        let dir = svc.state.join("bots").join("shared");
         std::fs::create_dir_all(&dir).map_err(|e| map_op_err(OpError::classify(e)))?;
         dir
     };
-    let create = || -> crate::Result<Session> {
-        let config = Config::load_for(
-            Options {
-                state_dir: Some(svc.state.clone()),
-                config: svc.settings.config.clone(),
-                workspace: Some(workspace.clone()),
-                ..Default::default()
-            },
-            Some(CatalogUse::Turn),
-        )?;
+    let config = Config::load_for(
+        Options {
+            state_dir: Some(svc.state.clone()),
+            config: svc.settings.config.clone(),
+            workspace: Some(workspace),
+            ..Default::default()
+        },
+        Some(CatalogUse::Turn),
+    )
+    .map_err(|e| map_op_err(OpError::classify(e)))?;
+    let session =
         Session::create_with_bot(&config, Some((name, params.instructions.trim(), local)))
-    };
-    let session = create().map_err(|e| {
-        if !local {
-            let _ = std::fs::remove_dir(&workspace);
-        }
-        map_op_err(OpError::classify(e))
-    })?;
+            .map_err(|e| map_op_err(OpError::classify(e)))?;
     Ok(native_session_result(&session, Some(name.to_owned()), None))
 }
 
@@ -1455,7 +1451,7 @@ pub(super) fn sessions_list(
     )
     .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
 
-    let live_snapshot: std::collections::HashMap<String, (bool, Option<String>, bool)> = svc
+    let live_snapshot: std::collections::HashMap<_, _> = svc
         .registry
         .lock()
         .unwrap()
@@ -1465,7 +1461,12 @@ pub(super) fn sessions_list(
             let busy = entry.working || entry.undoing;
             let turn_id = entry.active.as_ref().map(|t| t.id.clone());
             let waiting = !entry.decisions.is_empty();
-            (id.clone(), (busy, turn_id, waiting))
+            let activity = if params.origin.is_none() && slot.is_subagent() {
+                entry.activity()
+            } else {
+                None
+            };
+            (id.clone(), (busy, turn_id, waiting, activity))
         })
         .collect();
 
@@ -1484,10 +1485,8 @@ pub(super) fn sessions_list(
     for row in rows {
         let summary = row.summary;
         let brief = row.brief;
-        let (busy, turn_id, waiting) = live_snapshot
-            .get(&summary.id)
-            .cloned()
-            .unwrap_or((false, None, false));
+        let (busy, turn_id, waiting, activity) =
+            live_snapshot.get(&summary.id).cloned().unwrap_or_default();
         // A channel identity does not share the daemon owner's reading position.
         let (first_unread_seq, unread_count) = if params.origin.is_none() {
             brief.unread
@@ -1499,6 +1498,7 @@ pub(super) fn sessions_list(
             .flatten()
             .map(|(reason, category)| GoalBlockInfo { reason, category });
         sessions.push(SessionSummary {
+            activity,
             bot_scope: row.bot_instructions.as_ref().map(|_| {
                 if row.workspace_bot {
                     super::types::BotScope::Workspace
@@ -1606,6 +1606,7 @@ pub(super) fn session_show(
     params: SessionIdParams,
 ) -> std::result::Result<Value, ErrorObjectOwned> {
     let session = open_read_only(svc, &params)?;
+    let pending_mode = daemon::pending_mode(svc, &params.session_id);
     let access = match params.origin.as_ref() {
         Some(origin) => crate::host::Access::Bridge {
             control: check_origin(svc, Some(origin), Permission::Control, None).is_ok(),
@@ -1615,6 +1616,9 @@ pub(super) fn session_show(
     let mut value = session
         .show_for(access)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    if let Some(mode) = pending_mode {
+        value["pending_mode"] = json!(mode.as_str());
+    }
     if value["backend"] == "acp" {
         if let Some(commands) = daemon::acp_commands(svc, &params.session_id) {
             value["acp_commands"] = json!(commands);
@@ -1759,8 +1763,18 @@ pub(super) fn session_search(
     params: super::types::SessionSearchParams,
 ) -> std::result::Result<super::types::SessionSearchResult, ErrorObjectOwned> {
     let origin = params.origin.as_ref();
-    let resolved = history::resolve_search(&params)
+    let mut resolved = history::resolve_search(&params)
         .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+    if let Some(path) = &resolved.workspace {
+        let path = expand_path(path);
+        check_origin(svc, origin, Permission::Read, Some(&path))?;
+        resolved.workspace = Some(
+            path.canonicalize()
+                .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?
+                .display()
+                .to_string(),
+        );
+    }
     let project = resolved.project.as_deref().map(expand_path);
     check_origin(svc, origin, Permission::Read, project.as_deref())?;
     if let Some(id) = &resolved.session_id {
@@ -2188,6 +2202,30 @@ pub(super) fn workspace_list(
     })
 }
 
+pub(super) fn workspace_trust_default(
+    svc: &Service,
+    params: WorkspaceTrustDefaultParams,
+) -> std::result::Result<WorkspaceTrustDefaultResult, ErrorObjectOwned> {
+    let read = || {
+        ProjectTrust::policy(&svc.state).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+    };
+    let policy = read()?;
+    if let Some(allow) = params.set
+        && allow != policy.trust_all
+    {
+        ProjectTrust::set_default(&svc.state, allow)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        let current = read()?;
+        daemon::refresh_default_trust(svc, &policy, &current);
+        return Ok(WorkspaceTrustDefaultResult {
+            trust_all: current.trust_all,
+        });
+    }
+    Ok(WorkspaceTrustDefaultResult {
+        trust_all: policy.trust_all,
+    })
+}
+
 pub(super) fn workspace_trust(
     svc: &Service,
     params: WorkspaceTrustParams,
@@ -2302,28 +2340,20 @@ pub(super) fn workspace_create(
         }
     }
 
-    let mut trusted = false;
-    if params.trust.unwrap_or(true) {
-        let options = build_options(
-            svc,
-            params.origin.as_ref(),
-            Some(canonical.clone()),
-            None,
-            None,
-            None,
-            None,
-        )?;
-        let trust = ProjectTrust::from_options(&options)
-            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let trust = ProjectTrust::resolve(canonical.clone(), svc.state.clone())
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let trusted = if let Some(set) = trust.status.on_add(params.trust) {
         trust
-            .record(true)
+            .record(set)
             .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
         crate::daemon::refresh_sessions_for_project_root(svc, &trust.root);
-        if canonical != trust.root {
-            crate::daemon::record_custom_workspace(&svc.state, &canonical)
-                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-        }
-        trusted = true;
+        set
+    } else {
+        trust.status.is_trusted()
+    };
+    if trusted {
+        crate::daemon::record_custom_workspace(&svc.state, &canonical)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     }
 
     Ok(WorkspaceCreateResult {

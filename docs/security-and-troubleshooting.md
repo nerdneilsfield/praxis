@@ -22,7 +22,7 @@ Praxis 将访问路径清晰划分为四类安全边界，不把远程渠道、�
 
 飞书与 Telegram 等独立 Bridge 进程通过 `[[remote]]` 声明允许接入的 `(channel, user)` 与权限集合（`read`、`message`、`control`、`decide`），并受以下硬边界约束：
 
-- **项目信任边界**：Bridge 只能访问本机经 `praxis trust allow` 信任且目录仍存在的项目（记录于 `<state_dir>/trust.toml`）。未信任或不存在的路径统一返回不含路径信息的 `denied`。
+- **项目信任边界**：Bridge 只能访问本机[已信任且已登记](workspace.md#项目信任)、目录仍存在的项目（记录于 `<state_dir>/trust.toml`）。未信任或不存在的路径统一返回不含路径信息的 `denied`。
 - **方法级拦截**：`Principal::Bridge` 在 RPC 入口即拒绝全部 `bot/*`、`agent/*`、`relay/manage` 与宿主内部协作方法，并拒绝 `daemon/stop`、`daemon/logs`、`workspace/fileWrite`、`workspace/gitAction`、`session/markRead`、`session/askUser`、`session/export`、`session/import*`、`schedule/runs`、`jobs/start` 与 `terminal/*`。
 - **禁止静默升权**：Bridge 调用 `decision/answer` 时不能设置 `remember = true`（只能逐次批准，不能写入本会话长期免审）；带 `origin` 的请求禁止传入 `config`、`base_url`、`env` 或 `state_dir_cli` 覆盖 Daemon 配置。
 

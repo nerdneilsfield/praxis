@@ -2,7 +2,9 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Activity,
-  Blocks,
+  Command,
+  QrCode,
+  ChevronRight,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -13,7 +15,7 @@ import {
   FileDiff,
   HelpCircle,
   LayoutGrid,
-  ListTree,
+  Palette,
   LogOut,
   MessageSquare,
   MessageSquareText,
@@ -139,134 +141,6 @@ export function usePopoverAnchor(
   return pos;
 }
 
-export interface HeaderToolsMenuProps {
-  pinnedAppsCount: number;
-  onOpenPrompts: () => void;
-  onOpenArena: () => void;
-  onOpenPinnedApps: () => void;
-  onOpenAutomations: () => void;
-}
-
-export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
-  pinnedAppsCount,
-  onOpenPrompts,
-  onOpenArena,
-  onOpenPinnedApps,
-  onOpenAutomations,
-}) => {
-  const [open, setOpen] = useState(false);
-  useSuspendNativeBrowser(open);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const panelRef = useRef<HTMLDivElement | null>(null);
-
-  const portalStyle = usePopoverAnchor(open, triggerRef, panelRef, 248, () => setOpen(false));
-
-  return (
-    <>
-      <button
-        ref={triggerRef}
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-xs hover:bg-[var(--bg-hover)]"
-        style={{
-          background: open ? "var(--accent-soft)" : "transparent",
-          color: open ? "var(--accent)" : "var(--text-secondary)",
-        }}
-        title="工作流工具：Prompt Apps / Arena / 微应用 / 定时与自动化"
-        aria-label="工具菜单"
-        aria-expanded={open}
-      >
-        <Blocks size={16} />
-      </button>
-
-      {open &&
-        portalStyle &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <div
-            ref={panelRef}
-            className="praxis-animate-in z-50 rounded-xl border p-1.5 text-xs"
-            style={{
-              ...portalStyle,
-              background: "var(--bg-surface)",
-              borderColor: "var(--border-strong)",
-              boxShadow: "var(--shadow-popover)",
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setOpen(false);
-                onOpenPrompts();
-              }}
-              className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-              style={{ color: "var(--text-primary)" }}
-            >
-              <span className="flex items-center gap-2 font-medium">
-                <Blocks size={13} style={{ color: "var(--accent)" }} />
-                <span>Prompt Apps 模板</span>
-              </span>
-              <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
-                /prompts
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setOpen(false);
-                onOpenArena();
-              }}
-              className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-              style={{ color: "var(--text-primary)" }}
-            >
-              <span className="flex items-center gap-2 font-medium">
-                <Columns2 size={13} style={{ color: "var(--signal)" }} />
-                <span>Arena 双模型对比</span>
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setOpen(false);
-                onOpenPinnedApps();
-              }}
-              className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-              style={{ color: "var(--text-primary)" }}
-            >
-              <span className="flex items-center gap-2 font-medium">
-                <Sparkles size={13} style={{ color: "var(--accent)" }} />
-                <span>微应用中心</span>
-              </span>
-              {pinnedAppsCount > 0 && (
-                <span
-                  className="mono tabular rounded-full px-1.5 text-[10px] font-semibold leading-4"
-                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                >
-                  {pinnedAppsCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setOpen(false);
-                onOpenAutomations();
-              }}
-              className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-              style={{ color: "var(--text-primary)" }}
-            >
-              <span className="flex items-center gap-2 font-medium">
-                <Clock size={13} style={{ color: "var(--signal)" }} />
-                <span>定时与自动化 (Automations)</span>
-              </span>
-            </button>
-          </div>,
-          document.body,
-        )}
-    </>
-  );
-};
-
 export interface DesktopStageNavProps {
   viewMode: ViewMode;
   hasActiveTerminalTab: boolean;
@@ -317,11 +191,182 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
   );
 };
 
-export interface HeaderOverflowMenuProps {
+function AppearanceOptions() {
+  const palette = useAppStore((s) => s.palette);
+  const theme = useAppStore((s) => s.theme);
+  const density = useAppStore((s) => s.density);
+  const fontScale = useAppStore((s) => s.fontScale);
+  const chatWide = useAppStore((s) => s.chatWide);
+  const setPalette = useAppStore((s) => s.setPalette);
+  const toggleTheme = useAppStore((s) => s.toggleTheme);
+  const setDensity = useAppStore((s) => s.setDensity);
+  const setFontScale = useAppStore((s) => s.setFontScale);
+  const setChatWide = useAppStore((s) => s.setChatWide);
+
+  return (
+      <div
+        className="space-y-2"
+        style={{ borderColor: "var(--border-subtle)" }}
+      >
+        <div className="mb-1.5 flex items-center justify-between">
+          <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+            界面主题
+          </span>
+          <button
+            type="button"
+            onClick={toggleTheme}
+            className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+            style={{
+              borderColor: "var(--border-default)",
+              color: "var(--text-secondary)",
+            }}
+            title="快速切换明暗"
+          >
+            {theme === "dark" ? <Sun size={11} /> : <Moon size={11} />}
+            <span>{theme === "dark" ? "切至浅色" : "切至深色"}</span>
+          </button>
+        </div>
+        <div className="grid grid-cols-3 gap-1.5">
+          {JAPANESE_PALETTES.map((p) => {
+            const active = p.id === palette;
+            const shortName = p.name.split(" · ")[0];
+            return (
+              <button
+                key={p.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setPalette(p.id)}
+                title={`${p.name} — ${p.desc}`}
+                className="flex flex-col items-start rounded-md border p-1.5 text-left hover:bg-[var(--bg-hover)]"
+                style={{
+                  borderColor: active ? "var(--signal)" : "var(--border-subtle)",
+                  background: active ? "var(--signal-soft)" : "var(--bg-canvas)",
+                }}
+              >
+                <div className="flex w-full items-center justify-between gap-1">
+                  <span
+                    className="truncate text-[11px] font-medium"
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {shortName}
+                  </span>
+                  {active && <Check size={11} style={{ color: "var(--signal)" }} />}
+                </div>
+                <div className="mt-1 flex w-full items-center gap-0.5">
+                  {p.swatches.map((hex, i) => (
+                    <span
+                      key={i}
+                      className="inline-block h-2 flex-1 rounded-sm border"
+                      style={{ background: hex, borderColor: "var(--border-default)" }}
+                    />
+                  ))}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="mt-2 grid grid-cols-2 gap-2">
+          <div>
+            <div className="mb-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
+              排版密度
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {(
+                [
+                  ["compact", "紧凑"],
+                  ["comfortable", "标准"],
+                  ["spacious", "舒展"],
+                ] as Array<[DensityMode, string]>
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setDensity(id)}
+                  className="rounded border py-0.5 text-[10px]"
+                  style={{
+                    borderColor: density === id ? "var(--accent)" : "var(--border-subtle)",
+                    background: density === id ? "var(--accent-soft)" : "transparent",
+                    color: density === id ? "var(--accent)" : "var(--text-secondary)",
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div>
+            <div className="mb-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
+              阅读字号
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {(
+                [
+                  ["sm", "小"],
+                  ["md", "中"],
+                  ["lg", "大"],
+                ] as Array<[FontScale, string]>
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setFontScale(id)}
+                  className="rounded border py-0.5 text-[10px]"
+                  style={{
+                    borderColor: fontScale === id ? "var(--accent)" : "var(--border-subtle)",
+                    background: fontScale === id ? "var(--accent-soft)" : "transparent",
+                    color: fontScale === id ? "var(--accent)" : "var(--text-secondary)",
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-2">
+          <div className="mb-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
+            对话栏宽度
+          </div>
+          <div className="grid grid-cols-2 gap-1">
+            {(
+              [
+                [false, "标准宽度"],
+                [true, "宽体模式"],
+              ] as Array<[boolean, string]>
+            ).map(([wideVal, label]) => (
+              <button
+                key={String(wideVal)}
+                type="button"
+                onClick={() => setChatWide(wideVal)}
+                className="rounded border py-0.5 text-[10px]"
+                style={{
+                  borderColor: chatWide === wideVal ? "var(--accent)" : "var(--border-subtle)",
+                  background: chatWide === wideVal ? "var(--accent-soft)" : "transparent",
+                  color: chatWide === wideVal ? "var(--accent)" : "var(--text-secondary)",
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+  );
+}
+
+interface WorkbenchMenuProps {
+  onCommand: () => void;
+  onPair: () => void;
+  onTerminal: () => void;
+  onOpenPrompts: () => void;
+  onOpenArena: () => void;
+  onOpenPinnedApps: () => void;
+  onOpenAutomations: () => void;
+  pinnedAppsCount: number;
   connectionState: ConnectionState;
   connColor: string;
-  activeSessionId: string | null;
-  onOpenOutline: () => void;
   onOpenAuth: () => void;
   onOpenStatus: () => void;
   onOpenHelp: () => void;
@@ -347,11 +392,10 @@ function connectionLabel(state: ConnectionState): string {
   }
 }
 
-export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
+export const WorkbenchMenu: React.FC<WorkbenchMenuProps> = ({
+  onCommand, onPair, onTerminal, onOpenPrompts, onOpenArena, onOpenPinnedApps, onOpenAutomations, pinnedAppsCount,
   connectionState,
   connColor,
-  activeSessionId,
-  onOpenOutline,
   onOpenAuth,
   onOpenStatus,
   onOpenHelp,
@@ -359,28 +403,18 @@ export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
 }) => {
   const detailConfig = useAppStore((s) => s.detailConfig);
   const setDetailPreset = useAppStore((s) => s.setDetailPreset);
-  const palette = useAppStore((s) => s.palette);
-  const theme = useAppStore((s) => s.theme);
-  const density = useAppStore((s) => s.density);
-  const fontScale = useAppStore((s) => s.fontScale);
-  const chatWide = useAppStore((s) => s.chatWide);
-  const setPalette = useAppStore((s) => s.setPalette);
-  const toggleTheme = useAppStore((s) => s.toggleTheme);
-  const setDensity = useAppStore((s) => s.setDensity);
-  const setFontScale = useAppStore((s) => s.setFontScale);
-  const setChatWide = useAppStore((s) => s.setChatWide);
-
   const [open, setOpen] = useState(false);
   useSuspendNativeBrowser(open);
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const [appearance, setAppearance] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!open) setConfirmLogout(false);
+    if (!open) { setConfirmLogout(false); setAppearance(false); }
   }, [open]);
 
-  const portalStyle = usePopoverAnchor(open, triggerRef, panelRef, 312, () => setOpen(false));
+  const portalStyle = usePopoverAnchor(open, triggerRef, panelRef, 320, () => setOpen(false), "left");
 
   const connText = connectionLabel(connectionState);
   const presetHint =
@@ -400,11 +434,11 @@ export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
         style={{
           color: open ? "var(--signal)" : "var(--text-secondary)",
         }}
-        title="工具、显示与设置"
-        aria-label="工具与设置"
+        title="工作台菜单"
+        aria-label="工作台菜单"
         aria-expanded={open}
       >
-        <Settings size={15} />
+        <Settings size={16} /><span>工作台菜单</span>
       </button>
 
       {open &&
@@ -413,7 +447,8 @@ export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
         createPortal(
           <div
             ref={panelRef}
-            className="praxis-animate-in z-50 max-h-[calc(100dvh-64px)] overflow-y-auto overscroll-contain rounded-xl border p-3 text-xs"
+            role="dialog" aria-label="工作台菜单"
+            className="workbench-popover praxis-animate-in z-50 max-h-[calc(100dvh-64px)] overflow-y-auto overscroll-contain rounded-xl border p-3 text-xs"
             style={{
               ...portalStyle,
               background: "var(--bg-surface)",
@@ -421,7 +456,11 @@ export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
               boxShadow: "var(--shadow-popover)",
             }}
           >
-            {/* 1. 显示粒度 */}
+            {appearance ? <>
+              <button type="button" className="menu-row" onClick={() => setAppearance(false)}><ChevronLeft size={15}/>返回工作台菜单</button>
+              <AppearanceOptions />
+              <div className="my-3 border-t border-[var(--border-subtle)]"/>
+
             <div>
               <div className="mb-1.5 flex items-center justify-between">
                 <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
@@ -459,180 +498,21 @@ export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
               </div>
             </div>
 
-            {/* 2. 界面主题 */}
-            <div
-              className="mt-3 border-t pt-2.5"
-              style={{ borderColor: "var(--border-subtle)" }}
-            >
-              <div className="mb-1.5 flex items-center justify-between">
-                <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
-                  界面主题
-                </span>
-                <button
-                  type="button"
-                  onClick={toggleTheme}
-                  className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                  style={{
-                    borderColor: "var(--border-default)",
-                    color: "var(--text-secondary)",
-                  }}
-                  title="快速切换明暗"
-                >
-                  {theme === "dark" ? <Sun size={11} /> : <Moon size={11} />}
-                  <span>{theme === "dark" ? "切至浅色" : "切至深色"}</span>
-                </button>
-              </div>
-              <div className="grid grid-cols-3 gap-1.5">
-                {JAPANESE_PALETTES.map((p) => {
-                  const active = p.id === palette;
-                  const shortName = p.name.split(" · ")[0];
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => setPalette(p.id)}
-                      title={`${p.name} — ${p.desc}`}
-                      className="flex flex-col items-start rounded-md border p-1.5 text-left hover:bg-[var(--bg-hover)]"
-                      style={{
-                        borderColor: active ? "var(--signal)" : "var(--border-subtle)",
-                        background: active ? "var(--signal-soft)" : "var(--bg-canvas)",
-                      }}
-                    >
-                      <div className="flex w-full items-center justify-between gap-1">
-                        <span
-                          className="truncate text-[11px] font-medium"
-                          style={{ color: "var(--text-primary)" }}
-                        >
-                          {shortName}
-                        </span>
-                        {active && <Check size={11} style={{ color: "var(--signal)" }} />}
-                      </div>
-                      <div className="mt-1 flex w-full items-center gap-0.5">
-                        {p.swatches.map((hex, i) => (
-                          <span
-                            key={i}
-                            className="inline-block h-2 flex-1 rounded-sm border"
-                            style={{ background: hex, borderColor: "var(--border-default)" }}
-                          />
-                        ))}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="mt-2 grid grid-cols-2 gap-2">
-                <div>
-                  <div className="mb-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
-                    排版密度
-                  </div>
-                  <div className="grid grid-cols-3 gap-1">
-                    {(
-                      [
-                        ["compact", "紧凑"],
-                        ["comfortable", "标准"],
-                        ["spacious", "舒展"],
-                      ] as Array<[DensityMode, string]>
-                    ).map(([id, label]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        onClick={() => setDensity(id)}
-                        className="rounded border py-0.5 text-[10px]"
-                        style={{
-                          borderColor: density === id ? "var(--accent)" : "var(--border-subtle)",
-                          background: density === id ? "var(--accent-soft)" : "transparent",
-                          color: density === id ? "var(--accent)" : "var(--text-secondary)",
-                        }}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div>
-                  <div className="mb-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
-                    阅读字号
-                  </div>
-                  <div className="grid grid-cols-3 gap-1">
-                    {(
-                      [
-                        ["sm", "小"],
-                        ["md", "中"],
-                        ["lg", "大"],
-                      ] as Array<[FontScale, string]>
-                    ).map(([id, label]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        onClick={() => setFontScale(id)}
-                        className="rounded border py-0.5 text-[10px]"
-                        style={{
-                          borderColor: fontScale === id ? "var(--accent)" : "var(--border-subtle)",
-                          background: fontScale === id ? "var(--accent-soft)" : "transparent",
-                          color: fontScale === id ? "var(--accent)" : "var(--text-secondary)",
-                        }}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              <div className="mt-2">
-                <div className="mb-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
-                  对话栏宽度
-                </div>
-                <div className="grid grid-cols-2 gap-1">
-                  {(
-                    [
-                      [false, "标准宽度"],
-                      [true, "宽体模式"],
-                    ] as Array<[boolean, string]>
-                  ).map(([wideVal, label]) => (
-                    <button
-                      key={String(wideVal)}
-                      type="button"
-                      onClick={() => setChatWide(wideVal)}
-                      className="rounded border py-0.5 text-[10px]"
-                      style={{
-                        borderColor: chatWide === wideVal ? "var(--accent)" : "var(--border-subtle)",
-                        background: chatWide === wideVal ? "var(--accent-soft)" : "transparent",
-                        color: chatWide === wideVal ? "var(--accent)" : "var(--text-secondary)",
-                      }}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            {/* 3. 快捷入口列表 */}
-            <div
-              className="mt-3 space-y-0.5 border-t pt-2"
-              style={{ borderColor: "var(--border-subtle)" }}
-            >
-              {activeSessionId && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpen(false);
-                    onOpenOutline();
-                  }}
-                  className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-                  style={{ color: "var(--text-primary)" }}
-                >
-                  <span className="flex items-center gap-2">
-                    <ListTree size={13} style={{ color: "var(--text-secondary)" }} />
-                    <span>回复大纲</span>
-                  </span>
-                  <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
-                    /outline
-                  </span>
-                </button>
-              )}
+            </> : <>
+              <button className="menu-row" onClick={() => {setOpen(false);onCommand()}}><Command size={15} />命令面板<kbd>⌘ / Ctrl K</kbd></button>
+              <button className="menu-row" onClick={() => setAppearance(true)}><Palette size={15} />配色与外观<ChevronRight size={15} className="ml-auto" /></button>
+              <h3>项目工具</h3>
+              {[
+                {icon: Terminal, label:"新建终端标签", run:onTerminal},
+                {icon: MessageSquareText, label:"提示词库", run:onOpenPrompts},
+                {icon: Columns2, label:"Arena 双模型对比", run:onOpenArena},
+                {icon: Sparkles, label:"微应用中心", run:onOpenPinnedApps, count:pinnedAppsCount},
+                {icon: Clock, label:"自动化任务", run:onOpenAutomations},
+              ].map(({icon: Icon, label, run, count}) => <button type="button" className="menu-row" key={label}
+                onClick={() => { setOpen(false);run() }}><Icon size={15}/>{label}{!!count && <span className="ml-auto">{count}</span>}</button>)}
+              <h3>连接与系统</h3>
+              <button className="menu-row" onClick={() => {setOpen(false);onPair()}}><QrCode size={15}/>配对设备</button>
+              <div>
               <button
                 type="button"
                 onClick={() => {
@@ -713,6 +593,7 @@ export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
                 </button>
               )}
             </div>
+            </>}
           </div>,
           document.body,
         )}

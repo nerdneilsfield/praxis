@@ -2342,6 +2342,16 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
         streamText = "";
         streamReasoning = "";
         streamToolStarted = false;
+      } else if (event.kind === "execution_started") {
+        streamToolStarted = false;
+        progress = {
+          turn_id: event.turn_id ?? turnId ?? "", phase: "executing", started_at: Date.now(),
+          calls: (progress?.calls ?? 0) + 1, text: turnText, reasoning: turnReasoning,
+          tool: String(payload.tool ?? payload.language ?? ""), command: String(payload.command ?? ""),
+          execution_id: String(payload.execution_id ?? ""),
+        };
+      } else if (event.kind === "execution_finished" && progress?.execution_id === payload.execution_id) {
+        progress = null;
       } else if (event.kind === "model_retry") {
         if (payload.rollback === true) {
           streamToolStarted = false;

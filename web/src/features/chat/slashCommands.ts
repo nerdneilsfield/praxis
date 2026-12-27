@@ -1,4 +1,4 @@
-import { rpc } from "../../rpc/connection";
+import { rpc, setWorkspaceTrust } from "../../rpc/connection";
 import { newClientMsgId } from "../../rpc/client";
 import type { ControlOp, ImageInput } from "../../rpc/types.generated";
 import { JAPANESE_PALETTES, useAppStore, type JapanesePaletteId } from "../../stores/app";
@@ -34,7 +34,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "/watches", usage: "/watches", desc: "查看或管理会话持久回调 (watches)", group: "session" },
   { name: "/todo", usage: "/todo", desc: "打开右侧待办清单", group: "session" },
   { name: "/worktree", usage: "/worktree", desc: "查看或管理会话 Git Worktree", group: "session" },
-  { name: "/trust", usage: "/trust [on|off]", desc: "查看或切换当前工作区信任状态", group: "system" },
+  { name: "/trust", usage: "/trust [on|off|all on|all off]", desc: "查看或切换项目、主机默认信任", group: "system" },
   { name: "/status", usage: "/status", desc: "查看 Daemon、Bridge 与运行概览", group: "system" },
   { name: "/doctor", usage: "/doctor", desc: "运行环境与配置诊断", group: "system" },
   { name: "/config", usage: "/config", desc: "查看生效配置 (config/show)", group: "system" },
@@ -550,8 +550,13 @@ export async function executeSlashOrBang(
       return true;
     }
     case "/trust": {
-      if (arg === "on" || arg === "off") {
-        await rpc.call("workspace/trust", { workspace: ctx.workspace, set: arg === "on" });
+      if (arg === "all" || arg === "all on" || arg === "all off") {
+        const enabled = arg === "all" ? (await rpc.call("workspace/trustDefault", {})).trust_all : arg === "all on";
+        if (arg !== "all") await setWorkspaceTrust(enabled);
+        store.pushToast("ok", `主机默认信任已${enabled ? "开启" : "关闭"}，单项设置优先`);
+        ctx.onRefreshSession();
+      } else if (arg === "on" || arg === "off") {
+        await setWorkspaceTrust(arg === "on", ctx.workspace);
         store.pushToast("ok", arg === "on" ? "已信任工作区" : "已取消工作区信任");
         ctx.onRefreshSession();
       } else if (ctx.onOpenPermissions) {

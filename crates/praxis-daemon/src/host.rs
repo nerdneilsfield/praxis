@@ -223,7 +223,11 @@ pub(crate) fn capabilities(
         ),
         entry("agent.reuse", "help(praxis.reuse)", daemon),
         entry("models", "await praxis.models()", None),
-        entry("history.search", "await praxis.history.search(query)", None),
+        entry(
+            "history.search",
+            "await praxis.history.search(since='7d', kinds=['answer'], include_bots=False) or help(praxis.history.search)",
+            None
+        ),
         entry(
             "history.around",
             "await praxis.history.around(session, seq)",
@@ -1158,6 +1162,36 @@ pub enum Output {
         all: bool,
     },
 }
+#[derive(clap::Args)]
+pub struct HistorySearchArgs {
+    #[arg(default_value = "")]
+    query: String,
+    #[arg(long)]
+    workspace: Option<String>,
+    #[arg(long)]
+    exclude_bots: bool,
+    #[arg(long)]
+    session: Option<String>,
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long)]
+    group: Option<String>,
+    #[arg(short = 'k', long)]
+    kind: Vec<String>,
+    #[arg(short = 'v', long)]
+    exclude: Vec<String>,
+    #[arg(long)]
+    since: Option<String>,
+    #[arg(long)]
+    until: Option<String>,
+    #[arg(long)]
+    sort: Option<String>,
+    #[arg(long)]
+    before: Option<i64>,
+    #[arg(short = 'n', long)]
+    limit: Option<i64>,
+}
+
 #[derive(Subcommand)]
 pub enum History {
     Read {
@@ -1167,29 +1201,7 @@ pub enum History {
         limit: i64,
     },
     /// Search committed session events (questions, answers, reports, errors)
-    Search {
-        query: String,
-        #[arg(long)]
-        session: Option<String>,
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long)]
-        group: Option<String>,
-        #[arg(short = 'k', long)]
-        kind: Vec<String>,
-        #[arg(short = 'v', long)]
-        exclude: Vec<String>,
-        #[arg(long)]
-        since: Option<String>,
-        #[arg(long)]
-        until: Option<String>,
-        #[arg(long)]
-        sort: Option<String>,
-        #[arg(long)]
-        before: Option<i64>,
-        #[arg(short = 'n', long)]
-        limit: Option<i64>,
-    },
+    Search(Box<HistorySearchArgs>),
     /// Read events surrounding a sequence number
     Around {
         seq: i64,
@@ -1791,19 +1803,22 @@ fn to_request(action: Action) -> Result<Request> {
             after,
             limit: (limit >= 0).then_some(limit),
         },
-        Action::History(History::Search {
-            query,
-            session,
-            project,
-            group,
-            kind,
-            exclude,
-            since,
-            until,
-            sort,
-            before,
-            limit,
-        }) => {
+        Action::History(History::Search(args)) => {
+            let HistorySearchArgs {
+                query,
+                workspace,
+                exclude_bots,
+                session,
+                project,
+                group,
+                kind,
+                exclude,
+                since,
+                until,
+                sort,
+                before,
+                limit,
+            } = *args;
             let sort = match sort.as_deref() {
                 None => None,
                 Some("recent") => Some(crate::rpc::types::SearchSort::Recent),
@@ -1817,6 +1832,8 @@ fn to_request(action: Action) -> Result<Request> {
             Request::HistorySearch(crate::rpc::types::SessionSearchParams {
                 query,
                 scope: crate::rpc::types::SearchScope {
+                    workspace,
+                    include_bots: exclude_bots.then_some(false),
                     session_id: session,
                     project,
                     group,

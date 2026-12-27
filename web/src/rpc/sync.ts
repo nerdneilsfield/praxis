@@ -678,6 +678,16 @@ export class SessionSyncManager {
       };
       if (ev.seq <= (store.sessions[sessionId]?.lastSeq ?? 0)) return;
       store.applySessionEvent(sessionId, ev);
+      if (ev.kind === "mode_changed") {
+        const mode = (ev.payload as { mode?: string }).mode;
+        if (mode === "plan" || mode === "build") {
+          const key = ["session-show", sessionId];
+          void this.queryClient.cancelQueries({ queryKey: key, exact: true });
+          this.queryClient.setQueryData<Record<string, unknown>>(key, show => show && ({
+            ...show, mode, pending_mode: show.pending_mode === mode ? undefined : show.pending_mode,
+          }));
+        }
+      }
       if (ev.kind === "acp_commands_updated") {
         const { commands } = ev.payload as { commands: unknown[] };
         this.queryClient.setQueryData<Record<string, unknown>>(["session-show", sessionId],

@@ -1745,168 +1745,7 @@ impl Default for Sandbox {
 
 pub use praxis_protocol::values::{Approval, SandboxMode};
 
-/// A sandbox mode with its approval and optional session capability grants:
-/// what a session can override. The four presets of `/permissions` are the pairs
-/// users pick from.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
-pub struct Permissions {
-    #[serde(rename = "mode")]
-    pub sandbox: SandboxMode,
-    pub approval: Approval,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub network: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gpu: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub writable_roots: Option<Vec<PathBuf>>,
-}
-
-impl Permissions {
-    pub const PRESETS: [(&'static str, Self); 4] = [
-        (
-            "read-only",
-            Self {
-                sandbox: SandboxMode::ReadOnly,
-                approval: Approval::OnRequest,
-                network: None,
-                gpu: None,
-                writable_roots: None,
-            },
-        ),
-        (
-            "low",
-            Self {
-                sandbox: SandboxMode::WorkspaceWrite,
-                approval: Approval::OnRequest,
-                network: None,
-                gpu: None,
-                writable_roots: None,
-            },
-        ),
-        (
-            "auto",
-            Self {
-                sandbox: SandboxMode::WorkspaceWrite,
-                approval: Approval::Auto,
-                network: None,
-                gpu: None,
-                writable_roots: None,
-            },
-        ),
-        (
-            "full-access",
-            Self {
-                sandbox: SandboxMode::Off,
-                approval: Approval::OnRequest,
-                network: None,
-                gpu: None,
-                writable_roots: None,
-            },
-        ),
-    ];
-
-    /// The preset name, `read-only`, `low`, `auto` or `full-access`.
-    /// With the sandbox off or read-only the approval does not matter: plan
-    /// mode forces read-only with `never`, and that still reads as read-only.
-    pub fn preset(&self) -> Option<&'static str> {
-        Self::PRESETS
-            .iter()
-            .find(|(_, preset)| {
-                preset.sandbox == self.sandbox
-                    && (matches!(self.sandbox, SandboxMode::Off | SandboxMode::ReadOnly)
-                        || preset.approval == self.approval)
-            })
-            .map(|(name, _)| *name)
-    }
-
-    pub fn parse(raw: &str) -> Result<Self> {
-        Self::PRESETS
-            .iter()
-            .find(|(name, _)| *name == raw)
-            .map(|(_, preset)| preset.clone())
-            .ok_or_else(|| {
-                format!("invalid permissions {raw:?}; expected read-only, low, auto or full-access")
-                    .into()
-            })
-    }
-
-    pub fn resolve(plan_read_only: bool, session: Option<&Self>, configured: &Self) -> Self {
-        let network = session.and_then(|s| s.network).or(configured.network);
-        let gpu = session.and_then(|s| s.gpu).or(configured.gpu);
-        if plan_read_only {
-            return Self {
-                sandbox: SandboxMode::ReadOnly,
-                approval: Approval::Never,
-                network,
-                gpu,
-                writable_roots: Some(Vec::new()),
-            };
-        }
-        match session {
-            Some(over) => Self {
-                sandbox: over.sandbox,
-                approval: over.approval,
-                network,
-                gpu,
-                writable_roots: over
-                    .writable_roots
-                    .clone()
-                    .or_else(|| configured.writable_roots.clone()),
-            },
-            None => configured.clone(),
-        }
-    }
-
-    pub fn normalize(&mut self) -> Result<()> {
-        let Some(roots) = &mut self.writable_roots else {
-            return Ok(());
-        };
-        let mut deduped = Vec::with_capacity(roots.len());
-        for root in roots.iter() {
-            let raw = root.to_str().ok_or("non UTF-8 writable_roots")?.trim();
-            if raw.is_empty() {
-                continue;
-            }
-            let expanded = shellexpand::full(raw)
-                .map_err(|error| format!("writable_roots environment error: {error}"))?;
-            let path = PathBuf::from(expanded.into_owned());
-            if !path.is_absolute() {
-                return Err(
-                    format!("writable_roots path must be absolute: {}", path.display()).into(),
-                );
-            }
-            if !deduped.contains(&path) {
-                deduped.push(path);
-            }
-        }
-        *roots = deduped;
-        Ok(())
-    }
-
-    pub fn report(&self) -> String {
-        let mut parts = vec![
-            format!("permissions {}", self.sandbox.as_str()),
-            self.approval.as_str().to_owned(),
-        ];
-        if self.network == Some(true) {
-            parts.push("network".to_owned());
-        }
-        if self.gpu == Some(true) {
-            parts.push("gpu".to_owned());
-        }
-        if let Some(roots) = &self.writable_roots
-            && !roots.is_empty()
-        {
-            let joined = roots
-                .iter()
-                .map(|root| root.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            parts.push(format!("writable {joined}"));
-        }
-        parts.join(" · ")
-    }
-}
+pub use praxis_policy::permissions::{Permission, Permissions};
 
 impl Sandbox {
     #[cfg(feature = "local")]
@@ -2107,16 +1946,6 @@ impl Agents {
         spec.validate()?;
         Ok(spec)
     }
-}
-
-/// What a user of a remote channel may ask of the daemon.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum Permission {
-    Read,
-    Message,
-    Control,
-    Decide,
 }
 
 /// One user of one channel that reaches the daemon through a bridge.
@@ -2434,46 +2263,9 @@ struct Project {
 struct ProjectMemory {
     dir: Option<PathBuf>,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TrustStatus {
-    Trusted,
-    Untrusted,
-    Unset,
-    /// Trusted before, but the project config changed since.
-    Changed,
-}
-
-impl TrustStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Trusted => "trusted",
-            Self::Untrusted => "untrusted",
-            Self::Unset => "unset",
-            Self::Changed => "changed",
-        }
-    }
-
-    pub fn is_trusted(self) -> bool {
-        self == Self::Trusted
-    }
-}
-
+pub use praxis_policy::trust::TrustStatus;
 #[cfg(feature = "local")]
-#[derive(Default, Deserialize, Serialize)]
-#[serde(default)]
-struct TrustFile {
-    projects: BTreeMap<PathBuf, TrustEntry>,
-}
-
-/// The decision for one project. `digest` is kept only so older `trust.toml`
-/// files continue to deserialize cleanly.
-#[cfg(feature = "local")]
-#[derive(Deserialize, Serialize)]
-struct TrustEntry {
-    trusted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    digest: Option<String>,
-}
+use praxis_policy::trust::WorkspacePolicy;
 
 #[derive(Debug)]
 pub struct ProjectTrust {
@@ -2501,11 +2293,7 @@ impl ProjectTrust {
 
     pub fn resolve(workspace: PathBuf, state_dir: PathBuf) -> Result<Self> {
         let root = project_root(&workspace)?;
-        let status = match read_trust_file(&state_dir)?.projects.get(&root) {
-            Some(TrustEntry { trusted: true, .. }) => TrustStatus::Trusted,
-            Some(TrustEntry { trusted: false, .. }) => TrustStatus::Untrusted,
-            None => TrustStatus::Unset,
-        };
+        let status = read_trust_file(&state_dir)?.status(&root);
         Ok(Self {
             root,
             state_dir,
@@ -2514,27 +2302,29 @@ impl ProjectTrust {
     }
 
     pub fn record(&self, trusted: bool) -> Result<()> {
+        Self::update(&self.state_dir, |data| data.set(self.root.clone(), trusted))
+    }
+
+    pub fn set_default(state_dir: &Path, trusted: bool) -> Result<()> {
+        Self::update(state_dir, |data| data.trust_all = trusted)
+    }
+
+    fn update(state_dir: &Path, apply: impl FnOnce(&mut WorkspacePolicy)) -> Result<()> {
         let _in_proc = TRUST_FILE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        fs::create_dir_all(&self.state_dir)?;
+        fs::create_dir_all(state_dir)?;
         let lock_file = fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
-            .open(self.state_dir.join("trust.toml.lock"))?;
+            .open(state_dir.join("trust.toml.lock"))?;
         lock_file.lock()?;
         let result = (|| -> Result<()> {
-            let mut data = read_trust_file(&self.state_dir)?;
-            data.projects.insert(
-                self.root.clone(),
-                TrustEntry {
-                    trusted,
-                    digest: None,
-                },
-            );
+            let mut data = read_trust_file(state_dir)?;
+            apply(&mut data);
             write_atomic(
-                &self.state_dir.join("trust.toml"),
+                &state_dir.join("trust.toml"),
                 toml::to_string(&data)?.as_bytes(),
             )
         })();
@@ -2542,14 +2332,8 @@ impl ProjectTrust {
         result
     }
 
-    /// The project roots recorded as trusted whose directories still exist.
-    pub fn trusted(state_dir: &Path) -> Result<Vec<PathBuf>> {
-        Ok(read_trust_file(state_dir)?
-            .projects
-            .into_iter()
-            .filter(|(root, entry)| entry.trusted && root.is_dir())
-            .map(|(root, _)| root)
-            .collect())
+    pub fn policy(state_dir: &Path) -> Result<WorkspacePolicy> {
+        read_trust_file(state_dir)
     }
 }
 
@@ -3580,12 +3364,12 @@ pub fn query_config_path(
 }
 
 #[cfg(feature = "local")]
-fn read_trust_file(state_dir: &Path) -> Result<TrustFile> {
+fn read_trust_file(state_dir: &Path) -> Result<WorkspacePolicy> {
     let path = state_dir.join("trust.toml");
     match fs::read_to_string(&path) {
-        Ok(text) => Ok(toml::from_str::<TrustFile>(&text)
+        Ok(text) => Ok(toml::from_str::<WorkspacePolicy>(&text)
             .map_err(|e| format!("{}: {}", path.display(), e.message()))?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(TrustFile::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(WorkspacePolicy::default()),
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }
 }
@@ -6309,7 +6093,9 @@ mod tests {
                 });
             }
         });
-        let recorded = super::ProjectTrust::trusted(&concurrent_state).unwrap();
+        let recorded = super::ProjectTrust::policy(&concurrent_state)
+            .unwrap()
+            .admitted([]);
         assert_eq!(recorded.len(), projects.len());
         for dir in &projects {
             assert!(recorded.contains(dir), "missing {}", dir.display());

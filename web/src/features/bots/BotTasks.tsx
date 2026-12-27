@@ -8,9 +8,9 @@ import { useAppStore } from "../../stores/app";
 import { botName, status, targetsFor, taskDraft } from "./botModel";
 
 const starters = [
-  ["今日简报", "汇总可见 Chat 过去 24 小时的变化，按项目列出需要我决定的事项、证据和下一步。只读，不派活。"],
+  ["今日简报", "汇总可见 Chat 过去 24 小时的变化，按项目列出需要我决定的事项、证据和下一步。"],
   ["跟进进度", "核对之前派发任务的回报，列出已验证、未回报和受阻的事项。不要重复派活。"],
-  ["梳理计划", "根据你的长期职责，帮我把下面的目标拆成可验收的步骤，先给计划，等我确认。\n目标："],
+  ["梳理计划", "根据你的长期职责，帮我把下面的目标拆成可验收的步骤。\n目标："],
 ];
 
 export function BotWelcome({ bot }: { bot: SessionSummary }) {

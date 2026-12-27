@@ -161,15 +161,15 @@ button {
   background: var(--signal);
   color: var(--text-inverse);
 }
-.workspace-body > .stage-rail {
+.side-strip > .stage-rail {
   width: 52px;
   flex-direction: column;
   padding: 12px 6px;
   gap: 5px;
   overflow-y: auto;
 }
-.workspace-body > .stage-rail button { min-height: 40px; flex-shrink: 0; }
-.workspace-body > .stage-rail button > span:not(.stage-count), .workspace-body > .stage-rail button:last-child { display: none; }
+.side-strip > .stage-rail button { min-height: 40px; flex-shrink: 0; }
+.side-strip > .stage-rail button > span:not(.stage-count), .side-strip > .stage-rail button:last-child { display: none; }
 .session-library { container: library / inline-size; font-size: 13px; }
 .library-project { padding: 12px 12px 8px; }
 .library-project select { font-size: 0.875rem; font-weight: 600; text-overflow: ellipsis; }
@@ -275,7 +275,7 @@ button {
 }
 .phone-status { container: status / inline-size; }
 @container status (width < 760px) {
-  .status-workspace button > span:not(.branch-name), .status-label, .status-model { display: none; }
+  .status-workspace button:not(.agent-status) > span:not(.branch-name), .status-label, .status-model { display: none; }
   .status-workspace .branch-action { flex-shrink: 0; }
   .status-workspace .branch-name { max-width: 116px; }
   .status-remote { max-width: 70px; }
@@ -850,3 +850,44 @@ button {
   [data-phone-folded] [data-phone-action="stop"] svg { width: 15px; height: 15px; }
   [data-phone-folded] [data-phone-action="send"] svg { display: none; }
 }
+
+.usage-trigger { position: relative; }
+.usage-detail {
+  display: none;
+  position: absolute;
+  z-index: 40;
+  right: 0;
+  bottom: 100%;
+  width: min(320px, 66vw);
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  box-shadow: var(--shadow-popover);
+  text-align: left;
+  font-size: 12px;
+  line-height: 1.7;
+  white-space: normal;
+}
+.usage-detail strong { color: var(--text-primary); }
+.usage-detail strong:not(:first-child) { margin-top: 6px; }
+.usage-trigger:is(:hover, :focus-visible) .usage-detail { display: grid; }
+
+.side-strip { display: flex; flex-direction: column; width: 48px; flex-shrink: 0; overflow-y: auto; border-right: 1px solid var(--border-subtle); }
+.side-strip > .stage-rail { width: 100%; overflow: visible; padding: 7px 5px; }
+.praxis-sidebar-shell .session-library { min-height: 0; flex: 1; }
+.workspace-utilities { display: flex; flex-direction: row-reverse; align-items: center; gap: 4px; border-top: 1px solid var(--border-subtle); color: var(--text-secondary); padding: 6px 8px; flex: none; }
+.workspace-utilities > button, .strip-tasks button { display: inline-flex; align-items: center; justify-content: center; min-width: 34px; height: 36px; border-radius: 8px; }
+.praxis-sidebar-shell .workspace-utilities > button:last-child { flex: 1; justify-content: flex-start; padding-inline: 8px; gap: 8px; font-size: 13px; }
+.strip-tasks { margin-top: auto; text-align: center; }
+.side-strip .workspace-utilities { flex-direction: column; }
+.side-strip .workspace-utilities > button:last-child span, .strip-tasks span.truncate { display: none; }
+.workspace-utilities > button:hover, .workspace-utilities > [aria-expanded=true], .menu-row:hover { background: var(--bg-hover); color: var(--signal); }
+.workbench-popover h3 { color: var(--text-muted); font-weight: 600; padding: 10px 8px 3px; margin-top: 6px; border-top: 1px solid var(--border-subtle); }
+.menu-row { display: flex; width: 100%; align-items: center; text-align: left; gap: 9px; padding: 7px 8px; font-size: 13px; border-radius: 7px; }
+.menu-row kbd { margin-left: auto; font-size: 11px; }
+@media (pointer: coarse) { .workspace-utilities > button, .workbench-popover button, .menu-row { min-height: 40px; } }
+@container status (width < 510px) { .status-workspace .branch-action .branch-name { max-width: 48px; } .status-workspace .agent-status span { display: none; } }
+.conversation .praxis-timeline-scroll { padding-bottom: 60px; }
+.conversation:has(.conversation-start) .praxis-timeline-scroll { padding-bottom: 8px; }

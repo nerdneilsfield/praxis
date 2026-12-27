@@ -4,7 +4,17 @@
 
 ## 项目信任
 
-项目信任决定 Praxis 是否加载工作区内的 `AGENTS.md`、`AGENTS.local.md`、项目记忆、项目技能（`.agents/skills/`）、`.praxis/project.toml`、`.praxis/mcp.json` 以及 `.praxis/hooks/` 下的 Python 钩子。在项目目录或命令行执行下列命令查询或变更信任状态：
+项目信任决定 Praxis 是否加载工作区内的 `AGENTS.md`、`AGENTS.local.md`、项目记忆、项目技能（`.agents/skills/`）、`.praxis/project.toml`、`.praxis/mcp.json` 以及 `.praxis/hooks/` 下的 Python 钩子。打开左栏的 **新建或添加工作区**，切换 **默认信任全部工作区**。开关立即保存，无需新建目录。TUI 和 Web 可用 `/trust all on` 与 `/trust all off`。
+
+| CLI 命令 | 当前主机的行为 |
+| --- | --- |
+| `praxis trust all` | 查看默认值 |
+| `praxis trust all on` | 已有和新增项目继承信任，项目配置、钩子、MCP 和技能按受信任项目加载 |
+| `praxis trust all off` | 关闭默认信任，保留逐项允许和拒绝的决定 |
+
+每个 Daemon 在自己的 `<state_dir>/trust.toml` 中保存 `trust_all`，新安装默认关闭。显式决定优先。开启时添加的项目继承主机的默认值，关掉后不会遗留一条永久允许记录。默认关闭时，主动添加一个从未设置过的项目仍会按原有流程信任它。重新添加已拒绝的项目会保留原决定。
+
+项目列表来自已登记目录和会话，按项目根去重。已配置的远程渠道用户可在其操作权限内访问受信任项目。打开主机默认信任也会覆盖未单独设置的全局 Bot 共享目录。要给某个项目设置例外，可在项目目录执行以下命令。
 
 ```bash
 praxis trust status
@@ -14,7 +24,7 @@ praxis trust deny
 
 > **Warning:** 执行 `praxis trust allow` 后，Praxis 会在创建或重载会话时自动加载项目目录下的 `AGENTS.md`、`AGENTS.local.md`、记忆、`.agents/skills/`、`.praxis/hooks/` 钩子，以及 `.praxis/mcp.json` 中声明的本地 `stdio` MCP 启动命令。模型程序与钩子在 `[sandbox]` 内运行，但本地 `stdio` MCP 启动命令**不经过 sandbox**，项目信任也不会提升隔离强度。在信任任何外部仓库前，先审查上述文件。
 
-信任状态按项目记录在 `<state_dir>/trust.toml` 中（仅记录允许或拒绝，不再对项目配置文件做 SHA-256 哈希校验，修改 `.praxis/project.toml`、技能或钩子不会反复触发重新信任；旧版 `projects.toml` 已不再读取）。
+信任状态按项目记录在 `<state_dir>/trust.toml` 中（记录主机默认值和单项决定，不再对项目配置文件做 SHA-256 哈希校验，修改 `.praxis/project.toml`、技能或钩子不会反复触发重新信任；旧版 `projects.toml` 已不再读取）。
 
 - **项目归并规则**：Git 仓库的 `project` 为主检出根目录（git common dir 设置了 `core.worktree` 时按其解析，否则取 `git worktree list` 首项；工作区必须位于主检出或已登记的 worktree 之内，防止伪造 `.git` 冒充其他项目）。主检出与所有 linked worktree 共用同一条信任记录；非 Git 目录自成一个项目。
 - **撤销信任**：执行 `praxis trust deny` 后，既有会话在下次打开、运行或 `/reload` 时不再加载项目扩展，且远程 Bridge 立即失去对该项目的访问权。

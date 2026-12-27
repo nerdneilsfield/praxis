@@ -6,8 +6,6 @@ import { useShallow } from "zustand/react/shallow";
 import {
   Archive,
   Check,
-  ChevronLeft,
-  ChevronRight,
   Copy,
   ExternalLink,
   Filter,
@@ -15,7 +13,6 @@ import {
   Pencil,
   Pin,
   PinOff,
-  Plus,
   Search,
   Terminal,
   Trash2,
@@ -262,7 +259,6 @@ export interface TabBarProps {
   onActivate: () => void;
   sessionsById: Map<string, SessionSummary>;
   decisions: Record<string, PendingDecisionItem>;
-  onCreateTerminal: () => void;
   onCloseTerminalTab: (terminalId: string) => void;
 }
 
@@ -270,7 +266,6 @@ export const TabBar: React.FC<TabBarProps> = ({
   onActivate,
   sessionsById,
   decisions,
-  onCreateTerminal,
   onCloseTerminalTab,
 }) => {
   const queryClient = useQueryClient();
@@ -813,7 +808,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         : desktopActionsCount > 0
           ? 216
           : 188;
-    const baseHeight = contextMenu.tab.kind === "session" ? 336 : 164;
+    const baseHeight = contextMenu.tab.kind === "session" ? 370 : 198;
     const height = baseHeight + desktopActionsCount * 34;
     const left = Math.max(8, Math.min(contextMenu.x, window.innerWidth - width - 8));
     const top = Math.max(8, Math.min(contextMenu.y, window.innerHeight - height - 8));
@@ -1008,34 +1003,9 @@ export const TabBar: React.FC<TabBarProps> = ({
         })}
       </div>
 
-      {/* Create standalone terminal */}
-      <button
-        type="button"
-        onClick={onCreateTerminal}
-        className="inline-flex h-7 shrink-0 items-center justify-center gap-0.5 rounded-md px-1.5 hover:bg-[var(--bg-hover)] sm:h-6"
-        style={{ color: "var(--accent)" }}
-        title="新建独立终端标签页"
-        aria-label="新建独立终端标签页"
-      >
-        <Terminal size={12} />
-        <Plus size={10} /><span className="ml-1 lg:hidden">新终端</span>
-      </button>
-
       {/* Tab navigation */}
       {allSorted.length > 0 && (
         <div className="desktop-no-drag flex shrink-0 items-center">
-          {visible.length > 1 && [-1, 1].map((step) => (
-            <button
-              key={step}
-              type="button"
-              onClick={() => switchTab(step)}
-              title={step < 0 ? "左侧标签 (Ctrl+Shift+[)" : "右侧标签 (Ctrl+Shift+])"}
-              aria-label={step < 0 ? "左侧标签" : "右侧标签"}
-              className="hidden h-7 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] xl:flex"
-            >
-              {step < 0 ? <ChevronLeft size={13} /> : <ChevronRight size={13} />}
-            </button>
-          ))}
           <button
             ref={managerBtnRef}
             type="button"
@@ -1466,6 +1436,12 @@ export const TabBar: React.FC<TabBarProps> = ({
           >
             <Trash2 size={12} style={{ color: "var(--text-muted)" }} />
             <span>关闭右侧标签</span>
+          </button>
+          <button type="button" role="menuitem"
+            onClick={() => { setContextMenu(null); handleCloseAllUnpinned(); }}
+            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]">
+            <Trash2 size={12} style={{ color: "var(--text-muted)" }} />
+            <span>关闭所有未置顶标签</span>
           </button>
 
           <button

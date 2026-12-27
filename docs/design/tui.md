@@ -146,7 +146,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | Todo | `/todo`：打开编辑弹窗（`a` 新增、`e`/`Enter` 编辑、`p` 设置阶段、`d` 删除、`Space` 切换状态、`Shift+↑/↓` 移动、`Esc` 关闭） |
 | 模式 | `/plan`：切换 build / plan 模式；`/plan <任务>`（含 `/plan重构认证` 等无空格非 ASCII 写法）直接切入 plan 模式并立即发送（若已在 plan 模式且忙碌则入队排队，在 build 模式忙碌时报错）；状态栏（及侧栏）在 plan 模式下显示 `plan` |
 | 权限 | `/permissions`（别名 `/permission`）：打开选择框选择 `只读` / `低权限模式` / `自动` / `完全访问` 并标出当前值（选 `自动` 可勾选网络、GPU 与额外可写目录），也支持 `/permissions <名称> [--network\|--no-network] [--gpu\|--no-gpu] [--writable <path>]`；状态栏与侧栏显示当前有效预设及扩展授权，切换后同步刷新会话能力与上下文窗口 |
-| 项目信任 | `/trust` 打开选择框，`/trust on`、`/trust off` 直接设置；信任状态保存在 `<state_dir>/trust.toml`（修改项目配置文件不自动失效） |
+| 项目信任 | `/trust` 打开选择框，`/trust on`、`/trust off` 设置当前项目，`/trust all on`、`/trust all off` 设置主机默认值；信任状态保存在 `<state_dir>/trust.toml`（修改项目配置文件不自动失效） |
 | 只读环境状态 | `/config`、`/skills`、`/mcp` |
 
 ## 代码分层与测试

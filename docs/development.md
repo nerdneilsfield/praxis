@@ -131,10 +131,10 @@ cargo bench --bench session_resume
 | `praxis-execution` | [`crates/praxis-execution`](../crates/praxis-execution) | 取消信号、OS 沙箱、PTY 终端与端口转发 |
 | `praxis-tools` | [`crates/praxis-tools`](../crates/praxis-tools) | 技能、钩子、MCP 客户端、网页抓取与搜索 |
 | `praxis-workspace` | [`crates/praxis-workspace`](../crates/praxis-workspace) | Git 操作、worktree、文件快照与撤销恢复 |
-| `praxis-store` | [`crates/praxis-store`](../crates/praxis-store) | SQLite 连接、[迁移](../migrations)（`001`–`033`，v35）、事件、投递与检索 |
+| `praxis-store` | [`crates/praxis-store`](../crates/praxis-store) | SQLite 连接、[迁移](../migrations)（`001`–`034`，v36）、事件、投递与检索 |
 | `praxis-schedule` | [`crates/praxis-schedule`](../crates/praxis-schedule) | 时间表达式解析与触发时间计算 |
 | `praxis-config` | [`crates/praxis-config`](../crates/praxis-config) | 配置解析、模型目录、元数据缓存、账户认证与权限选项 |
-| `praxis-policy` | [`crates/praxis-policy`](../crates/praxis-policy) | 传输主体（`Principal`）、Owner 帧净化与远程 Bridge 授权规则 |
+| `praxis-policy` | [`crates/praxis-policy`](../crates/praxis-policy) | 传输主体（`Principal`）、会话权限预设、主机默认信任与项目例外、Owner 帧净化及 Bridge 访问规则 |
 | `praxis-logging` | [`crates/praxis-logging`](../crates/praxis-logging) | 结构化日志、轮转、过滤与敏感信息脱敏 |
 | `praxis-daemon` | [`crates/praxis-daemon`](../crates/praxis-daemon) | 会话与收件箱协调、RPC 服务与处理、宿主工具、Relay 连接器、跨机投递 |
 | `praxis-tui` | [`crates/praxis-tui`](../crates/praxis-tui) | 终端状态机、渲染、主题、图表与快照测试 |

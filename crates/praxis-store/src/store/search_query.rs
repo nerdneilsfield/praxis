@@ -97,6 +97,7 @@ impl ParsedQuery {
 /// Validated, merged search parameters ready for authorization and SQL execution.
 #[derive(Debug, Clone)]
 pub struct ResolvedSearch {
+    pub include_bots: bool,
     pub workspace: Option<String>,
     pub positive: Vec<TermMatcher>,
     pub negative: Vec<TermMatcher>,
@@ -113,6 +114,15 @@ pub struct ResolvedSearch {
 }
 
 impl ResolvedSearch {
+    pub fn matches_title(&self, title: &str) -> bool {
+        let spans = tokenize_spans(title);
+        self.positive.iter().all(|term| {
+            spans
+                .windows(term.tokens.len())
+                .any(|part| term.matches_slice(part).is_some())
+        }) && !self.has_negative_match(title)
+    }
+
     pub fn has_negative_match(&self, body: &str) -> bool {
         if self.negative.is_empty() {
             return false;
@@ -133,7 +143,7 @@ impl ResolvedSearch {
     }
 }
 
-const VALID_KINDS: [&str; 4] = ["question", "answer", "report", "error"];
+const VALID_KINDS: [&str; 6] = ["title", "question", "answer", "report", "error", "tool"];
 
 pub fn is_cjk(c: char) -> bool {
     matches!(
@@ -328,7 +338,10 @@ fn validate_kind(kind: &str) -> Result<()> {
     if VALID_KINDS.contains(&kind) {
         Ok(())
     } else {
-        Err(format!("invalid kind {kind:?}: expected question, answer, report or error").into())
+        Err(format!(
+            "invalid kind {kind:?}: expected title, question, answer, report, error or tool"
+        )
+        .into())
     }
 }
 
@@ -482,7 +495,16 @@ pub fn resolve_search(
         return Err("before pagination is only supported with sort=recent".into());
     }
 
-    let has_any_filter = session_id.is_some()
+    let workspace = params
+        .scope
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let include_bots = params.scope.include_bots.unwrap_or(true);
+    let has_any_filter = workspace.is_some()
+        || !include_bots
+        || session_id.is_some()
         || project.is_some()
         || group.is_some()
         || kinds.is_some()
@@ -495,7 +517,8 @@ pub fn resolve_search(
 
     let fts_match = parsed.to_fts_match();
     Ok(ResolvedSearch {
-        workspace: None,
+        include_bots,
+        workspace: workspace.map(str::to_owned),
         positive: parsed.positive,
         negative: parsed.negative,
         fts_match,

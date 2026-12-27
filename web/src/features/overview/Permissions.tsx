@@ -1,6 +1,6 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Shield } from "lucide-react";
-import { rpc } from "../../rpc/connection";
+import { rpc, setWorkspaceTrust } from "../../rpc/connection";
 import type { Approval, BotScope, ControlOp, SandboxMode } from "../../rpc/types.generated";
 import { permissionsPresetControl } from "../chat/slashCommands";
 
@@ -87,21 +87,34 @@ export function PermissionControls({ permissions, busy, applyControl }: {
   );
 }
 
+export function WorkspaceTrustDefault() {
+  const current = useQuery({
+    queryKey: ["trust-default"],
+    queryFn: () => rpc.call("workspace/trustDefault", {}),
+    retry: false,
+  });
+  const change = useMutation({
+    mutationFn: (set: boolean) => setWorkspaceTrust(set),
+  });
+  return <div className="space-y-1 border-b border-[var(--border-subtle)] pb-2 text-xs">
+    <label className="flex min-h-8 cursor-pointer items-center justify-between gap-2 font-medium">
+      默认信任全部工作区
+      <input type="checkbox" role="switch" checked={current.data?.trust_all ?? false}
+        disabled={!current.data || change.isPending} onChange={e => change.mutate(e.target.checked)} />
+    </label>
+    <p className="leading-relaxed text-[var(--text-secondary)]">包含此主机以后新增的项目。单项设置优先。已连接的渠道可按其权限访问受信任项目。</p>
+    {(current.error || change.error) && <p role="alert">{(current.error ?? change.error)?.message}</p>}
+  </div>;
+}
+
 export function WorkspaceTrust({ workspace, scope }: { workspace: string; scope?: BotScope }) {
-  const client = useQueryClient();
   const trust = useQuery({
     queryKey: ["trust", workspace],
     queryFn: () => rpc.call("workspace/trust", { workspace }),
     staleTime: 0,
   });
   const change = useMutation({
-    mutationFn: (set: boolean) => rpc.call("workspace/trust", { workspace, set }),
-    onSuccess: (data) => {
-      client.setQueryData(["trust", workspace], data);
-      void client.invalidateQueries({ queryKey: ["trust"] });
-      void client.invalidateQueries({ queryKey: ["workspaces"] });
-      void client.invalidateQueries({ queryKey: ["session-show"] });
-    },
+    mutationFn: (set: boolean) => setWorkspaceTrust(set, workspace),
   });
   const trusted = trust.data?.trust === "trusted";
   const labels = { trusted: "已信任", untrusted: "未信任", unset: "未设置", changed: "已变更" };
@@ -109,19 +122,19 @@ export function WorkspaceTrust({ workspace, scope }: { workspace: string; scope?
     <div className="space-y-2 text-xs">
       <div className="flex items-center justify-between gap-2">
         <span className="font-semibold">
-          {scope === "global" ? "全局 Bot 目录信任" : "工作区信任"}
+          {scope === "global" ? "全局 Bot 共享目录信任" : "工作区信任"}
           {trust.data && <span className="ml-2 font-normal">{labels[trust.data.trust]}</span>}
         </span>
         {trust.data && (
           <button type="button" disabled={change.isPending} onClick={() => change.mutate(!trusted)}
             className="rounded border border-[var(--border-default)] px-2 py-1 disabled:opacity-50">
-            {trusted ? "取消信任" : scope === "global" ? "信任此 Bot" : "信任此项目"}
+            {trusted ? "取消信任" : scope === "global" ? "信任共享目录" : "信任此项目"}
           </button>
         )}
       </div>
       <div className="mono break-all text-[11px] text-[var(--text-secondary)]">{trust.data?.root ?? workspace}</div>
       {scope && <p>{scope === "global"
-        ? "信任后，已授权的飞书和 Telegram 用户可通过此 Bot 访问跨项目会话。"
+        ? "所有全局 Bot 共用此目录。更改会影响它们在飞书和 Telegram 中的可见性。"
         : "信任设置影响整个项目，包括其他工作区 Bot 和普通 Chat。"}</p>}
       {(trust.error || change.error) && <p role="alert">{(trust.error ?? change.error)?.message}</p>}
     </div>

@@ -24,7 +24,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 `build` 对 Rust 客户端必填、对外部客户端可选（省略时 `build_match` 为 `true`）。构建标识由编译期源码信息确定，不依赖本地可执行文件的 inode 或修改时间，因此跨机器通过 SSH 连接同一源码构建时可以准确匹配。
 
-返回结果为 `{"protocol":2,"version":"0.7.7","build":"<构建标识>","build_match":true,"pid":1234}`（`PROTOCOL_VERSION = 2`，当前 Schema 导出 164 个方法与 10 个订阅）。`protocol` 不一致时客户端报错断开；`build_match` 为 `false` 时，本机客户端在空闲时按规则重启旧后台，远程客户端仅提示版本不一致并继续工作。在 `initialize` 之前调用任何其他方法返回 `-32600`（Invalid Request）。
+返回结果为 `{"protocol":2,"version":"0.7.7","build":"<构建标识>","build_match":true,"pid":1234}`（`PROTOCOL_VERSION = 2`，当前 Schema 导出 165 个方法与 10 个订阅）。`protocol` 不一致时客户端报错断开；`build_match` 为 `false` 时，本机客户端在空闲时按规则重启旧后台，远程客户端仅提示版本不一致并继续工作。在 `initialize` 之前调用任何其他方法返回 `-32600`（Invalid Request）。
 
 ## 方法
 
@@ -83,7 +83,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/diff` | `session_id`、`from_turn`、`to_turn?`、`path?`、`workspace?`、`config?`、`origin?` | 回合区间 diff 对象，需 `read` |
 | `session/recap`、`session/compactions` | `session_id`、`workspace?`、`config?`、`origin?` | JSON 对象数组，需 `read` |
 | `session/worktree` | `session_id`、`workspace?`、`config?`、`origin?` | worktree 详情对象，需 `read` |
-| `session/search` | `query`、`scope?`（`{session_id?, project?, group?}`）、`kinds?`、`before?`（全局 `cursor`）、`limit?`（1..=100）、`exclude?`、`since?`、`until?`、`sort?`（`recent` \| `relevance`）、`origin?` | `{items: [{project, session_id, name, turn_id, seq, cursor, at, kind, snippet, match_ranges, score?}], next_before}`，需 `read`；`kinds` 可选 `question`、`answer`、`report`、`error`；远程无已放行项目返回 `denied`；不触发 `read_result` |
+| `session/search` | `query?`（有过滤条件时可省略）、`scope?`（`{session_id?, project?, workspace?, include_bots?, group?}`，`workspace` 精确匹配，`include_bots` 默认 `true`）、`kinds?`、`before?`（全局 `cursor`）、`limit?`（1..=100）、`exclude?`、`since?`、`until?`、`sort?`（`recent` \| `relevance`）、`origin?` | `{items: [{project, session_id, name, turn_id, seq, cursor, at, kind, snippet, match_ranges, score?}], next_before}`，需 `read`；`kinds` 可选 `question`、`answer`、`report`、`error`；远程无已放行项目返回 `denied`；不触发 `read_result` |
 | `session/blob` | `session_id`、`sha256`、`origin?` | `{mime, data}`：该会话 `user_message` 或待交付收件箱引用的图片，`data` 为 base64；没有返回 `not_found`；需 `read` |
 | `session/uploadWrite`、`session/uploadStatus` | `session_id`、`upload_id`、`name`、`offset?`、`data?`、`origin?` | 分片断点续传写入（`session/uploadWrite`，单分片受 `MAX_UPLOAD_CHUNK_BYTES` 约束）与已上传字节查询（`session/uploadStatus`），需 `message` |
 | `session/historyPage` | `session_id`、`outline?`、`before?`、`limit`（`> 0`）、`turn_id?`、`origin?` | 从最新向前取 `seq < before` 的一页，按时间正序返回 `{events, has_more}`，需 `read`。默认只含用户消息、执行结果和回合终态；指定 `turn_id` 时只含该轮模型输出和终态；`outline` 为真时只返回已完成回复并跳过压缩回合 |
@@ -144,6 +144,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `group/cancel` | `name`、`session_id?`、`origin?` | `{cancelled}`。取消除调用方外所有成员的活动回合；远程须非空 `session_id` 且全员具备 `control` |
 | `models/list` | `refresh?`、`workspace?`、`config?`、`origin?` | `{current, models, report}`，与 `praxis models --json` 兼容 |
 | `workspace/list` | `origin?` | `{workspaces: [...]}`，本机受信任且目录仍存在的项目根路径；远程需 `read` |
+| `workspace/trustDefault` | `set?`（`bool`），省略时读取 | `{trust_all}`。Owner 操作当前主机，单项决定优先 |
 | `workspace/trust` | `workspace`、`set?`（`bool`）、`origin?` | `{trust, root}`（`trust` 取 `"trusted"`、`"untrusted"`、`"unset"` 或 `"changed"`），传 `set` 时 `reject_remote` |
 | `workspace/create` | `path`、`origin?` | `reject_remote`；校验绝对路径并创建或登记新工作区目录 |
 | `workspace/git` | `workspace`、`scope?`、`revision?`、`path?`、`origin?` | `{branch, commit, subject, added, removed}`，需 `read` |

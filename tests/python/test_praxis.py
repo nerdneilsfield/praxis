@@ -247,6 +247,14 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             await praxis.history.read(limit=2)
         self.assertEqual(host.requests[0][1]["limit"], 2)
 
+    async def test_history_search_needs_no_keyword_with_filters(self):
+        async with FakeHost({"result": {"items": [], "next_before": None}}) as host:
+            await praxis.history.search(since="7d", workspace=".", include_bots=False)
+        request = host.requests[0][1]
+        self.assertEqual(request["query"], "")
+        self.assertEqual(request["scope"]["workspace"], os.getcwd())
+        self.assertFalse(request["scope"]["include_bots"])
+
     async def test_history_search_and_around_requests(self):
         hit_row = {
             "project": "/repo",

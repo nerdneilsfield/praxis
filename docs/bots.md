@@ -5,7 +5,7 @@
 | 范围 | 运行目录 | 适用任务 |
 | --- | --- | --- |
 | **当前工作区** | 创建时指定的已登记目录 | 直接修改本地文件，查阅本工作区的历史，向同一目录的 Chat 派活 |
-| **全局** | Daemon 状态目录下独立的 `bots/<目录 ID>` | 跨项目查看同一 Daemon 上的 Chat，或经跨机投递管理另一台主机上的 Chat 并汇总回报 |
+| **全局** | 同一 Daemon 下的 `<state_dir>/bots/shared` | 跨项目查看同一 Daemon 上的 Chat，或经跨机投递管理另一台主机上的 Chat 并汇总回报 |
 
 ## 创建工作区 Bot
 
@@ -108,7 +108,11 @@
 | 关闭执行沙箱（使用主机账户权限） | `/permissions full-access` |
 | 信任或撤销信任当前目录 | `/trust on` 或 `/trust off` |
 
-`plan` 模式下工作区强制只读，需先切回 `build` 再调整执行权限。执行权限只影响当前 Bot，不改变工作区 Bot 的会话可见范围。信任全局 Bot 的目录只影响该 Bot；工作区 Bot 与同项目下的其他 Bot 和普通 Chat 共用项目信任。
+`plan` 模式下工作区强制只读，需先切回 `build` 再调整执行权限。执行权限只影响当前 Bot，不改变工作区 Bot 的会话可见范围。全局 Bot 共享文件和目录信任，各自保留独立的会话、职责与历史。工作区 Bot 沿用对应项目的信任设置。
+
+## 按范围查询会话历史
+
+直接告诉 Bot 时间范围、项目和消息类型即可。Bot 可以用[历史搜索](design/python.md#按条件查询历史)读取本机 Praxis 中可见的消息，按会话 ID 与事件序号取回原文。搜索不需要预先选定 Chat，也不要求关键词。没有进入 Praxis 的飞书和 Telegram 聊天记录不在这个索引中。
 
 ## 允许飞书或 Telegram 访问
 
@@ -116,15 +120,15 @@
 
 工作区 Bot 沿用所属项目的信任设置：在聊天中先发送 `/workspace` 选择项目，再发送 `/bots`（同时列出已授权的全局 Bot）。绑定工作区 Bot 时，`/new` 会在同一目录创建普通 Chat；撤销项目信任会同时撤销该项目下普通 Chat 与工作区 Bot 的远程访问。
 
-### 单独授权全局 Bot
+### 全局 Bot 共享目录的信任
 
 > **Warning:** 全局 Bot 可以读取同一 Daemon 上跨项目的会话目录与历史并向其他 Chat 派活。信任全局 Bot 目录会让具备相应 `[[remote]]` 权限的远程渠道接触这些能力。仅授权给允许管理全部相关项目的可信用户，且不要在长期职责中写入任何密钥（职责摘要会返回给有权读取该会话的客户端）。
 
-1. 在 Daemon 主机运行 `praxis sessions --all --json`，按名称找到 `bot_scope` 为 `"global"` 的条目，复制完整的 `workspace` 路径（位于 `<state_dir>/bots/` 下）。
+1. 在 Daemon 主机运行 `praxis sessions --all --json`，按名称找到 `bot_scope` 为 `"global"` 的条目，复制完整的 `workspace` 路径（默认是 `<state_dir>/bots/shared`）。
 2. 将下方路径替换为上一步复制的值（使用自定义配置或状态目录时，传入相同的 `--state-dir` 与 `--config`）：
 
    ```bash
-   BOT_DIR='/absolute/path/to/state/bots/directory-id'
+   BOT_DIR='/absolute/path/to/state/bots/shared'
    praxis --workspace "$BOT_DIR" trust allow
    praxis --workspace "$BOT_DIR" trust status
    ```

@@ -446,10 +446,12 @@ class history:
 
     @staticmethod
     async def search(
-        query,
+        query="",
         *,
         session=None,
         project=None,
+        workspace=None,
+        include_bots=True,
         group=None,
         kinds=None,
         exclude=None,
@@ -460,7 +462,8 @@ class history:
         limit=20,
     ):
         """搜索问题、回答、报告和错误，不标记已读。kinds 可选 question、answer、report、error。
-        支持多词、短语、-排除词及 inline filter；sort 可选 recent 或 relevance。
+        已有过滤条件时可省略关键词。workspace 精确匹配目录，project 覆盖同一项目。
+        include_bots=False 排除 Bot 对话。sort 可选 recent 或 relevance。
         将 next_before 传给 before 翻页（仅 recent 排序），None 表示已到末页。
         工作区 Bot 只搜索本工作区，其他会话默认搜索守护进程可见的会话，独立运行时默认只搜当前会话。
         """
@@ -469,6 +472,10 @@ class history:
             "session_id": ref,
             "project": os.path.abspath(project) if project is not None else None,
         }
+        if workspace is not None:
+            scope["workspace"] = os.path.abspath(workspace)
+        if not include_bots:
+            scope["include_bots"] = False
         if group is not None:
             scope["group"] = group
         page = await _call(

@@ -314,7 +314,7 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
 
           <p className="mt-2 px-1 text-xs leading-5" style={{ color: "var(--text-muted)" }}>
             {scope === "global" ? (
-              "全局 Bot 可跨项目使用。"
+              "全局 Bot 共享工作目录和文件，可跨项目使用。"
             ) : (
               <>
                 在当前工作区运行
@@ -494,17 +494,10 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
 
               <button
                 type="button"
-                title={active.archived_at ? "恢复 Bot" : "归档 Bot"}
+                title={active.archived_at ? "恢复 Bot" : "归档会保留对话，定时任务和在途工作仍会继续"}
                 aria-label={active.archived_at ? "恢复 Bot" : "归档 Bot"}
                 disabled={archive.isPending}
                 onClick={() => {
-                  if (
-                    !active.archived_at &&
-                    !window.confirm(
-                      `归档“${botName(active)}”？对话会保留，已安排的定时任务和在途工作不会因此停止。`,
-                    )
-                  )
-                    return;
                   archive.mutate({
                     sessionId: active.session_id,
                     archived: !active.archived_at,

@@ -56,7 +56,7 @@
 | `praxis grill [OPTIONS] <TOPIC>...` | 打开 TUI，并把内置的拷问模板作为首条消息发出，等同于在 TUI 里输入 `/grill <TOPIC>`。接受与 `praxis` 相同的 `--session`、`--last`、`--model`、`--effort`、`--base-url`；指定会话时消息发给该会话，否则开新会话 |
 | `praxis exec [OPTIONS] <PROMPT>` | 非交互执行一轮。`<PROMPT>` 为 `-` 时从标准输入读取原文；`--json` 输出 JSONL 事件流；`--foreground` 在当前进程执行而不经过 Daemon；`--yes` 自动接受写入与撤销确认，不批准越权运行；模型的结构化提问（`praxis.ask_user`）与计划审批（`praxis.plan.propose`）在非交互模式下按拒绝处理（`--foreground` 下返回 `denied`） |
 | `praxis sessions [--all] [--archived] [--json]` | 列出当前 `project`（Git 仓库主检出及其 worktree 共用）的顶层会话；默认隐藏已归档会话，传入 `--archived` 时一并列出（标注 `[archived]`）；`--all` 列出全部项目，并将子会话缩进两空格列在其父会话下方 |
-| `praxis search [OPTIONS] [QUERY]...` | 全文检索已提交会话历史（问题、答复、报告、错误）；支持 `-n`/`--limit`、`-k`/`--kind`、`--session`、`--project`、`--group`、`-v`/`--exclude`、`--since`、`--until`、`--sort recent\|relevance`、`--before`、`--json`、`--jsonl` |
+| `praxis search [OPTIONS] [QUERY]...` | 全文检索已提交会话历史（问题、答复、报告、错误）；支持 `-n`/`--limit`、`-k`/`--kind`、`--session`、`--project`、`--workspace`（精确目录）、`--exclude-bots`、`--group`、`-v`/`--exclude`、`--since`、`--until`、`--sort recent\|relevance`、`--before`、`--json`、`--jsonl` |
 | `praxis history around <SESSION> <SEQ> [--before <N>] [--after <N>] [--json]` | 只读查看指定会话某事件序号前后的历史窗口（`--before`/`--after` 默认 `20`） |
 | `praxis handoff create [<SESSION>] [--through-seq <N>] [--before <N>] [--after <N>] [--file <PATH>]... [--format prompt\|bundle] [--note <TEXT>] [--output <FILE>] [--json]` | 为会话创建不可变交接快照（省略 `<SESSION>` 时默认当前工作区最近会话） |
 | `praxis handoff show <ID> [--session <SESSION>] [--json]` | 查看指定 ID 的不可变交接快照 |
@@ -131,6 +131,7 @@
 | `praxis skills [list\|read <NAME>] [--json]` / `praxis skill <NAME> [--json]` | `skills`（或 `skills list`）列出发现的技能；`skills read <NAME>` 与 `skill <NAME>` 读取技能说明（内置技能无需连接 Daemon） |
 | `praxis mcp [--json]` / `praxis mcp serve --session <SESSION_ID>` | 列出已配置的 MCP 服务器；`mcp serve` 将当前会话的 Praxis 协作工具与技能以 stdio MCP Server 形式暴露给外部 ACP Agent |
 | `praxis trust status\|allow\|deny` | 查询、授权或撤销当前项目的信任状态 |
+| `praxis trust all [on\|off]` | 查看或设置[主机默认信任](workspace.md#项目信任)，覆盖未来新增的项目，单项决定优先 |
 | `praxis config show [--sources] [--json]` | 打印合并后的配置（不含密钥）及来源标注 |
 | `praxis daemon start\|stop\|restart\|status [--json]\|run\|proxy\|schema` | 启动、停止、重启、运行前台服务、启动 stdio 代理或输出 JSON Schema；`status` 展示 Daemon 的进程资源、活动时长、工作区与会话计数、Bridge 运行状态、日志配置与统计及各时间窗口用量，`--json` 输出结构化结果 |
 | `praxis logs`（别名 `log`）`[-n <LINES>] [-f] [--level <LEVEL>] [-g <TEXT>]... [-v <TEXT>]... [-t <MODULE>] [--since <TIME>] [--until <TIME>] [--bridge <NAME> \| --stderr] [--path]` | 查看最近日志（默认末尾 100 行，跨轮转文件拼接）；`-f` 持续跟踪本地日志追加与轮转切换（不支持 `--remote`），`--level` 按最低级别筛选，`-g`/`--grep` 保留匹配条目（不区分大小写，可重复且需全部匹配），`-v`/`--exclude` 排除匹配条目（可重复），`-t`/`--target` 按模块子串过滤，`--since` / `--until` 按时间过滤（支持 `10m`、`2h`、RFC 3339、`YYYY-MM-DD HH:MM:SS`、`HH:MM`），`--bridge` / `--stderr` 查看指定 bridge 日志或 `daemon.stderr`，`--path` 打印当前解析到的日志路径（与 `-f`、`--level`、`-g`/`--grep`、`-v`/`--exclude`、`-t`/`--target`、`--since`、`--until` 互斥）；配合 `--remote` 可通过 RPC 查看远端日志 |
@@ -285,7 +286,7 @@ ACP 会话可以补全外部 Agent 声明的命令。与内置命令重名时，
 | 权限 | `/permissions`（别名 `/permission`，打开交互设置框，可调整预设与会话级 `network`/`gpu`/`writable_roots`）、`/permissions <只读\|低权限模式\|自动\|完全访问\|read-only\|low\|auto\|full-access> [--network\|--no-network] [--gpu\|--no-gpu] [--writable <DIR>]...`（直接设置）：`只读` 为 `read-only` + `on-request`，`低权限模式` 为 `workspace-write` + `on-request`，`自动` 为 `workspace-write` + `auto`，`完全访问` 为 `off`；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `sandbox_changed`，并追加当前有效策略说明 |
 | 默认超时设置 | `/settings`：在本机编辑全局 `config.toml` 中 ACP、Hook、Shell 与目标检查的默认超时（毫秒，`0` 关闭） |
 | 环境只读查询 | `/config`、`/skills`、`/mcp` |
-| 项目信任 | `/trust`（打开选择框，标题显示项目根目录与当前状态）、`/trust on`、`/trust off`；经 `workspace/trust` 记录项目信任状态并重载当前会话的配置；回合进行中不可用 |
+| 项目信任 | `/trust`（打开选择框，标题显示项目根目录与当前状态）、`/trust on`、`/trust off`、`/trust all on` 和 `/trust all off`。经 `workspace/trust` 记录项目信任状态并重载当前会话的配置；回合进行中不可用 |
 | 直接运行程序 | `!sh <command>`、`!py <code>`：前缀之后（可跨多行）的全部内容作为一个回合在会话的 Bash 或 Python 解释器中运行，不调用模型；与模型的 `shell`、`python` 调用共用同一解释器状态，可用 `/cancel` 取消，模型在下一回合看到运行的程序与结果 |
 
 ### 图片

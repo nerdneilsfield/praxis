@@ -370,6 +370,9 @@ pub enum BotScope {
 /// Summary row for a session in `sessions/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSummary {
+    /// Short activity preview for running descendants. No response or reasoning text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_scope: Option<BotScope>,
     /// Present for both scopes, including bots with no custom instructions.
@@ -1101,6 +1104,12 @@ pub struct SessionHistoryResult {
 /// All constraints, when present, apply before pagination.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SearchScope {
+    /// Match this exact workspace, including within a larger project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Omit Bot conversations when false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_bots: Option<bool>,
     pub session_id: Option<String>,
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1117,10 +1126,11 @@ pub enum SearchSort {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSearchParams {
+    #[serde(default)]
     pub query: String,
     #[serde(default)]
     pub scope: SearchScope,
-    /// question, answer, report or error.
+    /// title, question, answer, report, tool or error.
     pub kinds: Option<Vec<String>>,
     /// Exclusive global event cursor, not a session sequence.
     pub before: Option<i64>,
@@ -1307,6 +1317,18 @@ pub struct WorkspaceListParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct WorkspaceListResult {
     pub workspaces: Vec<String>,
+}
+
+/// Owner-only default for projects without an explicit decision on this host.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceTrustDefaultParams {
+    #[serde(default)]
+    pub set: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceTrustDefaultResult {
+    pub trust_all: bool,
 }
 
 /// Parameters for `workspace/trust`.

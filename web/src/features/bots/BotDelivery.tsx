@@ -186,18 +186,6 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
     )
       return;
     const label = operationNames[request.op];
-    const detail = [
-      `${label} · Chat ${destination.session_id}`,
-      `主机指纹 ${fingerprint(destination.target_key)} · 授权 ${destination.grant_id}`,
-      request.op === "create" && "将使用该 Chat 的工作区创建独立 Chat，新 Chat 仅继承发送权限。",
-      "turn_id" in request && `回合 ${request.turn_id}`,
-      "parent_id" in request && `原投递 ${request.parent_id}`,
-      "review_version" in request && `差异版本 ${request.review_version}`,
-      "text" in request && request.text,
-    ]
-      .filter(Boolean)
-      .join("\n");
-    if (!["discover", "status", "result"].includes(request.op) && !window.confirm(detail)) return;
     store.setState({ pending: request });
     setLookup(request.delivery_id);
     void run(async () => {
@@ -209,13 +197,13 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
         store.setState((old) =>
           old.pending?.delivery_id === request.delivery_id ? { ...old, pending: undefined } : old,
         );
-        setError("请求超限，已被拒绝。请缩短正文后重新确认。");
+        setError("请求超限，已被拒绝。请缩短正文后重试。");
         return;
       }
       record(row);
       clearDraft(request);
       setNotice(`${label} · ${deliveryStatus(row)}。刷新查看目标主机的回执。`);
-    }, "登记尚未确认。请先查询原 ID，重试会沿用原请求。");
+    }, "暂未收到回执。重试时会沿用原请求编号。");
   }
   function send(action: Action) {
     if (!selected || !botId || pending) return;
@@ -400,13 +388,7 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                     ((scopes.includes("create") || scopes.includes("review")) && !scopes.includes("send"))
                   }
                   onClick={() => {
-                    if (
-                      !chat ||
-                      !window.confirm(
-                        `允许 Bot ${source.bot_id} 管理 ${chat.name || chat.title} (${chatId})？\n${scopes.map((s) => scopeNames[s]).join("、")}\n来源指纹 ${fingerprint(source.source_key)}`,
-                      )
-                    )
-                      return;
+                    if (!chat) return;
                     void run(async () => {
                       const grant = await call<{ grant_id: string }>({
                         op: "grant",
@@ -421,7 +403,7 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                     });
                   }}
                 >
-                  确认授权
+                  授权所选范围
                 </button>
               </>
             )}
@@ -445,12 +427,6 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                   className={primary}
                   disabled={!!pending || !address.trim()}
                   onClick={() => {
-                    if (
-                      !window.confirm(
-                        `绑定 Chat ${target.session_id} 到 ${address.trim()}？\n主机指纹 ${fingerprint(target.target_key)}\n已有绑定将更新地址。`,
-                      )
-                    )
-                      return;
                     void run(async () => {
                       await call({ op: "bind", bot_id: botId, ...target, address: address.trim() });
                       setRaw("");
@@ -461,7 +437,7 @@ function DeliveryDialog({ bot, chats, onClose }: Props) {
                     });
                   }}
                 >
-                  确认绑定
+                  保存绑定
                 </button>
               </>
             )}

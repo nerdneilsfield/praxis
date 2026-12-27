@@ -30,6 +30,7 @@ impl Principal {
                 !method.starts_with("agent/")
                     && !method.starts_with("bot/")
                     && method != "relay/manage"
+                    && method != "workspace/trustDefault"
                     && !matches!(
                         method,
                         "session/inbox"

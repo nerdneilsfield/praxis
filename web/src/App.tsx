@@ -2,6 +2,8 @@ import { contextMeter } from "./utils/contextMeter";
 import { BotWelcome } from "./features/bots/BotTasks";
 import { BotsView } from "./features/bots/BotsView";
 import { HankoMark } from "./components/HankoMark";
+import { PairDevices } from "./components/PairDevices";
+import { TaskCenter } from "./features/sessions/TaskCenter";
 import { WorkbenchNav } from "./components/WorkbenchNav";
 import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -25,6 +27,7 @@ import {
   ChevronRight,
   ExternalLink,
   FileCode2,
+  FileText,
   FileDiff,
   FolderGit2,
   GitBranch,
@@ -71,8 +74,7 @@ import {
 import { LoginView } from "./components/LoginView";
 import {
   DesktopStageNav,
-  HeaderOverflowMenu,
-  HeaderToolsMenu,
+  WorkbenchMenu,
   STAGE_VIEWS,
   renderStageIcon,
   usePopoverAnchor,
@@ -978,6 +980,7 @@ export const App: React.FC = () => {
     isSuccess: sessionsSuccess,
   } = useQuery({
     queryKey: ["sessions", "with-archived"],
+    refetchInterval: query => subagentTrackOpen && query.state.data?.sessions.some(s => s.parent && s.state === "running") ? 3000 : false,
     queryFn: () => conn.client.call("sessions/list", { all: true, include_archived: true }),
     enabled: Boolean(auth?.authenticated) && connectionState === "connected",
   });
@@ -1473,10 +1476,21 @@ export const App: React.FC = () => {
   );
   const activeUsage = (activeUsageRaw ?? EMPTY_RECORD) as Record<string, unknown>;
   const activeMode =
+    typeof activeShow.pending_mode === "string" ? activeShow.pending_mode :
     typeof activeShow.mode === "string" ? activeShow.mode : undefined;
   const { model: activeModel, effort: activeEffort } = sessionModelSettings(activeShow, liveMeta);
   const meter = contextMeter(activeUsage.context, activeShow.context, activeShow.context_window);
   const sessionCostLabel = formatCost(activeSummary?.own_cost_usd);
+  const statusDetail = <span role="tooltip" className="usage-detail">
+    <strong>当前会话上下文 · {meter.label}</strong>
+    <span>占用 {meter.used?.toLocaleString() ?? "未报告"} / {meter.limit?.toLocaleString() || "未报告"}</span>
+    <span>上次实测输入 {meter.measured?.toLocaleString() ?? "未报告"}</span>
+    {meter.threshold != null && <span>自动压缩阈值 {meter.threshold.toLocaleString()} · 剩余 {Math.max(0, meter.threshold - (meter.used ?? 0)).toLocaleString()}</span>}
+    <span>本会话费用 {sessionCostLabel || "未计价"}</span>
+    <strong>累计用量（含子代理）</strong>
+    <span>输入 {activeUsage.input_tokens?.toLocaleString() ?? "未报告"} · 输出 {activeUsage.output_tokens?.toLocaleString() ?? "未报告"}</span>
+    <span>估算费用 {typeof activeUsage.cost_usd === "number" ? formatCost(activeUsage.cost_usd) : "未计价"}</span>
+  </span>;
   const activeLive = useMemo<LiveSessionState | null>(
     () =>
       activeSessionId
@@ -2362,6 +2376,7 @@ export const App: React.FC = () => {
     return set;
   }, [sessionsData?.sessions, visibleChatId, appNotifications]);
 
+  const [pairOpen, setPairOpen] = useState(false);
   const [phoneTools, setPhoneTools] = useState(false);
   const closePhoneTools = useCallback(() => setPhoneTools(false), []);
   const toolsTrigger = useRef<HTMLButtonElement>(null);
@@ -2550,7 +2565,7 @@ export const App: React.FC = () => {
 
   const activePanel = drawerTabs.find(tab => tab.id === rightDrawerTab) ?? drawerTabs[0];
   const nativeBrowserSuspended =
-    hasGlobalBrowserSuspend ||
+    hasGlobalBrowserSuspend || pairOpen ||
     phoneTools ||
     gitMenuOpen ||
     sessionMenuOpen ||
@@ -2608,6 +2623,37 @@ export const App: React.FC = () => {
     );
   }
 
+  const utilities = (
+    <div className="workspace-utilities" role="group" aria-label="工作台工具">
+      <NotificationCenter
+        sessions={sessionsData?.sessions ?? []}
+        openTabs={openTabs}
+        decisions={decisions}
+        unreadDone={unreadDone}
+        activeSessionId={activeSessionId}
+        onJumpToSession={(sid, openDecisions) => {
+          ensureWorkspaceVisibleForSession(sid);
+          selectSession(sid);
+          setViewMode("chat");
+          if (openDecisions) {
+            openRightTab("decisions");
+          }
+        }}
+      />
+
+      <WorkbenchMenu
+        connectionState={connectionState} connColor={connColor} pinnedAppsCount={pinnedApps.length}
+        onCommand={() => setActiveModal("palette")} onPair={() => setPairOpen(true)}
+        onTerminal={() => void createStandaloneTerminal()}
+        onOpenPrompts={() => setPromptAppsOpen(true)} onOpenArena={() => setArenaOpen(true)}
+        onOpenPinnedApps={() => setPinnedAppsOpen(true)} onOpenAutomations={() => setAutomationsOpen(true)}
+        onOpenAuth={() => openStatusTab("auth")}
+        onOpenStatus={() => setActiveModal("status")}
+        onOpenHelp={() => setShortcutsOpen(true)}
+        onLogout={!auth.no_auth ? handleLogout : undefined}
+      />
+    </div>
+  );
   const stageNavigation = (
     <DesktopStageNav
       viewMode={viewMode}
@@ -2618,6 +2664,15 @@ export const App: React.FC = () => {
     />
   );
 
+  const agentStatus = isChatStageActive && activeSessionId ? (
+    <SubagentTrackPill
+      parentSessionId={activeSessionId}
+      sessions={sessionsData?.sessions ?? []}
+      decisions={decisions}
+      expanded={subagentTrackOpen}
+      onToggle={() => { setSubagentTrackOpen((v) => !v); setPhoneTools(false); }}
+    />
+  ) : null;
   const branchMenu =
     activeGitStatus?.is_repo && activeGitStatus.branch ? (
       <>
@@ -2724,6 +2779,7 @@ export const App: React.FC = () => {
         borderColor: desktopBridge?.titleBarOverlay ? "var(--border-subtle)" : undefined,
       }}
     >
+      {pairOpen && <PairDevices host={navigation.host} gateway={navigation.gateway} onClose={() => setPairOpen(false)}/> }
       <WorkbenchNav {...navigation}>
         <div className="workspace-title flex min-w-0 items-center gap-1">
           <button
@@ -2757,22 +2813,14 @@ export const App: React.FC = () => {
               sessionsById={sessionsById}
               decisions={decisions}
               onActivate={closePhoneTools}
-              onCreateTerminal={() => void createStandaloneTerminal()}
               onCloseTerminalTab={handleCloseTerminalTab}
             />
           </div>
 
           <div className="workspace-actions desktop-no-drag flex shrink-0 items-center gap-1">
-            <button type="button" aria-label="命令面板" title="命令面板 (⌘ / Ctrl K)" onClick={() => { setPhoneTools(false); setActiveModal("palette"); }}><Command size={15} /></button>
             {isChatStageActive && activeSessionId && <>
               {viewportWidth < 1024 && branchMenu}
-              <SubagentTrackPill
-                parentSessionId={activeSessionId}
-                sessions={sessionsData?.sessions ?? []}
-                decisions={decisions}
-                expanded={subagentTrackOpen}
-                onToggle={() => { setSubagentTrackOpen((v) => !v); setPhoneTools(false); }}
-              />
+              {!desktopLayout && agentStatus}
               <button
                 ref={sessionMenuBtnRef}
                 type="button"
@@ -2810,6 +2858,7 @@ export const App: React.FC = () => {
                       }}>
                       <Search size={14} />搜本会话
                     </button>
+                    <button type="button" className="menu-row" onClick={() => {setSessionMenuOpen(false);setPhoneTools(false);setActiveModal("outline")}}><FileText size={14}/>回复大纲</button>
                     <ExportChatButton key={activeSessionId} sessionId={activeSessionId} menuItem />
                     <div className="mx-2 my-1 border-t border-[var(--border-subtle)]" />
                     <button
@@ -3017,41 +3066,6 @@ export const App: React.FC = () => {
                 )}
               </div>
             </>}
-            <HeaderToolsMenu
-              pinnedAppsCount={pinnedApps.length}
-              onOpenPrompts={() => setPromptAppsOpen(true)}
-              onOpenArena={() => setArenaOpen(true)}
-              onOpenPinnedApps={() => setPinnedAppsOpen(true)}
-              onOpenAutomations={() => setAutomationsOpen(true)}
-            />
-
-            <NotificationCenter
-              sessions={sessionsData?.sessions ?? []}
-              openTabs={openTabs}
-              decisions={decisions}
-              unreadDone={unreadDone}
-              activeSessionId={activeSessionId}
-              onJumpToSession={(sid, openDecisions) => {
-                ensureWorkspaceVisibleForSession(sid);
-                selectSession(sid);
-                setViewMode("chat");
-                if (openDecisions) {
-                  openRightTab("decisions");
-                }
-              }}
-            />
-
-            <HeaderOverflowMenu
-              connectionState={connectionState}
-              connColor={connColor}
-              activeSessionId={activeSessionId}
-              onOpenOutline={() => setActiveModal("outline")}
-              onOpenAuth={() => openStatusTab("auth")}
-              onOpenStatus={() => setActiveModal("status")}
-              onOpenHelp={() => setShortcutsOpen(true)}
-              onLogout={!auth.no_auth ? handleLogout : undefined}
-            />
-
           </div>
         </div>
         <button
@@ -3081,7 +3095,9 @@ export const App: React.FC = () => {
       )}
 
       <div className="workspace-body relative flex min-h-0 flex-1 overflow-hidden" inert={phoneTools}>
-        {!sidebarOpen && stageNavigation}
+        {!sidebarOpen && !isMobile && <aside className="side-strip">{stageNavigation}
+          <div className="strip-tasks"><TaskCenter sessions={sessionsData?.sessions ?? []} waiting={new Map()} /></div>
+          {utilities}</aside>}
         {/* Left Sidebar (overlay on narrow screens, recessed tray column on desktop) */}
         {sidebarOpen && (
           <>
@@ -3098,6 +3114,7 @@ export const App: React.FC = () => {
               }}
             >
               <Sidebar>{stageNavigation}</Sidebar>
+              {utilities}
             </div>
             <ResizeHandle
               side="left"
@@ -3538,7 +3555,8 @@ export const App: React.FC = () => {
                 }}
               >
                 <div className="status-workspace flex min-w-0 items-center gap-2.5 overflow-hidden">
-                  {viewportWidth >= 1024 && branchMenu}
+                  {desktopLayout && agentStatus}
+                  {desktopLayout && branchMenu}
                   {desktopBridge && (
                     <Suspense fallback={null}>
                       <DesktopHostCapsule
@@ -3623,8 +3641,8 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => openRightTab("overview")}
-                      className="tabular inline-flex items-center gap-1.5 hover:text-[var(--text-primary)]"
-                      title={`上下文使用 ${meter.used.toLocaleString()} / ${meter.limit.toLocaleString()} tokens`}
+                      className="usage-trigger tabular inline-flex items-center gap-1.5 hover:text-[var(--text-primary)]"
+                      aria-label={`上下文使用 ${meter.pct}%`}
                     >
                       <span
                         className="inline-block h-1.5 w-10 overflow-hidden rounded-full"
@@ -3639,12 +3657,13 @@ export const App: React.FC = () => {
                         />
                       </span>
                       <span>{meter.pct}%</span>
+                      {statusDetail}
                     </button>
                   )}
                   {sessionCostLabel && (
-                    <span className="status-cost tabular hidden sm:inline" title="本会话费用">
-                      {sessionCostLabel}
-                    </span>
+                    <button type="button" className="usage-trigger status-cost tabular hidden sm:inline" onClick={() => openRightTab("overview")} aria-label={`本会话费用 ${sessionCostLabel}`}>
+                      {sessionCostLabel}{statusDetail}
+                    </button>
                   )}
                   <button
                     type="button"

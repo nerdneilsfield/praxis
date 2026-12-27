@@ -211,6 +211,12 @@ impl TurnStream {
     }
 }
 
+pub(crate) fn pending_mode(svc: &Service, session: &str) -> Option<crate::mode::Mode> {
+    let slot = svc.registry.lock().unwrap().get(session).cloned()?;
+    let entry = slot.entry.lock().unwrap();
+    entry.steers.iter().rev().find_map(|item| item.mode)
+}
+
 pub(crate) fn active_progress(svc: &Service, session: &str) -> Option<TurnProgress> {
     let slot = svc.registry.lock().unwrap().get(session).cloned()?;
     let entry = slot.entry.lock().unwrap();
@@ -331,6 +337,23 @@ impl Entry {
         )
     }
 
+    pub(crate) fn activity(&self) -> Option<String> {
+        let active = self.active.as_ref()?;
+        let stream = active.stream.lock().unwrap();
+        let view = &stream.view;
+        if view.phase == "finished" {
+            return None;
+        }
+        let label = view
+            .progress
+            .as_ref()
+            .map(|item| item.label.as_str())
+            .or(view.command.as_deref())
+            .or(view.tool.as_deref())
+            .unwrap_or(&view.phase);
+        Some(label.chars().take(160).collect())
+    }
+
     pub(crate) fn progress(&self) -> Option<TurnProgress> {
         self.snapshot().0
     }
@@ -418,7 +441,7 @@ pub(crate) struct SessionSlot {
 }
 
 impl SessionSlot {
-    fn is_subagent(&self) -> bool {
+    pub(crate) fn is_subagent(&self) -> bool {
         self.parent.is_some() || self.model_fork
     }
 }
@@ -3545,9 +3568,30 @@ fn clear(path: &Path) -> Result<()> {
 /// The projects a remote may reach: every project trusted on this machine
 /// whose directory still exists. A trust file that cannot be read admits none.
 pub(crate) fn admitted(svc: &Service) -> Vec<String> {
-    ProjectTrust::trusted(&svc.state)
-        .unwrap_or_default()
+    let Ok(policy) = ProjectTrust::policy(&svc.state) else {
+        return Vec::new();
+    };
+    let known = if policy.trust_all {
+        let mut roots = history::project_roots(&svc.state).unwrap_or_default();
+        roots.extend(
+            read_custom_workspaces(&svc.state)
+                .into_iter()
+                .filter_map(|raw| {
+                    let path = PathBuf::from(raw);
+                    let canon = path.canonicalize().ok()?;
+                    (canon == path)
+                        .then(|| crate::config::project_root(&canon).ok())
+                        .flatten()
+                }),
+        );
+        roots
+    } else {
+        Vec::new()
+    };
+    policy
+        .admitted(known)
         .into_iter()
+        .filter(|root| root.is_dir())
         .map(|root| root.to_string_lossy().into_owned())
         .collect()
 }
@@ -6139,12 +6183,27 @@ fn flush_pending_acp_controls(
 /// so they reload cleanly at the end of their active turn.
 pub(crate) fn refresh_sessions_for_project_root(svc: &Service, root: &std::path::Path) {
     let target_root = canonical_or_raw(root);
+    refresh_matching_sessions(svc, |slot| slot_matches_project_root(slot, &target_root));
+}
+
+pub(crate) fn refresh_default_trust(
+    svc: &Service,
+    before: &praxis_policy::trust::WorkspacePolicy,
+    after: &praxis_policy::trust::WorkspacePolicy,
+) {
+    refresh_matching_sessions(svc, |slot| {
+        let root = Path::new(&slot.project);
+        before.status(root) != after.status(root)
+    });
+}
+
+fn refresh_matching_sessions(svc: &Service, matches: impl Fn(&SessionSlot) -> bool) {
     let slots: Vec<SessionSlot> = svc
         .registry
         .lock()
         .unwrap()
         .values()
-        .filter(|slot| slot_matches_project_root(slot, &target_root))
+        .filter(|slot| matches(slot))
         .cloned()
         .collect();
     for session_slot in slots {

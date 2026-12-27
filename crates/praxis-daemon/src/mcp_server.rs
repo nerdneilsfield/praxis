@@ -997,7 +997,7 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
                     scope: SearchScope {
                         session_id,
                         project: Some(workspace),
-                        group: None,
+                        ..Default::default()
                     },
                     kinds: None,
                     before: None,

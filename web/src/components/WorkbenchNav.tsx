@@ -20,11 +20,18 @@ function Inbox({ close }: { close(): void }) {
   </dialog>;
 }
 
+export function PairAction({host, gateway}: {host: string; gateway: boolean}) {
+  const [open, setOpen] = useState(false);
+  return <>
+    <button className="pair-action" aria-label="配对" title="配对设备" onClick={() => setOpen(true)}><QrCode size={16}/></button>
+    {open && <PairDevices host={host} gateway={gateway} onClose={() => setOpen(false)} />}
+  </>;
+}
+
 export function WorkbenchNav({ bots, host, count, gateway, openHub, onChat, chrome, children }: {
   bots: boolean; host: string; count: number; gateway: boolean; openHub?: () => void; onChat(): void; chrome: string; children?: ReactNode;
 }) {
-  const [panel, setPanel] = useState<"devices" | "inbox" | null>(null);
-  const close = () => setPanel(null);
+  const [inbox, setInbox] = useState(false);
   return <>
     <header aria-label="工作台" className={`workbench-nav relative z-10 flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-shell)] text-xs text-[var(--text-secondary)] ${chrome}`}>
       {bots && <a href="#" onClick={onChat} className="inline-flex items-center gap-1 px-2"><MessageSquare size={15}/>Chat</a>}
@@ -35,13 +42,12 @@ export function WorkbenchNav({ bots, host, count, gateway, openHub, onChat, chro
       </div>
       {children}
       <a href="#/bots" aria-label="Bots" title="Bots" aria-current={bots ? "page" : undefined} className="bots-entry inline-flex"><Bot size={17}/><span className="hidden xl:inline">Bots</span></a>
-      <button onClick={() => setPanel("inbox")} title="统一待办" aria-label={count ? `统一待办，${count} 项` : "统一待办"}>
+      <button onClick={() => setInbox(true)} title="统一待办" aria-label={count ? `统一待办，${count} 项` : "统一待办"}>
         <ClipboardList size={16}/>
         {count > 0 && <b className="tabular text-[var(--warn)]">{count > 99 ? "99+" : count}</b>}
       </button>
-      <button className="pair-action" aria-label="配对" title="配对设备" onClick={() => setPanel("devices")}><QrCode size={16}/></button>
+      {bots && <PairAction host={host} gateway={gateway} />}
     </header>
-    {panel === "devices" && <PairDevices host={host} gateway={gateway} onClose={close}/>}
-    {panel === "inbox" && <Inbox close={close}/>}
+    {inbox && <Inbox close={() => setInbox(false)}/>}
   </>;
 }

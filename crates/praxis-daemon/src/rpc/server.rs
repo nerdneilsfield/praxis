@@ -448,6 +448,11 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking_default(&mut module, "models/list", handlers::models_list);
     register_blocking_default(&mut module, "workspace/list", handlers::workspace_list);
     register_blocking(&mut module, "workspace/trust", handlers::workspace_trust);
+    register_blocking_default(
+        &mut module,
+        "workspace/trustDefault",
+        handlers::workspace_trust_default,
+    );
     register_blocking(&mut module, "workspace/create", handlers::workspace_create);
     register_blocking(&mut module, "workspace/git", handlers::workspace_git);
     register_blocking(

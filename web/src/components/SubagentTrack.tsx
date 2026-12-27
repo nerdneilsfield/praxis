@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { rpc } from "../rpc/connection";
 import { newClientMsgId } from "../rpc/client";
+import { activityText } from "../utils/activity";
 import type { SessionSummary } from "../rpc/types.generated";
 import { useAppStore, type PendingDecisionItem } from "../stores/app";
 
@@ -145,7 +146,7 @@ export const SubagentTrackPill: React.FC<SubagentTrackPillProps> = ({
     <button
       type="button"
       onClick={onToggle}
-      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 text-xs hover:bg-[var(--bg-hover)]"
+      className="agent-status inline-flex shrink-0 items-center gap-1 rounded px-1.5 text-xs hover:bg-[var(--bg-hover)]"
       aria-label={`子代理 ${counts.total}，${counts.running} 个运行中，${counts.waitingDecision} 个待批复`}
       style={{
         background: expanded ? "var(--accent-soft)" : undefined,
@@ -452,7 +453,7 @@ const SubagentTrackInner: React.FC<{
                     </span>
                   )}
                   <span
-                    className="max-w-[140px] shrink-0 truncate font-medium"
+                    className="max-w-[25%] shrink-0 truncate font-medium"
                     style={{ color: "var(--text-primary)" }}
                     title={label}
                   >
@@ -460,7 +461,7 @@ const SubagentTrackInner: React.FC<{
                   </span>
                   {modelOrProfile && (
                     <span
-                      className="mono max-w-[120px] shrink-0 truncate rounded px-1.5 py-0.5 text-[10px]"
+                      className="mono hidden max-w-[120px] shrink-0 truncate xl:inline rounded px-1.5 py-0.5 text-[10px]"
                       style={{
                         background: "var(--bg-elevated)",
                         color: "var(--text-secondary)",
@@ -481,6 +482,10 @@ const SubagentTrackInner: React.FC<{
                     title={snippet}
                   >
                     {snippet}
+                  </span>
+                  <span aria-hidden="true" className="text-[var(--text-muted)]">｜</span>
+                  <span className="mono min-w-0 flex-1 truncate text-[11px]" title={session.activity ?? undefined}>
+                    {needsDecision ? "等待批复" : isBusy ? activityText(session.activity || "waiting") : isError ? "已停止" : "空闲"}
                   </span>
                 </div>
 

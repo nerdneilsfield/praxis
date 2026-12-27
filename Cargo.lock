@@ -4023,6 +4023,7 @@ dependencies = [
  "jsonwebtoken",
  "oauth2",
  "praxis-logging",
+ "praxis-policy",
  "praxis-protocol",
  "rand 0.10.5",
  "reqwest",
@@ -4157,8 +4158,10 @@ name = "praxis-policy"
 version = "0.7.7"
 dependencies = [
  "praxis-protocol",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
+ "shellexpand",
 ]
 
 [[package]]

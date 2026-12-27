@@ -14,6 +14,7 @@ const SEARCH_BODY_SQL: &str = "CASE e.kind
     WHEN 'agent_report' THEN concat_ws(char(10), e.payload->>'summary',
         e.payload->>'validation', e.payload->>'blockers')
     WHEN 'turn_failed' THEN e.payload->>'reason'
+    WHEN 'execution_started' THEN concat_ws(char(10), e.payload->>'tool', e.payload->>'command')
     WHEN 'execution_finished' THEN substr(e.payload->>'error', 1, 512)
 END";
 
@@ -37,6 +38,11 @@ pub fn extract_search_body(kind: &str, turn: &str, payload: &Value) -> Option<St
             parts.join("\n")
         }
         "turn_failed" => payload.get("reason").and_then(Value::as_str)?.to_owned(),
+        "execution_started" => ["tool", "command"]
+            .into_iter()
+            .filter_map(|key| payload[key].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
         "execution_finished" => payload
             .get("error")
             .and_then(Value::as_str)?
@@ -71,38 +77,37 @@ pub fn index_event(
 /// Backfill `events_fts` for every searchable event in the database.
 /// Called inside the v20 -> v21 migration transaction.
 pub fn backfill_fts(tx: &Transaction<'_>) -> Result<()> {
-    index_events_where(tx, None)
+    index_events_where(
+        tx,
+        "e.kind IN ('user_message','turn_finished','agent_report','turn_failed','execution_finished')",
+        [],
+    )
 }
 
 /// Index every searchable event belonging to one session (e.g. after bulk fork copy).
 pub fn index_session_events(tx: &Transaction<'_>, session: &str) -> Result<()> {
-    index_events_where(tx, Some(session))
+    index_events_where(
+        tx,
+        "e.session_id=?1 AND e.kind IN ('user_message','turn_finished','agent_report','turn_failed','execution_finished','execution_started')",
+        [session],
+    )
 }
 
-fn index_events_where(tx: &Transaction<'_>, session: Option<&str>) -> Result<()> {
-    let sql = if session.is_some() {
-        format!(
-            "SELECT e.rowid, {SEARCH_BODY_SQL}
-             FROM events e
-             WHERE e.session_id = ?1
-               AND e.kind IN ('user_message','turn_finished','agent_report','turn_failed','execution_finished')
-               AND e.turn_id NOT LIKE 'compact-%'"
-        )
-    } else {
-        format!(
-            "SELECT e.rowid, {SEARCH_BODY_SQL}
-             FROM events e
-             WHERE e.kind IN ('user_message','turn_finished','agent_report','turn_failed','execution_finished')
-               AND e.turn_id NOT LIKE 'compact-%'"
-        )
-    };
+pub fn backfill_calls(tx: &Transaction<'_>) -> Result<()> {
+    index_events_where(tx, "e.kind='execution_started'", [])
+}
+
+fn index_events_where(
+    tx: &Transaction<'_>,
+    condition: &str,
+    args: impl rusqlite::Params,
+) -> Result<()> {
+    let sql = format!(
+        "SELECT e.rowid, {SEARCH_BODY_SQL} FROM events e WHERE {condition} AND e.turn_id NOT LIKE 'compact-%'"
+    );
     let mut select = tx.prepare(&sql)?;
     let mut insert = tx.prepare("INSERT INTO events_fts(rowid, tokens) VALUES (?1, ?2)")?;
-    let mut rows = if let Some(s) = session {
-        select.query(params![s])?
-    } else {
-        select.query([])?
-    };
+    let mut rows = select.query(args)?;
     while let Some(row) = rows.next()? {
         let cursor: i64 = row.get(0)?;
         let Some(body) = row.get::<_, Option<String>>(1)? else {
@@ -164,6 +169,9 @@ fn search_conn(
         // Keep a direct equality on session_id for the (session_id, seq) index.
         inner_where.push(format!("e.session_id = {}", push(sid.clone().into())));
     }
+    if !resolved.include_bots {
+        inner_where.push("s.bot_instructions IS NULL".to_owned());
+    }
     if let Some(ws) = &resolved.workspace {
         inner_where.push(format!("s.workspace = {}", push(ws.clone().into())));
     }
@@ -192,10 +200,40 @@ fn search_conn(
             push((u as f64).into())
         ));
     }
-    inner_where.push(
-        "e.kind IN ('user_message','turn_finished','agent_report','turn_failed','execution_finished')"
-            .to_owned(),
-    );
+    // Names can be edited without rewriting events. Match the current value once per
+    // session and use a real event cursor, so paging and scope checks stay identical.
+    let include_title = resolved
+        .kinds
+        .as_ref()
+        .map_or(has_fts, |ks| ks.iter().any(|k| k == "title"));
+    let title_matches = if include_title {
+        let mut stmt = db.prepare("SELECT id, name FROM sessions WHERE name IS NOT NULL")?;
+        let mut rows = stmt.query([])?;
+        let mut ids = Vec::<String>::new();
+        while let Some(row) = rows.next()? {
+            if resolved.matches_title(&row.get::<_, String>(1)?) {
+                ids.push(row.get(0)?);
+            }
+        }
+        if ids.is_empty() {
+            None
+        } else {
+            Some(push(serde_json::to_string(&ids)?.into()))
+        }
+    } else {
+        None
+    };
+    let scope = inner_where.join(" AND ");
+    let include_tools = resolved
+        .kinds
+        .as_ref()
+        .is_some_and(|ks| ks.iter().any(|k| k == "tool"));
+    let extra = if include_tools {
+        ",'execution_started'"
+    } else {
+        ""
+    };
+    inner_where.push(format!("e.kind IN ('user_message','turn_finished','agent_report','turn_failed','execution_finished'{extra})"));
     inner_where.push("e.turn_id NOT LIKE 'compact-%'".to_owned());
 
     let fts_join = if let Some(m) = &resolved.fts_match {
@@ -218,7 +256,7 @@ fn search_conn(
     }
 
     let score_col = if use_bm25 {
-        "-bm25(events_fts)"
+        "-bm25(events_fts) * CASE e.kind WHEN 'user_message' THEN 3.0 WHEN 'execution_started' THEN 1.5 ELSE 2.0 END"
     } else {
         "NULL"
     };
@@ -238,11 +276,17 @@ fn search_conn(
         format!("LIMIT {}", push(fetch_limit.into()))
     };
 
+    let titles = title_matches.map(|ids| format!(
+        "UNION ALL SELECT s.project,s.id,s.name,e.turn_id,e.seq,e.rowid,e.at,'title',s.name,{}
+         FROM sessions s JOIN events e ON e.rowid=(SELECT rowid FROM events WHERE session_id=s.id ORDER BY seq LIMIT 1)
+         WHERE s.id IN (SELECT value FROM json_each({ids})) AND {scope}", if use_bm25 {"4.0"} else {"NULL"}
+    )).unwrap_or_default();
     let sql = format!(
         "WITH content AS (
             SELECT s.project, s.id, s.name, e.turn_id, e.seq, e.rowid AS cursor, e.at,
                 CASE e.kind
                     WHEN 'user_message' THEN 'question'
+                    WHEN 'execution_started' THEN 'tool'
                     WHEN 'turn_finished' THEN 'answer'
                     WHEN 'agent_report' THEN 'report'
                     ELSE 'error'
@@ -253,6 +297,7 @@ fn search_conn(
             JOIN sessions s ON s.id = e.session_id
             {fts_join}
             WHERE {}
+            {titles}
         )
         SELECT project, id, name, turn_id, seq, cursor, at, category, body, score
         FROM content
@@ -316,6 +361,63 @@ mod tests {
     ) -> Result<SessionSearchResult> {
         let resolved = resolve_search(&params)?;
         search(state, &resolved, project, admitted)
+    }
+
+    #[test]
+    fn current_title_and_calls_respect_scopes_and_do_not_index_output() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("state");
+        let mut h = Session::create(
+            root.path(),
+            &state,
+            &SessionConfig::default(),
+            &json!({}),
+            None,
+            None,
+            |_, _| Ok(None),
+        )?;
+        h.event_in("t1", "turn_started", &json!({"kind":"message"}))?;
+        h.event_in(
+            "t1",
+            "execution_started",
+            &json!({"command":"cat src/taskQueue.rs", "tool":"shell"}),
+        )?;
+        h.event_in(
+            "t1",
+            "execution_finished",
+            &json!({"output":"hidden_marker"}),
+        )?;
+        super::super::rename_session(&state, &h.session, "清理队列-v1.4")?;
+        let find = |q: &str| {
+            run_search(
+                &state,
+                SessionSearchParams {
+                    query: q.into(),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+        };
+        assert_eq!(find("清理队列")?.items[0].kind, "title");
+        assert_eq!(find("kind:tool src/taskQueue.rs")?.items[0].kind, "tool");
+        assert!(find("kind:tool hidden_marker")?.items.is_empty());
+        assert!(
+            run_search(
+                &state,
+                SessionSearchParams {
+                    query: "清理".into(),
+                    ..Default::default()
+                },
+                None,
+                Some(&[])
+            )?
+            .items
+            .is_empty()
+        );
+        super::super::rename_session(&state, &h.session, "整理任务")?;
+        assert!(find("清理队列")?.items.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -619,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_v20_to_v21_backfills_and_delete_trigger_cleans_up() -> Result<()> {
+    fn migrations_backfill_messages_and_tool_calls_and_delete_trigger_cleans_up() -> Result<()> {
         let root = tempfile::tempdir()?;
         let state = root.path();
         {
@@ -636,6 +738,8 @@ mod tests {
                  VALUES ('s1','/work','/work','{}','snap');
                  INSERT INTO events(session_id,seq,turn_id,kind,payload,at)
                  VALUES ('s1',1,'t1','user_message','{\"content\":\"迁移测试 build_match\"}','2026-12-20T20:00:00+08:00');
+                 INSERT INTO events(session_id,seq,turn_id,kind,payload,at)
+                 VALUES ('s1',4,'t2','execution_started','{\"tool\":\"shell\",\"command\":\"cat src/taskQueue.rs\"}','2026-12-20T20:00:02+08:00');
                  INSERT INTO events(session_id,seq,turn_id,kind,payload,at)
                  VALUES ('s1',2,'compact-1','turn_finished','{\"text\":\"迁移测试 skipped\"}','2026-12-20T20:00:01+08:00');",
             )?;
@@ -658,6 +762,18 @@ mod tests {
         assert_eq!(hits.items.len(), 1);
         assert_eq!(hits.items[0].turn_id, "t1");
 
+        let calls = run_search(
+            state,
+            SessionSearchParams {
+                query: "kind:tool src/taskQueue.rs".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )?;
+        assert_eq!(calls.items.len(), 1);
+        assert_eq!(calls.items[0].seq, 4);
+        db.execute("DELETE FROM events WHERE session_id='s1' AND seq=4", [])?;
         // Deleting the event must clean up events_fts via events_fts_ad trigger.
         db.execute("DELETE FROM events WHERE session_id='s1' AND seq=1", [])?;
         let fts_count: i64 = db.query_row("SELECT count(*) FROM events_fts", [], |r| r.get(0))?;

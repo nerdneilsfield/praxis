@@ -2196,6 +2196,11 @@ impl Driver {
                             let rows = vec![
                                 popup::trust_row("on", "信任此项目"),
                                 popup::trust_row("off", "不信任此项目"),
+                                popup::trust_row(
+                                    "all-on",
+                                    "默认信任本机已有和新增工作区（单项决定优先）",
+                                ),
+                                popup::trust_row("all-off", "关闭本机默认信任"),
                             ];
                             tab_state.show_picker(
                                 PickerKind::Trust,
@@ -3576,6 +3581,23 @@ impl Driver {
                     let _ = tx.send(Msg::QueryDone(tab, result));
                 });
             }
+            Effect::TrustAll(set) => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let res: crate::rpc::types::WorkspaceTrustDefaultResult = client
+                            .request("workspace/trustDefault", serde_json::json!({"set":set}))
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok(format!(
+                            "本机默认信任已{}，单项决定优先",
+                            if res.trust_all { "开启" } else { "关闭" }
+                        ))
+                    }
+                    .await;
+                    let _ = tx.send(Msg::QueryDone(tab, result));
+                });
+            }
             Effect::Trust(set) => {
                 tokio::spawn(async move {
                     let result = async {
@@ -4258,7 +4280,7 @@ impl Driver {
                                 WorkspaceCreateParams {
                                     path,
                                     git_init: Some(git_init),
-                                    trust: Some(true),
+                                    trust: None,
                                     origin: None,
                                 },
                             )
