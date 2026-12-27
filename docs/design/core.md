@@ -185,6 +185,10 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 **工作上下文**是下一次模型请求需要的材料。系统提示、工具声明和入口快照构成稳定前缀，会话消息按序追加，大输出可通过 `outputId` 取回。
 
+Native 请求先写本次会话的角色和任务指引。Bot 在开头读到名称、职责和工作范围。运行中的 Praxis 提供通用指引，重开会话时沿用快照里的沙箱、技能目录、MCP 服务和项目文件。Daemon 托管的会话还会收到记忆、持久作业、定时任务与自动模式的用法。外部 ACP 客户端从 MCP 初始化响应读取工具指引。
+
+本机 Web 会话通过 `PRAXIS_WEB_URL` 给 shell 和 Python 提供运行地址。系统指令只说明何时使用这个变量。远端和终端会话切换时刷新指引，客户端信息不会追加为用户消息。模型可按主题调用 `await praxis.capabilities("history")`，再按命中记录回读原始事件和关联序号。
+
 **长期知识**由用户控制。新会话固定当时的全局指令（`~/.agents/AGENTS.md`、`<config_dir>/AGENTS.md`）、受信任项目的 `AGENTS.md` 与 `AGENTS.local.md`，以及对应的 `MEMORY.md`；重新连接沿用原快照，显式 `reload` 才采纳磁盘变化。整理记忆时模型只提出差异，由用户决定是否应用，不修改行为规范。
 
 ### 折叠、压缩与用户原话

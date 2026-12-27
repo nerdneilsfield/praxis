@@ -221,6 +221,31 @@ pub(crate) fn capabilities(
             "help(praxis.schedule.add)",
             daemon.or(control)
         ),
+        entry(
+            "schedule.list",
+            "await praxis.schedule.list() — existing scheduled tasks",
+            daemon
+        ),
+        entry(
+            "schedule.runs",
+            "await praxis.schedule.runs(id) — check previous executions",
+            daemon
+        ),
+        entry(
+            "auto.start",
+            "await praxis.auto.start(overnight=True) — request approval for autonomous work",
+            daemon.or(control)
+        ),
+        entry(
+            "agents",
+            "await praxis.agents() — find existing agents",
+            bridge
+        ),
+        entry(
+            "spawn",
+            "await praxis.spawn(prompt) — delegate to a new agent",
+            bridge
+        ),
         entry("agent.reuse", "help(praxis.reuse)", daemon),
         entry("models", "await praxis.models()", None),
         entry(
@@ -2366,6 +2391,9 @@ mod tests {
                 .find(|v| v["name"] == name)
                 .unwrap()
         };
+        for name in ["schedule.list", "schedule.runs", "auto.start"] {
+            assert_eq!(find(name)["available"], false, "{name} requires the daemon");
+        }
         assert_eq!(find("web.search")["available"], true);
         assert_eq!(find("web.search")["backend"], "auto");
         assert_eq!(find("web.fetch")["available"], true);

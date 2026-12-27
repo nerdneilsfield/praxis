@@ -3927,6 +3927,9 @@ fn substantial_work_prompts_reuse_once_and_records_actual_writes() -> Result<()>
     gateway.respond(python(
         r#"caps = await praxis.capabilities('memory.get')
 assert caps['capabilities'][0]['signature'] == 'praxis.memory.get(id)', caps
+ops = {c['name']:c for c in (await praxis.capabilities('schedule.'))['capabilities']}
+assert all(ops[k]['available'] and ops[k]['signature'] for k in ('schedule.list','schedule.runs'))
+assert not (await praxis.schedule.list())
 await praxis.todo.set([dict(text=t, status='done') for t in ('inspect','fix','verify')])
 print('ready to finish')"#,
     ))?;

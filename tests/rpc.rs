@@ -726,8 +726,12 @@ async fn bot_manages_registered_workspaces_and_keeps_its_role() -> Result<()> {
         .await?;
     let mut sub = client.subscribe_session(id, 0).await?;
     let first = gateway.next_request().await?;
-    assert!(first.to_string().contains("verify-every-result"));
-    assert!(first.to_string().contains("session_ids=ids"));
+    let instructions = first["instructions"].as_str().unwrap();
+    assert!(instructions.starts_with("You are Praxis Bot lead."));
+    assert!(!instructions.contains("a coding agent"));
+    assert!(instructions.contains("verify-every-result"));
+    assert!(instructions.contains("session_ids=ids"));
+    assert!(instructions.contains("praxis.schedule.runs(id)"));
     let code = format!(
         r#"from pathlib import Path
 assert Path('shared.txt').read_text() == 'draft'
@@ -848,7 +852,10 @@ async fn workspace_bot_only_coordinates_its_own_directory() -> Result<()> {
         )
         .await?;
     let request = gateway.next_request().await?;
-    assert!(request.to_string().contains("coordinate chats here"));
+    let instructions = request["instructions"].as_str().unwrap();
+    assert!(instructions.starts_with("You are Praxis Bot maintainer."));
+    assert!(instructions.contains("Work in this workspace"));
+    assert!(!instructions.contains("Global Bots share"));
     let code = format!(
         r#"import os
 assert os.getcwd() == {sub:?}

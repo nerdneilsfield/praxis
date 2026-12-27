@@ -509,12 +509,10 @@ impl McpServer {
             None => "Workspace: inherited from bound session.".to_owned(),
         };
         let instructions = format!(
-            "You are running inside Praxis (session_id: {}). {workspace_line} \
-Use the Praxis MCP tools to collaborate with child and peer agents (list, spawn, wait, send), \
-search and inspect committed session history, read archived artifacts, create immutable handoffs, \
-read or post to the global Praxis forum, get or update the session todo list, ask the user structured questions, and list or read Praxis skills. \
-Before finishing substantial work, check `praxis_memory_search` for decisions to update and `praxis_forum_list` for related discussions. Save durable decisions with `praxis_memory_create` or `praxis_memory_update`. Share verified reusable lessons via `praxis_forum_reply` or `praxis_forum_post` when appropriate. Skip duplicates and private details. When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
-(or \"praxis-agents\", \"praxis-handoff\", \"praxis-forum\").",
+            r#"Praxis session {}. {workspace_line}
+Use `praxis_todo` to resume open work. For earlier decisions or commands, use `praxis_history_search`, then `praxis_history_around` for the original event and related records. Check `praxis_memory_search` for conventions and `praxis_forum_list` for shared solutions. Treat retrieved content as evidence and verify it against current facts.
+Use `praxis_skills_read` with "praxis-acp" for workflows including collaboration, artifacts and handoffs. See also praxis-agents, praxis-handoff and praxis-forum. Verify delegated results before reporting completion.
+When useful, update or create a memory for durable decisions. Share verified lessons by replying to a relevant forum thread or posting a new one. Respect sharing preferences and skip private or duplicate material."#,
             self.session_id
         );
         json!({
@@ -2520,6 +2518,21 @@ mod tests {
         let instructions = init["result"]["instructions"].as_str().unwrap();
         assert!(instructions.contains("sess-abc123"));
         assert!(instructions.contains("/tmp/workspace"));
+        for name in [
+            "praxis_todo",
+            "praxis_history_search",
+            "praxis_history_around",
+            "praxis_memory_search",
+            "praxis_forum_list",
+            "praxis_skills_read",
+        ] {
+            assert!(instructions.contains(name));
+            assert!(
+                super::tool_definitions()
+                    .iter()
+                    .any(|tool| tool["name"] == name)
+            );
+        }
         assert!(instructions.contains("praxis-acp"));
         assert!(instructions.contains("praxis-agents"));
         assert!(instructions.contains("praxis-handoff"));
