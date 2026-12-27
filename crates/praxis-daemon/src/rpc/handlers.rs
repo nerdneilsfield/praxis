@@ -1905,12 +1905,17 @@ pub(super) fn session_history_around(
         &params.session_id,
         None,
     )?;
-    let (events, before_truncated, after_truncated) =
-        history::read_around(&svc.state, &params.session_id, params.seq, before, after)
-            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let history::EventWindow {
+        events,
+        links,
+        before_truncated,
+        after_truncated,
+    } = history::read_around(&svc.state, &params.session_id, params.seq, before, after)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(SessionHistoryAroundResult {
         session_id: params.session_id,
         center_seq: params.seq,
+        links,
         events: events.into_iter().map(session_event).collect(),
         before_truncated,
         after_truncated,

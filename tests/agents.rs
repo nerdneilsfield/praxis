@@ -3909,6 +3909,87 @@ fn session_ask_resolves_when_queued_question_is_redirected_or_group_cancelled() 
 }
 
 #[test]
+fn substantial_work_prompts_reuse_once_and_records_actual_writes() -> Result<()> {
+    let layout = Layout::new()?;
+    praxis::config::set_project_trust(&layout.state, &layout.workspace, true)?;
+    let mut gateway = Gateway::start()?;
+    let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let proc = exec(
+        &layout,
+        &gateway.base_url(),
+        false,
+        "check reusable evidence",
+    )?;
+    let request = || Duration::from_secs(10);
+    let first = gateway.request(request())?.to_string();
+    assert!(first.contains("praxis.capabilities('history')"));
+    assert!(!first.contains("Before finishing this task"));
+    gateway.respond(python(
+        r#"caps = await praxis.capabilities('memory.get')
+assert caps['capabilities'][0]['signature'] == 'praxis.memory.get(id)', caps
+await praxis.todo.set([dict(text=t, status='done') for t in ('inspect','fix','verify')])
+print('ready to finish')"#,
+    ))?;
+    let next = gateway.request(request())?;
+    assert!(
+        tool_blob(&next).contains("ready to finish"),
+        "{}",
+        tool_blob(&next)
+    );
+    assert!(next.to_string().contains("Before finishing this task"));
+    assert!(next.to_string().contains("check praxis.memory.search"));
+    gateway.respond(python(
+        r#"assert not (await praxis.forum.list(search='queue-cursor'))['posts']
+post = await praxis.forum.post('queue-cursor', 'Use the event cursor', category='findings')
+assert (await praxis.forum.get(post['id']))['post']['title'] == 'queue-cursor'
+m = await praxis.memory.create('queue-cursor', 'Use the event cursor')
+assert (await praxis.memory.get(m.id)).source_session_id == praxis.self.id
+assert (await praxis.memory.search('queue-cursor'))[0].score is not None
+print('saved both')"#,
+    ))?;
+    let last = gateway.request(request())?;
+    assert!(
+        tool_blob(&last).contains("saved both"),
+        "{}",
+        tool_blob(&last)
+    );
+    assert!(!last.to_string().contains("Before finishing this task"));
+    gateway.respond(final_answer("done"))?;
+    finish(proc)?;
+    let session = parent_id(&layout.state)?;
+    let finished = payloads(&layout.state, &session, "turn_finished")?;
+    assert_eq!(
+        finished[0]["suggestions"],
+        json!({"memory": false, "forum": false})
+    );
+    let second = exec(&layout, &gateway.base_url(), false, "recover queue-cursor")?;
+    let resumed = gateway.request(request())?.to_string();
+    assert!(resumed.contains("Use the event cursor"));
+    assert!(resumed.contains("Related shared forum threads"));
+    assert!(!resumed.contains("Before finishing this task"));
+    gateway.respond(python(
+        r#"m = (await praxis.memory.search('queue-cursor'))[0]
+assert m.source_session_id != praxis.self.id
+page = await praxis.history.search(session=m.source_session_id, kinds=['question'])
+win = await praxis.history.around(page.items[0], before=0, after=0)
+assert win.events[0].text == 'check reusable evidence'
+thread = (await praxis.forum.list(search='queue-cursor'))['posts'][0]
+await praxis.forum.reply(thread['id'], 'Verified from the original question')
+print('recovered source')"#,
+    ))?;
+    let reply = gateway.request(request())?;
+    assert!(
+        tool_blob(&reply).contains("recovered source"),
+        "{}",
+        tool_blob(&reply)
+    );
+    gateway.respond(final_answer("verified"))?;
+    finish(second)?;
+    drop(daemon);
+    Ok(())
+}
+
+#[test]
 fn model_and_user_todo_updates_reach_the_next_request() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;

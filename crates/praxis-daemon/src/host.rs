@@ -225,12 +225,12 @@ pub(crate) fn capabilities(
         entry("models", "await praxis.models()", None),
         entry(
             "history.search",
-            "await praxis.history.search(since='7d', kinds=['answer'], include_bots=False) or help(praxis.history.search)",
+            "await praxis.history.search(query, since='7d', kinds=['answer']) — SearchPage.items, next_before. Filter by title, question, answer, report, error, tool or output",
             None
         ),
         entry(
             "history.around",
-            "await praxis.history.around(session, seq)",
+            "await praxis.history.around(hit, before=0, after=0) — original event, payload and links to source, replacement, execution and summary events",
             None,
         ),
         web_entry(
@@ -263,6 +263,76 @@ pub(crate) fn capabilities(
             crawl_reason,
             web_caps.crawl_mcp.as_deref(),
         ),
+        entry(
+            "history.read",
+            "await praxis.history.read(after=seq) — current session event text",
+            None
+        ),
+        entry(
+            "sessions",
+            "await praxis.sessions() — visible chats, parent IDs and workspaces",
+            None
+        ),
+        entry(
+            "Session.calls",
+            "await praxis.session(id).calls(turn_id=turn) — commands, failures and archived output",
+            None
+        ),
+        entry(
+            "Session.history",
+            "await praxis.session(id).history(turn_id=turn) — events in sequence order",
+            None
+        ),
+        entry(
+            "Session.compactions",
+            "await praxis.session(id).compactions() — summary boundaries",
+            daemon
+        ),
+        entry(
+            "todo.get",
+            "await praxis.todo.get() — resume current tasks",
+            None
+        ),
+        entry(
+            "todo.set",
+            "await praxis.todo.set(items) — replace the task list",
+            None
+        ),
+        entry(
+            "todo.update",
+            "await praxis.todo.update(id, status='done') — report task progress",
+            None
+        ),
+        entry(
+            "goal.get",
+            "await praxis.goal.get() — current objective and verification",
+            None
+        ),
+        entry(
+            "goal.set",
+            "await praxis.goal.set(text) — set the objective",
+            None
+        ),
+        entry(
+            "goal.done",
+            "await praxis.goal.done(summary) — verify completion",
+            None
+        ),
+        entry(
+            "context.fold",
+            "await praxis.context.fold(through=seq) — hide verbose tool results",
+            None
+        ),
+        entry(
+            "context.compact",
+            "await praxis.context.compact(instructions) — summarize long context",
+            None
+        ),
+        entry(
+            "skills.read",
+            "await praxis.skills.read(name) — workflow instructions",
+            None
+        ),
         entry("context.status", "await praxis.context.status()", None),
         entry("skills.list", "await praxis.skills.list()", None),
         entry(
@@ -273,7 +343,7 @@ pub(crate) fn capabilities(
         entry("handoff.read", "praxis host handoff show <ID>", daemon),
         entry(
             "forum.list",
-            "await praxis.forum.list(...) — list or search global multi-agent forum posts",
+            "await praxis.forum.list(search=topic) — matching posts and replies in the shared forum",
             None,
         ),
         entry(
@@ -303,10 +373,15 @@ pub(crate) fn capabilities(
         ),
         entry("ports.list", "await praxis.ports.list()", daemon),
         entry("ports.close", "await praxis.ports.close(id)", daemon),
+        entry(
+            "memory.get",
+            "await praxis.memory.get(id) — full record and source_session_id",
+            daemon
+        ),
         entry("memory.list", "await praxis.memory.list(...)", daemon),
         entry(
             "memory.search",
-            "await praxis.memory.search(query, ...)",
+            "await praxis.memory.search(query) — ranked MemoryItem list with source_session_id",
             daemon
         ),
         entry(
@@ -320,7 +395,11 @@ pub(crate) fn capabilities(
             daemon
         ),
         entry("memory.delete", "await praxis.memory.delete(id)", daemon),
-        entry("mcp.tools", "await praxis.mcp.servers()", bridge.or(mcp)),
+        entry(
+            "mcp.tools",
+            "await praxis.mcp.tools(server)",
+            bridge.or(mcp)
+        ),
         entry(
             "mcp.search",
             "await praxis.mcp.search(query)",
@@ -1042,6 +1121,8 @@ pub enum Request {
     PortsList,
     #[serde(rename = "ports.close")]
     PortsClose { id: String },
+    #[serde(rename = "memory.get")]
+    MemoryGet { id: String },
     #[serde(rename = "memory.list")]
     MemoryList {
         #[serde(default)]
@@ -1104,6 +1185,8 @@ pub enum Request {
 
 #[derive(Subcommand)]
 pub enum Action {
+    /// Inspect available runtime APIs, permissions and reasons for unavailable operations
+    Capabilities,
     /// Read the output of an earlier program by its outputId
     #[command(subcommand)]
     Output(Output),
@@ -1200,7 +1283,7 @@ pub enum History {
         #[arg(long, default_value_t = -1)]
         limit: i64,
     },
-    /// Search committed session events (questions, answers, reports, errors)
+    /// Search committed history, including kind:tool, kind:output and contains:fragment
     Search(Box<HistorySearchArgs>),
     /// Read events surrounding a sequence number
     Around {
@@ -1518,6 +1601,8 @@ pub enum Ports {
 
 #[derive(Subcommand)]
 pub enum Memory {
+    /// Read a memory and its source by ID or unique prefix
+    Get { id: String },
     /// List persistent memories
     List {
         #[arg(long)]
@@ -1787,6 +1872,7 @@ pub(crate) fn mcp_failure(error: Box<dyn error::Error>) -> Box<dyn error::Error>
 
 fn to_request(action: Action) -> Result<Request> {
     Ok(match action {
+        Action::Capabilities => Request::Capabilities,
         Action::Output(Output::Lines {
             id,
             offset,
@@ -2072,6 +2158,7 @@ fn to_request(action: Action) -> Result<Request> {
         Action::Ports(Ports::Forward { port, label }) => Request::PortsForward { port, label },
         Action::Ports(Ports::List) => Request::PortsList,
         Action::Ports(Ports::Close { id }) => Request::PortsClose { id },
+        Action::Memory(Memory::Get { id }) => Request::MemoryGet { id },
         Action::Memory(Memory::List {
             scope,
             kind,

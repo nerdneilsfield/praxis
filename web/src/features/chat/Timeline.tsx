@@ -35,6 +35,7 @@ import {
   Sparkles,
   Star,
   Terminal,
+  X,
 } from "lucide-react";
 import { rpc } from "../../rpc/connection";
 import { newClientMsgId } from "../../rpc/client";
@@ -1608,6 +1609,28 @@ export function ExportChatButton({ sessionId, menuItem }: { sessionId: string; m
   );
 }
 
+function TurnSuggestions({ sessionId, workspace, seq, answer, memory, forum }: {
+  sessionId: string; workspace: string; seq: number; answer: string; memory: boolean; forum: boolean;
+}) {
+  const dismissed = useAppStore(s => s.dismissedSuggestions[sessionId]);
+  if (dismissed === seq || (!memory && !forum)) return null;
+  function dismiss() {
+    useAppStore.setState(s => ({ dismissedSuggestions: { ...s.dismissedSuggestions, [sessionId]: seq } }));
+  }
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-1 text-xs text-[var(--text-muted)] [&_button]:rounded-md [&_button]:px-2 [&_button]:py-1.5 [&_button:hover]:bg-[var(--bg-hover)]">
+      <Sparkles size={13} /> <span>留给下次使用</span>
+      {memory && <button type="button" className="text-[var(--accent)]" onClick={() => {
+        window.dispatchEvent(new CustomEvent("praxis:trigger-memory-digest", { detail: { sessionId, workspace } }));
+      }}>预览会话记忆</button>}
+      {forum && <button type="button" className="text-[var(--accent)]" onClick={() => {
+        useAppStore.setState({ forumDraft: { body: answer, workspace }, viewMode: "forum", panelOverlay: null, activeTerminalTabId: null });
+      }}>起草论坛帖</button>}
+      <button type="button" aria-label="关闭本轮建议" onClick={dismiss}><X size={13} /></button>
+    </div>
+  );
+}
+
 interface TimelineRowProps {
   exportSelected: boolean;
   exportSelecting: boolean;
@@ -1642,6 +1665,7 @@ interface TimelineRowProps {
   favoritedTarget?: { postId: string; replyId: string };
   favoriteBusy?: boolean;
   execCount?: number;
+  suggestions?: { memory: boolean; forum: boolean };
   showCheckpoint?: boolean;
   canRevert?: boolean;
 }
@@ -1681,6 +1705,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     favoritedTarget,
     favoriteBusy = false,
     execCount = 0,
+    suggestions,
     showCheckpoint = false,
     canRevert = false,
   }) => {
@@ -2039,6 +2064,8 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
             <TimelineMedia key={`${sessionId}-${item.seq}-${index}`} sessionId={sessionId}
               media={media} onOpenLightbox={onOpenLightbox} />
           ))}
+          {suggestions && item.text && <TurnSuggestions {...suggestions} sessionId={sessionId}
+            workspace={workspace} seq={item.seq} answer={item.text} />}
           {showCheckpoint && execCount > 0 && (
             <div
               className="mt-2 inline-flex flex-wrap items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px]"
@@ -2765,6 +2792,18 @@ export const Timeline: React.FC<TimelineProps> = ({
   }, []);
 
   const [continuing, setContinuing] = useState(false);
+  const latestSuggestions = useMemo(() => {
+    if (busy || detachedWindow) return;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i];
+      if (event.kind === "turn_finished") {
+        const suggestions = (event.payload as { suggestions?: { memory: boolean; forum: boolean } })?.suggestions;
+        if (suggestions) return { turnId: event.turn_id, suggestions };
+        return;
+      }
+      if (["turn_started", "user_message", "turn_failed", "turn_cancelled"].includes(event.kind)) return;
+    }
+  }, [busy, detachedWindow, events]);
   const interrupted = useMemo(() => {
     if (busy || detachedWindow) return;
     for (let i = events.length - 1; i >= 0; i--) {
@@ -4111,6 +4150,8 @@ export const Timeline: React.FC<TimelineProps> = ({
                         favoritingKeys.has(`${sessionId}:${item.seq}`)
                       }
                       execCount={execCount}
+                      suggestions={item.kind === "assistant" && latestSuggestions?.turnId === item.turnId &&
+                        lastAssistantSeqByTurn.get(item.turnId) === item.seq ? latestSuggestions.suggestions : undefined}
                       showCheckpoint={showCheckpoint}
                       canRevert={canRevert}
                     />

@@ -30,7 +30,7 @@ Bash 解释器里通过 `praxis host agent spawn` 与 `wait` 组合调用子会�
 
 ```python
 # 会话、子会话与组，语义见 agents.md 与 orchestration.md
-async def capabilities() -> dict[str, Any]
+async def capabilities(query: str | None = None) -> dict[str, Any]
 async def submit_report(summary: str, *, validation: str | None = None, blockers: str | None = None, data: Any = None) -> None
 report.submit(summary: str, *, validation: str | None = None, blockers: str | None = None, data: Any = None) -> None
 async def show_image(source, *, name: str | None = None) -> dict
@@ -144,9 +144,11 @@ class Group:
 
 # 历史与输出
 history.search(
-    query: str,
+    query: str = "",
     *,
     session=None,
+    workspace: str | None = None,
+    include_bots: bool = True,
     project: str | None = None,
     group: str | None = None,
     kinds=None,
@@ -277,6 +279,8 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 
 返回值是 `dataclass`，字段名与宿主 JSON 一致（如 `nextOffset`、`taskId`、`exitCode`、`meter`、`seq`）。`skills.read` 返回正文文本，`context.fold` 返回折叠到的 `seq`，`context.unfold` 返回 `None`。`Chunk` 由 `Process.read` 与 `Job.read` 共用，字段为 `text: str`、`nextOffset: int`、`eof: bool`、`exitCode: int | None`、`running: bool` 与 `capped: bool = False`。
 
+`await praxis.capabilities("memory")` 按名称、用法和说明筛选能力。能解析到 SDK 方法的条目还会显示 `signature` 和 `description`。`available` 和 `reason` 由宿主决定。
+
 `capabilities()` 对应只读宿主请求 `capabilities`，返回 `workspace`、`permissions`、`model`、`context_window` 与 `capabilities` 列表（每项含 `name`、`available`、`reason`、`help`，`web.*` 项另含 `backend`），不启动作业；回合内调用会按与运行时相同的顺序按需探测已启用的 MCP 服务并复用缓存，`/status`（`session/show`）只读 MCP 缓存不阻塞连接。底层 `host::capabilities` 按 `Access`（`Daemon`、`Foreground`、`Bridge { control }`）、沙箱模式、网页配置与已启用 MCP 服务计算可用性：`process.start`、`jobs.start`、`handoff.create`、`mcp.tools`、`process.network`、`workspace.write` 与 `web.*` 在远程 `Bridge` 下不可用，`jobs.start`/`jobs.get`/`jobs.stop`/`schedule.add`/`handoff.create`/`handoff.read` 在 `Foreground` 下提示需要 daemon，`jobs.stop`/`schedule.add` 在未授权 `control` 的 `Bridge` 下不可用，`process.network` 与 `workspace.write` 另受沙箱限制，`web.crawl` 仅在发现 CRW/Firecrawl MCP 爬取工具时可用，`models`、`history.search`、`history.around`、`context.status` 与 `skills.list` 始终可用。完整签名可通过 `help(praxis)` 与 `help(praxis.jobs.start)` 等查看，TUI `/status` 也展示同一份能力列表。
 
 `praxis.jobs` 是由 Daemon 托管、跨回合存活的持久作业，在 `exec --foreground` 下返回 `denied`。`jobs.start(command, *, name=None, wake=False)` 在当前会话生效的沙箱、权限与环境（含 `plan` 模式与会话权限覆盖）下启动进程组，返回 `Job`（字段含 `id`、`session_id`、`turn_id`、`command`、`cwd`、`state`、`output_id`、`wake`、`wake_status`、`created_at`、`running`、`name`、`pid`、`exit_code`、`reason`、`stopped_by`、`wake_seq`、`started_at`、`ended_at`）。作业状态取 `starting | running | succeeded | failed | stopped | interrupted`（Daemon 重启后未完成作业由 `recover_jobs` 记为 `interrupted` 并写入 `job_exited`）。`jobs.list(session=None, state=None)` 列作业；`jobs.get(ref, session=None)` 按精确 ID 或作用域内唯一名称查询，重名抛出 `ValueError` 并列出候选。`Job.read(offset=0, limit=None, tail_bytes=None)` 默认读 8 KiB、单次上限 64 KiB（超出时 `capped=True`），返回 `Chunk`（`jobs/read` RPC 另含 `state`，经 `_take(Chunk, ...)` 过滤）；`tail_bytes` 从末尾按 UTF-8 字符边界（跳过开头最多 3 个续字节）读取，`tail_bytes=0`、`limit=0` 或将 `tail_bytes` 与非零 `offset` 组合均返回 `invalid`（`ValueError`），并在读取前顺带观测自然退出。`Job.wait(timeout=None)` 每 `0.05` 秒轮询 `status()` 直至 `not running` 并返回终态 `Job`（超时抛 `TimeoutError`）。`Job.stop()` 终止进程组、记录 `stopped_by`（宿主调用为 `model:<caller>`，远程为 `origin:<channel>:<user>`，其余为 `user`）、发出 `state="stopped"` 的 `job_exited` 并跳过自动唤醒；模型调用 `jobs.read`/`jobs.stop` 时只允许操作本会话自己的作业（否则返回 `denied`）。`wake=True` 时仅在自然退出（`succeeded`/`failed`）后向所属会话排队一条简洁唤醒消息，忙碌时重试，`wake_status` 取 `none | pending | delivered | skipped`。
@@ -346,7 +350,11 @@ if page.next_before is not None:
 
 `workspace` 精确匹配目录，`project` 匹配同项目的工作区。可叠加 `group`、`session`、`until` 或 `query`。默认包含 Bot 对话。`since` 与 `until` 包含指定时间点，纯日期是主机当地零点。精确范围可传带时区的 RFC 3339 时间。使用 `recent` 时沿 `next_before` 翻页至空。
 
-查改名后的会话用 `kinds=["title"]`，查工具名和已执行命令用 `kinds=["tool"]`。默认正文搜索包含提问、回复、报告和错误；有关键词时也会匹配当前会话名。首问产生的展示标题随提问正文检索。工具命令按需查询，避免把执行查询的脚本本身当成对话结果。工具标准输出与模型内部推理不参与全文检索。`history.around` 读取命中点的持久化事件，`history.read` 可顺序读取本会话事件。模型没有输出或系统没有保存的内容无法还原。
+默认检索提问、回复、报告和错误，有关键词时还匹配当前会话名。`kinds=["title"]` 同时查名称和首问首行的前 60 个字符，`kinds=["tool"]` 查命令，`kinds=["output"]` 按需扫描执行完成事件的 `output`。用 `contains:taskQueue.rs` 匹配标识符或路径内部的子串，ASCII 忽略大小写。截断输出若有归档，可从 `await praxis.session(hit.session_id).calls(turn_id=hit.turn_id)` 选出对应调用，再用 `await call.output.search(text)` 查归档。
+
+`window = await praxis.history.around(hit, before=0, after=0)` 返回命中事件原文和同一会话的 `window.links`。用 `await praxis.history.around(window.session_id, link.seq)` 跟进来源、替换、工具执行、重放、折叠或摘要。压缩记录标明原文起止序号。`await praxis.sessions()` 返回可见会话的 `parent_id` 和 `fork_parent_id`，未记录的关系为空。
+
+`await praxis.memory.get(id)` 按 ID 或唯一前缀读取记忆。`memory.search` 的命中项带 `score`、`reason` 和可选的 `source_session_id`。有来源时，可按会话查找原始问题、回答和工具证据。原生 Agent 只在工作达到收尾条件时得到一次提醒。它可以更新已有记忆，先检索论坛再回复或发帖，也可以跳过。外部 ACP Agent 通过 MCP 说明发现能力，是否使用由外部 Agent 决定。
 
 ## Bot 跨项目派活
 

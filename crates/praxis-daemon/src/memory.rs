@@ -1427,6 +1427,14 @@ pub fn resolve_memory_id(ctx: &MemoryContext, reference: &str) -> Result<String>
     Ok(id)
 }
 
+pub(crate) fn automatic_enabled(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM memory_settings WHERE key='mode' AND value='off')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 /// Read persisted memory settings, returning defaults when unset or uninitialized.
 pub fn get_settings(ctx: &MemoryContext) -> Result<MemorySettings> {
     let mut settings = MemorySettings::default();
@@ -2004,6 +2012,7 @@ pub fn list_memories(ctx: &MemoryContext, filter: &MemoryListFilter) -> Result<V
 struct ExtractedTokens {
     fts_terms: Vec<String>,
     cjk_needles: Vec<String>,
+    literal: String,
 }
 
 /// Extract sanitized search tokens from free-form text.
@@ -2011,7 +2020,10 @@ struct ExtractedTokens {
 fn extract_search_tokens(raw: &str, min_ascii_len: usize) -> ExtractedTokens {
     let mut seen_fts = HashSet::new();
     let mut seen_cjk = HashSet::new();
-    let mut out = ExtractedTokens::default();
+    let mut out = ExtractedTokens {
+        literal: raw.trim().to_lowercase(),
+        ..Default::default()
+    };
     let mut current = String::new();
     let mut current_is_cjk = false;
 
@@ -2138,10 +2150,16 @@ fn query_fts_and_cjk_candidates(
         }
     }
 
-    if !tokens.cjk_needles.is_empty() {
-        let sql = format!("SELECT {MEMORY_COLUMNS} FROM memories");
+    // Look inside identifiers and paths too. Keep the full literal ahead of loose FTS hits.
+    if !tokens.cjk_needles.is_empty() || tokens.literal.len() >= 3 {
+        let sql = format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE ?1 OR instr(lower(title), ?2) OR instr(lower(content), ?2) OR instr(lower(tags), ?2)"
+        );
         let mut stmt = db.prepare(&sql)?;
-        let rows = stmt.query_map([], row_to_memory)?;
+        let rows = stmt.query_map(
+            params![!tokens.cjk_needles.is_empty(), tokens.literal],
+            row_to_memory,
+        )?;
         for item in rows {
             let record = item?;
             let haystack = format!(
@@ -2155,10 +2173,17 @@ fn query_fts_and_cjk_candidates(
                 .iter()
                 .filter(|needle| haystack.contains(needle.as_str()))
                 .count();
-            if hits == 0 {
+            let exact = if record.title.to_lowercase().contains(&tokens.literal) {
+                8.0
+            } else if haystack.contains(&tokens.literal) {
+                4.0
+            } else {
+                0.0
+            };
+            if hits == 0 && exact == 0.0 {
                 continue;
             }
-            let cjk_rel = (hits as f64) * 1.5;
+            let cjk_rel = (hits as f64) * 1.5 + exact;
             let score = candidate_score(cjk_rel, record.importance, record.updated_at, now);
             by_id
                 .entry(record.id.clone())
@@ -2253,12 +2278,16 @@ fn format_recall_line(memory: &MemoryRecord) -> String {
     let title = sanitize_recall_text(&memory.title);
     let content = sanitize_recall_text(&memory.content);
     format!(
-        "- [{}/{}{}] {}: {}",
+        "- [{}/{}{}] {}: {} (id {})",
         memory.scope.as_str(),
         memory.kind.as_str(),
         pinned_tag,
         title,
-        content
+        content,
+        sanitize_recall_text(&memory.id)
+            .chars()
+            .take(12)
+            .collect::<String>()
     )
 }
 
@@ -2319,7 +2348,14 @@ fn record_access(db: &Connection, ids: &[String], now: i64) -> Result<()> {
 /// Recall relevant persistent memories for the current turn under `MemorySettings` and trust rules.
 /// Overview `MEMORY.md` rows (`is_overview = true`) are skipped because `context::assemble` already injects them.
 pub fn recall_for_turn(ctx: &MemoryContext, query: &str) -> Result<Vec<RecalledMemory>> {
-    let settings = get_settings(ctx)?;
+    recall_with_settings(ctx, query, get_settings(ctx)?)
+}
+
+pub(crate) fn recall_with_settings(
+    ctx: &MemoryContext,
+    query: &str,
+    settings: MemorySettings,
+) -> Result<Vec<RecalledMemory>> {
     if settings.mode == MemoryMode::Off {
         return Ok(Vec::new());
     }
@@ -3197,6 +3233,8 @@ mod tests {
             }
         }
 
+        let inside = search_memories(&ctx, "QLit", &MemoryListFilter::default()).unwrap();
+        assert_eq!(inside[0].memory.id, m_punct.id);
         let cjk_hits = search_memories(&ctx, "中文", &MemoryListFilter::default()).unwrap();
         assert!(cjk_hits.iter().any(|r| r.memory.id == m_cjk.id));
 

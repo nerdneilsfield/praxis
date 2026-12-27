@@ -9902,6 +9902,7 @@ pub(crate) fn session_peers_op(
                 "bot_scope": row.is_bot.then_some(if row.workspace_bot { "workspace" } else { "global" }),
                 "archived": row.archived,
                 "parent": row.parent,
+                "fork_parent": row.fork_parent,
                 "status": status,
             })
         })

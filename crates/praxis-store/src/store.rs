@@ -1276,6 +1276,90 @@ pub fn read_page(
     Ok((events, has_more))
 }
 
+use praxis_protocol::protocol::HistoryLink;
+
+pub struct EventWindow {
+    pub events: Vec<Event>,
+    pub links: Vec<HistoryLink>,
+    pub before_truncated: bool,
+    pub after_truncated: bool,
+}
+
+// Only link existing rows. Forked sessions can intentionally omit the source queue.
+fn event_links(db: &Connection, session: &str, event: &Event) -> Result<Vec<HistoryLink>> {
+    let mut links = Vec::new();
+    let mut direct = db.prepare_cached("SELECT kind FROM events WHERE session_id=?1 AND seq=?2")?;
+    for key in [
+        "source_seq",
+        "replaces",
+        "goal_seq",
+        "from_seq",
+        "to_seq",
+        "through",
+    ] {
+        if let Some(seq) = event.payload[key].as_i64()
+            && seq > 0
+            && seq < event.seq
+            && let Some(kind) = direct
+                .query_row(params![session, seq], |r| r.get(0))
+                .optional()?
+        {
+            links.push(HistoryLink {
+                relation: key.into(),
+                seq,
+                kind,
+            });
+        }
+    }
+    let mut reverse = db.prepare_cached(
+        "SELECT seq,kind,CASE
+           WHEN kind='context_compact' THEN 'summarized_by'
+           WHEN kind='context_fold' THEN 'folded_by'
+           WHEN payload->>'replaces'=?2 THEN 'replaced_by'
+           ELSE 'referenced_by' END
+         FROM events WHERE session_id=?1 AND seq>?2 AND (
+           (kind='context_compact' AND ?2 BETWEEN payload->>'from_seq' AND payload->>'to_seq')
+           OR (kind='context_fold' AND ?3='execution_finished' AND payload->>'through'>=?2)
+           OR (kind IN ('inbox_queued','inbox_redirected','inbox_steered') AND payload->>'replaces'=?2)
+           OR (kind IN ('user_message','inbox_dismissed','message_pinned','message_unpinned') AND payload->>'source_seq'=?2)
+           OR (kind='goal_done' AND payload->>'goal_seq'=?2))
+         ORDER BY seq LIMIT 32")?;
+    let link = |r: &rusqlite::Row<'_>| {
+        Ok(HistoryLink {
+            seq: r.get(0)?,
+            kind: r.get(1)?,
+            relation: r.get(2)?,
+        })
+    };
+    for row in reverse.query_map(params![session, event.seq, event.kind], link)? {
+        links.push(row?);
+    }
+    if let Some(id) = event.payload["execution_id"]
+        .as_str()
+        .or_else(|| event.payload["replayed_from"].as_str())
+    {
+        let mut calls = db.prepare_cached(
+            "SELECT seq,kind,CASE WHEN payload->>'replayed_from'=?3 THEN 'replayed_by'
+              WHEN ?4 THEN 'replayed_from' ELSE 'execution' END
+             FROM events WHERE session_id=?1 AND seq!=?2 AND kind IN ('execution_started','execution_finished')
+               AND ((payload->>'execution_id'=?3 AND (?4 OR turn_id=?5)) OR payload->>'replayed_from'=?3)
+             ORDER BY seq LIMIT 32")?;
+        for row in calls.query_map(
+            params![
+                session,
+                event.seq,
+                id,
+                event.payload["replayed_from"].is_string(),
+                event.turn
+            ],
+            link,
+        )? {
+            links.push(row?);
+        }
+    }
+    Ok(links)
+}
+
 /// Read a read-only window of committed events centered around `center_seq`.
 /// Counting actual rows before/after handles sequence gaps and reports exact
 /// truncation flags without touching `read_through` or peer acknowledgements.
@@ -1285,7 +1369,7 @@ pub fn read_around(
     center_seq: i64,
     before: i64,
     after: i64,
-) -> Result<(Vec<Event>, bool, bool)> {
+) -> Result<EventWindow> {
     if center_seq < 1 {
         return Err("seq must be at least 1".into());
     }
@@ -1296,7 +1380,12 @@ pub fn read_around(
         return Err("after must be between 0 and 100".into());
     }
     if !state.join("history.db").exists() {
-        return Ok((Vec::new(), false, false));
+        return Ok(EventWindow {
+            events: vec![],
+            links: vec![],
+            before_truncated: false,
+            after_truncated: false,
+        });
     }
     let db = connect(&state.canonicalize()?)?;
     let mut prev = query_events(
@@ -1329,9 +1418,18 @@ pub fn read_around(
         next.pop();
     }
 
+    let links = match center.first() {
+        Some(event) => event_links(&db, session_id, event)?,
+        None => Vec::new(),
+    };
     prev.extend(center);
     prev.extend(next);
-    Ok((prev, before_truncated, after_truncated))
+    Ok(EventWindow {
+        events: prev,
+        links,
+        before_truncated,
+        after_truncated,
+    })
 }
 
 pub fn require_workspace(workspace: &Path, state: &Path, id: &str) -> Result<()> {
@@ -2175,6 +2273,7 @@ pub fn set_session_archived(state: &Path, id: &str, archived: bool) -> Result<Op
 
 /// One session row used when listing every session.
 pub struct SessionRow {
+    pub fork_parent: Option<String>,
     pub workspace: String,
     pub project: String,
     pub is_bot: bool,
@@ -2198,11 +2297,14 @@ pub fn peer_statuses(
     let db = connect(&state.canonicalize()?)?;
     let mut stmt = db.prepare(
         "SELECT id, name, parent_session, workspace, project, bot_instructions IS NOT NULL,
-        archived_at IS NOT NULL, workspace_bot FROM sessions WHERE ?1 IS NULL OR workspace=?1 ORDER BY rowid",
+        archived_at IS NOT NULL, workspace_bot,
+        (SELECT parent FROM session_forks WHERE child=sessions.id)
+        FROM sessions WHERE ?1 IS NULL OR workspace=?1 ORDER BY rowid",
     )?;
     let rows = stmt
         .query_map([workspace], |row| {
             Ok(SessionRow {
+                fork_parent: row.get(8)?,
                 workspace_bot: row.get(7)?,
                 workspace: row.get(3)?,
                 project: row.get(4)?,
@@ -6151,6 +6253,51 @@ mod tests {
     }
 
     #[test]
+    fn event_links_follow_persisted_evidence_outside_the_window() {
+        let mut fx = fixture();
+        for (kind, payload) in [
+            ("inbox_queued", json!({})),
+            ("inbox_steered", json!({"replaces":1})),
+            ("user_message", json!({"source_seq":2})),
+            ("execution_started", json!({"execution_id":"e1"})),
+            ("execution_finished", json!({"execution_id":"e1"})),
+            ("context_fold", json!({"through":5})),
+            ("context_compact", json!({"from_seq":3,"to_seq":5})),
+        ] {
+            fx.history.event_in("t1", kind, &payload).unwrap();
+        }
+        let related = |seq| {
+            let w = read_around(&fx.state, &fx.history.session, seq, 0, 0).unwrap();
+            assert_eq!(w.events.len(), 1);
+            w.links
+                .into_iter()
+                .map(|link| (link.relation, link.seq))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(related(1), [("replaced_by".to_string(), 2)]);
+        assert_eq!(
+            related(2),
+            [
+                ("replaces".to_string(), 1),
+                ("referenced_by".to_string(), 3)
+            ]
+        );
+        assert!(related(3).contains(&("source_seq".into(), 2)));
+        assert_eq!(
+            related(5),
+            [
+                ("folded_by".to_string(), 6),
+                ("summarized_by".to_string(), 7),
+                ("execution".to_string(), 4)
+            ]
+        );
+        assert_eq!(
+            related(7),
+            [("from_seq".to_string(), 3), ("to_seq".to_string(), 5)]
+        );
+    }
+
+    #[test]
     fn read_around_handles_gaps_truncation_and_validation() {
         let mut fx = fixture();
         let id = fx.history.session.clone();
@@ -6172,20 +6319,34 @@ mod tests {
             )
             .unwrap();
 
-        let (events, before_trunc, after_trunc) = read_around(&fx.state, &id, 4, 1, 1).unwrap();
+        let EventWindow {
+            events,
+            before_truncated: before_trunc,
+            after_truncated: after_trunc,
+            ..
+        } = read_around(&fx.state, &id, 4, 1, 1).unwrap();
         let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
         assert_eq!(seqs, vec![3, 4, 5]);
         assert!(before_trunc);
         assert!(!after_trunc);
 
-        let (center_only, before_trunc0, after_trunc0) =
-            read_around(&fx.state, &id, 3, 0, 0).unwrap();
+        let EventWindow {
+            events: center_only,
+            before_truncated: before_trunc0,
+            after_truncated: after_trunc0,
+            ..
+        } = read_around(&fx.state, &id, 3, 0, 0).unwrap();
         let seqs0: Vec<i64> = center_only.iter().map(|e| e.seq).collect();
         assert_eq!(seqs0, vec![3]);
         assert!(before_trunc0);
         assert!(after_trunc0);
 
-        let (wide, wb, wa) = read_around(&fx.state, &id, 3, 10, 10).unwrap();
+        let EventWindow {
+            events: wide,
+            before_truncated: wb,
+            after_truncated: wa,
+            ..
+        } = read_around(&fx.state, &id, 3, 10, 10).unwrap();
         let wseqs: Vec<i64> = wide.iter().map(|e| e.seq).collect();
         assert_eq!(wseqs, vec![1, 3, 4, 5]);
         assert!(!wb);

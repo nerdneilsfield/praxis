@@ -1007,6 +1007,8 @@ export interface AppStore {
   soundVolume: number;
   activeForumPostId: string | null;
   pendingForumTarget: { postId: string; replyId?: string } | null;
+  forumDraft: { body: string; workspace: string } | null;
+  dismissedSuggestions: Record<string, number>;
   forumUnreadCount: number;
   appNotifications: AppNotificationItem[];
   connectionState: ConnectionState;
@@ -1365,6 +1367,8 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   soundVolume: loadNumberPref("praxis-sound-volume", 0.55, 0.05, 1.0),
   activeForumPostId: null,
   pendingForumTarget: null,
+  forumDraft: null,
+  dismissedSuggestions: {},
   forumUnreadCount: 0,
   appNotifications: [],
   connectionState: "disconnected",

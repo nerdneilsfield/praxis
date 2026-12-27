@@ -301,6 +301,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
         win_payload = {
             "session_id": "s1",
             "center_seq": 7,
+            "links": [{"seq": 15, "kind": "context_compact", "relation": "summarized_by"}],
             "events": [
                 {"seq": 6, "turn_id": "t1", "kind": "user_message", "at": "t", "payload": {"content": "q"}},
                 {"seq": 7, "turn_id": "t1", "kind": "turn_finished", "at": "t", "payload": {"text": "a"}},
@@ -310,6 +311,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
         }
         async with FakeHost({"result": win_payload}) as host:
             win = await praxis.history.around(page.items[0], before=1, after=2)
+        self.assertEqual(win.links[0].seq, 15)
         self.assertEqual((win.session_id, win.center_seq, win.before_truncated, win.after_truncated), ("s1", 7, True, False))
         self.assertEqual([(e.seq, e.kind, e.text) for e in win.events], [(6, "user_message", "q"), (7, "turn_finished", "a")])
         self.assertEqual(

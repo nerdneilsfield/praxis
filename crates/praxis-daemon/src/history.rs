@@ -83,7 +83,17 @@ impl ProcessEmitter {
     }
 }
 
+/// Signals from successful operations in this turn. Never inferred from command text.
+#[derive(Default)]
+pub(crate) struct TurnKnowledge {
+    pub calls: usize,
+    pub completed: bool,
+    pub memory_saved: bool,
+    pub forum_shared: bool,
+}
+
 pub(crate) struct History {
+    pub knowledge: TurnKnowledge,
     pub db: PooledConnection,
     pub workspace: PathBuf,
     pub state: PathBuf,
@@ -415,6 +425,7 @@ impl History {
             event_lock_slot,
             cancellation: Cancellation::new(),
             processes,
+            knowledge: TurnKnowledge::default(),
             reverted: Vec::new(),
             seen: None,
             _lock: lock,
@@ -684,6 +695,7 @@ impl History {
     }
     pub fn begin_turn(&mut self) -> Result<()> {
         self.turn = self.peek_turn()?;
+        self.knowledge = TurnKnowledge::default();
         Ok(())
     }
 
@@ -720,6 +732,14 @@ impl History {
             }
         })?;
         self.seq = event.seq;
+        if turn == self.turn {
+            match kind {
+                "goal_done" => self.knowledge.completed = true,
+                "goal_set" => self.knowledge.completed = false,
+                "execution_finished" => self.knowledge.calls += 1,
+                _ => {}
+            }
+        }
         {
             let mut bus = self.bus.lock().unwrap();
             if let Some(sink) = &mut bus.sink {
@@ -782,7 +802,11 @@ impl History {
     }
 
     pub fn write_todo(&mut self, turn: &str, items: &[TodoItem]) -> Result<()> {
-        self.event_in(turn, "todo_updated", &todo::payload(items))
+        self.event_in(turn, "todo_updated", &todo::payload(items))?;
+        if turn == self.turn {
+            self.knowledge.completed = items.len() >= 3 && items.iter().all(|i| i.status == "done");
+        }
+        Ok(())
     }
 
     /// Replace the whole todo list with normalized caller items.

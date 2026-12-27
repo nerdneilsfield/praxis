@@ -513,7 +513,7 @@ impl McpServer {
 Use the Praxis MCP tools to collaborate with child and peer agents (list, spawn, wait, send), \
 search and inspect committed session history, read archived artifacts, create immutable handoffs, \
 read or post to the global Praxis forum, get or update the session todo list, ask the user structured questions, and list or read Praxis skills. \
-When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
+Before finishing substantial work, check `praxis_memory_search` for decisions to update and `praxis_forum_list` for related discussions. Save durable decisions with `praxis_memory_create` or `praxis_memory_update`. Share verified reusable lessons via `praxis_forum_reply` or `praxis_forum_post` when appropriate. Skip duplicates and private details. When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
 (or \"praxis-agents\", \"praxis-handoff\", \"praxis-forum\").",
             self.session_id
         );
@@ -982,7 +982,8 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
     }
 
     async fn tool_history_search(&self, args: &Value) -> std::result::Result<String, String> {
-        let query = required_str(args, "query")?.to_owned();
+        let query = optional_str(args, "query")?.unwrap_or_default();
+        let kinds = optional_str_array(args, "kinds")?;
         let session_id = match optional_str(args, "session_id")? {
             Some(target) => Some(self.ensure_same_workspace(&target).await?),
             None => None,
@@ -999,13 +1000,13 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
                         project: Some(workspace),
                         ..Default::default()
                     },
-                    kinds: None,
-                    before: None,
+                    kinds: (!kinds.is_empty()).then_some(kinds),
+                    before: optional_i64(args, "before")?,
                     limit: Some(limit),
                     origin: None,
                     exclude: Vec::new(),
-                    since: None,
-                    until: None,
+                    since: optional_str(args, "since")?,
+                    until: optional_str(args, "until")?,
                     sort: None,
                 },
             )
@@ -1827,14 +1828,18 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "praxis_history_search",
-            "description": "Search committed Praxis session history (questions, answers, reports, errors) scoped to the workspace.",
+            "description": "Search committed project history, newest first. Omit query to filter by time or kind. Use contains:fragment for literal matching, then praxis_history_around to read evidence.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Search query string."
+                        "description": "Search terms or filters."
                     },
+                    "kinds": {"type":"array", "items":{"type":"string", "enum":["title","question","answer","report","error","tool","output"]}},
+                    "since": {"type":"string", "description":"Inclusive lower bound, e.g. 7d"},
+                    "until": {"type":"string", "description":"Inclusive upper bound"},
+                    "before": {"type":"integer", "description":"next_before cursor"},
                     "session_id": {
                         "type": "string",
                         "description": "Optional session ID, prefix, or nickname filter."
@@ -1846,7 +1851,6 @@ fn tool_definitions() -> Vec<Value> {
                         "description": "Maximum number of hits to return (default 20)."
                     }
                 },
-                "required": ["query"],
             },
         }),
         json!({

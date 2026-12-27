@@ -227,14 +227,15 @@ export const ForumView: React.FC = () => {
   } | null>(null);
 
   // New post modal state
-  const [createOpen, setCreateOpen] = useState(false);
+  const draft = useAppStore((s) => s.forumDraft);
+  const [createOpen, setCreateOpen] = useState(Boolean(draft));
   const [newTitle, setNewTitle] = useState("");
-  const [newCategory, setNewCategory] = useState("general");
+  const [newCategory, setNewCategory] = useState(draft ? "findings" : "general");
   const [newTags, setNewTags] = useState("");
   const [newWorkspace, setNewWorkspace] = useState(
-    () => selectedWorkspace || defaultWorkspace || "",
+    () => draft?.workspace || selectedWorkspace || defaultWorkspace || "",
   );
-  const [newBody, setNewBody] = useState("");
+  const [newBody, setNewBody] = useState(draft?.body ?? "");
   const [newPreview, setNewPreview] = useState(false);
   const [submittingPost, setSubmittingPost] = useState(false);
 
@@ -271,12 +272,14 @@ export const ForumView: React.FC = () => {
     detailScrollRef.current?.scrollTo({ top: 0 });
   }, [activePostId]);
 
-  // Sync default workspace into new post form when modal opens
   useEffect(() => {
-    if (createOpen) {
-      setNewWorkspace(selectedWorkspace || defaultWorkspace || "");
-    }
-  }, [createOpen, selectedWorkspace, defaultWorkspace]);
+    if (draft) useAppStore.setState({ forumDraft: null });
+  }, [draft]);
+
+  function openNewPost() {
+    if (!newBody && !newTitle) setNewWorkspace(selectedWorkspace || defaultWorkspace || "");
+    setCreateOpen(true);
+  }
 
   const {
     data: listData,
@@ -629,7 +632,7 @@ export const ForumView: React.FC = () => {
             </button>
             <button
               type="button"
-              onClick={() => setCreateOpen(true)}
+              onClick={openNewPost}
               className="inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium hover:brightness-110"
               style={{
                 background: "var(--signal)",
@@ -856,7 +859,7 @@ export const ForumView: React.FC = () => {
                     </p>
                     <button
                       type="button"
-                      onClick={() => setCreateOpen(true)}
+                      onClick={openNewPost}
                       className="mt-3 inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium hover:brightness-110"
                       style={{
                         background: "var(--signal)",

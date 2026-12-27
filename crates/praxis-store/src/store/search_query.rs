@@ -65,6 +65,7 @@ impl TermMatcher {
 /// Structured result of parsing a raw search query string.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedQuery {
+    pub contains: Option<String>,
     pub positive: Vec<TermMatcher>,
     pub negative: Vec<TermMatcher>,
     pub kinds: Vec<String>,
@@ -97,6 +98,7 @@ impl ParsedQuery {
 /// Validated, merged search parameters ready for authorization and SQL execution.
 #[derive(Debug, Clone)]
 pub struct ResolvedSearch {
+    pub contains: Option<String>,
     pub include_bots: bool,
     pub workspace: Option<String>,
     pub positive: Vec<TermMatcher>,
@@ -114,7 +116,10 @@ pub struct ResolvedSearch {
 }
 
 impl ResolvedSearch {
-    pub fn matches_title(&self, title: &str) -> bool {
+    pub fn matches_body(&self, title: &str) -> bool {
+        if self.positive.is_empty() {
+            return !self.has_negative_match(title);
+        }
         let spans = tokenize_spans(title);
         self.positive.iter().all(|term| {
             spans
@@ -143,7 +148,9 @@ impl ResolvedSearch {
     }
 }
 
-const VALID_KINDS: [&str; 6] = ["title", "question", "answer", "report", "error", "tool"];
+const VALID_KINDS: [&str; 7] = [
+    "title", "question", "answer", "report", "error", "tool", "output",
+];
 
 pub fn is_cjk(c: char) -> bool {
     matches!(
@@ -297,7 +304,7 @@ pub fn parse_search_query(raw: &str) -> Result<ParsedQuery> {
 fn is_filter_key(key: &str) -> bool {
     matches!(
         key,
-        "kind" | "session" | "project" | "group" | "since" | "until" | "sort"
+        "kind" | "session" | "project" | "group" | "since" | "until" | "sort" | "contains"
     )
 }
 
@@ -339,7 +346,7 @@ fn validate_kind(kind: &str) -> Result<()> {
         Ok(())
     } else {
         Err(format!(
-            "invalid kind {kind:?}: expected title, question, answer, report, error or tool"
+            "invalid kind {kind:?}: expected title, question, answer, report, error, tool or output"
         )
         .into())
     }
@@ -362,6 +369,7 @@ fn apply_filter(parsed: &mut ParsedQuery, key: &str, raw_val: &str) -> Result<()
                 parsed.kinds.push(val.to_owned());
             }
         }
+        "contains" => set_unique(&mut parsed.contains, "contains", val)?,
         "session" => set_unique(&mut parsed.session_id, "session", val)?,
         "project" => set_unique(&mut parsed.project, "project", val)?,
         "group" => set_unique(&mut parsed.group, "group", val)?,
@@ -502,7 +510,8 @@ pub fn resolve_search(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let include_bots = params.scope.include_bots.unwrap_or(true);
-    let has_any_filter = workspace.is_some()
+    let has_any_filter = parsed.contains.is_some()
+        || workspace.is_some()
         || !include_bots
         || session_id.is_some()
         || project.is_some()
@@ -517,6 +526,7 @@ pub fn resolve_search(
 
     let fts_match = parsed.to_fts_match();
     Ok(ResolvedSearch {
+        contains: parsed.contains,
         include_bots,
         workspace: workspace.map(str::to_owned),
         positive: parsed.positive,
@@ -551,11 +561,30 @@ pub fn build_snippet_and_ranges(
     body: &str,
     positive: &[TermMatcher],
 ) -> (String, Vec<(usize, usize)>) {
+    snippet_with_literal(body, positive, None)
+}
+
+pub fn snippet_with_literal(
+    body: &str,
+    positive: &[TermMatcher],
+    literal: Option<&str>,
+) -> (String, Vec<(usize, usize)>) {
     if body.is_empty() {
         return (String::new(), Vec::new());
     }
-    let spans = tokenize_spans(body);
+    let spans = if positive.is_empty() {
+        Vec::new()
+    } else {
+        tokenize_spans(body)
+    };
     let mut raw_ranges = Vec::new();
+    if let Some(part) = literal {
+        raw_ranges.extend(
+            body.to_ascii_lowercase()
+                .match_indices(&part.to_ascii_lowercase())
+                .map(|(i, s)| (i, i + s.len())),
+        );
+    }
     for term in positive {
         let n = term.tokens.len();
         if n == 0 || spans.len() < n {

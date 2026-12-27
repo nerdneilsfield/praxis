@@ -108,6 +108,7 @@ impl Principal {
                     | "jobs/read"
                     | "jobs/start"
                     | "jobs/stop"
+                    | "memory/get"
                     | "memory/create"
                     | "memory/delete"
                     | "memory/list"

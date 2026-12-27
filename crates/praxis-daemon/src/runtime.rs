@@ -739,7 +739,8 @@ impl Kernels {
                         | Request::PortsClose { .. } => {
                             serve_ports(stream, req, history, hosted)?;
                         }
-                        Request::MemoryList { .. }
+                        Request::MemoryGet { .. }
+                        | Request::MemoryList { .. }
                         | Request::MemorySearch { .. }
                         | Request::MemoryCreate { .. }
                         | Request::MemoryUpdate { .. }
@@ -1054,8 +1055,7 @@ impl Kernels {
                                             if id != history.session {
                                                 agents.status(&history.state, &id)?;
                                             }
-                                            let (events, before_truncated, after_truncated) =
-                                                history::read_around(
+                                            let history::EventWindow {events,links,before_truncated,after_truncated} = history::read_around(
                                                     &history.state,
                                                     &id,
                                                     seq,
@@ -1066,6 +1066,7 @@ impl Kernels {
                                                 crate::rpc::types::SessionHistoryAroundResult {
                                                     session_id: id,
                                                     center_seq: seq,
+                                                    links,
                                                     events: events
                                                         .into_iter()
                                                         .map(|e| crate::rpc::types::SessionEvent {
@@ -1474,10 +1475,9 @@ impl Kernels {
                                             author_name: None,
                                             origin: None,
                                         };
-                                        serde_json::to_value(crate::forum::create_post(
-                                            &history.state,
-                                            &params,
-                                        )?)?
+                                        let post = crate::forum::create_post(&history.state, &params)?;
+                                        history.knowledge.forum_shared = true;
+                                        serde_json::to_value(post)?
                                     }
                                     Request::ForumReply {
                                         post_id,
@@ -1495,10 +1495,9 @@ impl Kernels {
                                             author_name: None,
                                             origin: None,
                                         };
-                                        serde_json::to_value(crate::forum::create_reply(
-                                            &history.state,
-                                            &params,
-                                        )?)?
+                                        let reply = crate::forum::create_reply(&history.state, &params)?;
+                                        history.knowledge.forum_shared = true;
+                                        serde_json::to_value(reply)?
                                     }
                                     Request::ForumUpdate {
                                         post_id,
@@ -1586,6 +1585,7 @@ impl Kernels {
                                     | Request::PortsForward { .. }
                                     | Request::PortsList
                                     | Request::PortsClose { .. }
+                                    | Request::MemoryGet { .. }
                                     | Request::MemoryList { .. }
                                     | Request::MemorySearch { .. }
                                     | Request::MemoryCreate { .. }
@@ -3680,7 +3680,12 @@ fn memory_workspace(scope: Option<&str>, workspace: &str) -> Option<String> {
     }
 }
 
-fn serve_memory(stream: UnixStream, req: Request, history: &History, hosted: bool) -> Result<()> {
+fn serve_memory(
+    stream: UnixStream,
+    req: Request,
+    history: &mut History,
+    hosted: bool,
+) -> Result<()> {
     if !hosted {
         host::respond(
             stream,
@@ -3689,7 +3694,16 @@ fn serve_memory(stream: UnixStream, req: Request, history: &History, hosted: boo
         return Ok(());
     }
     let workspace = history.workspace.to_string_lossy().into_owned();
+    let saving = matches!(
+        req,
+        Request::MemoryCreate { .. } | Request::MemoryUpdate { .. }
+    );
     let result = match req {
+        Request::MemoryGet { id } => daemon_call::<_, Value>(
+            history,
+            "memory/get",
+            json!({"id": id, "workspace": workspace}),
+        ),
         Request::MemoryList {
             scope,
             kind,
@@ -3781,6 +3795,9 @@ fn serve_memory(stream: UnixStream, req: Request, history: &History, hosted: boo
         ),
         _ => Err(host::failure("invalid", "not a memory request")),
     };
+    if saving && result.is_ok() {
+        history.knowledge.memory_saved = true;
+    }
     host::respond(stream, result);
     Ok(())
 }

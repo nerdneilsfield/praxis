@@ -1,7 +1,7 @@
 use super::Result;
 use super::{
     connect, project_key,
-    search_query::{ResolvedSearch, build_snippet_and_ranges, tokenize_for_fts},
+    search_query::{ResolvedSearch, snippet_with_literal, tokenize_for_fts},
 };
 use praxis_protocol::protocol::{SearchHit, SearchSort, SessionSearchResult};
 use rusqlite::{Connection, Transaction, params};
@@ -150,7 +150,16 @@ fn search_conn(
     admitted: Option<&[String]>,
 ) -> Result<SessionSearchResult> {
     let has_fts = resolved.fts_match.is_some();
-    let use_bm25 = has_fts && resolved.sort == SearchSort::Relevance;
+    let relevance =
+        (has_fts || resolved.contains.is_some()) && resolved.sort == SearchSort::Relevance;
+    let use_bm25 = has_fts && relevance;
+    let wants = |kind: &str| {
+        resolved
+            .kinds
+            .as_ref()
+            .is_some_and(|ks| ks.iter().any(|k| k == kind))
+    };
+    let outputs = wants("output");
     let needs_rust_neg = !has_fts && !resolved.negative.is_empty();
 
     let mut binds: Vec<rusqlite::types::Value> = Vec::with_capacity(10);
@@ -200,35 +209,37 @@ fn search_conn(
             push((u as f64).into())
         ));
     }
-    // Names can be edited without rewriting events. Match the current value once per
-    // session and use a real event cursor, so paging and scope checks stay identical.
-    let include_title = resolved
-        .kinds
-        .as_ref()
-        .map_or(has_fts, |ks| ks.iter().any(|k| k == "title"));
-    let title_matches = if include_title {
-        let mut stmt = db.prepare("SELECT id, name FROM sessions WHERE name IS NOT NULL")?;
-        let mut rows = stmt.query([])?;
-        let mut ids = Vec::<String>::new();
-        while let Some(row) = rows.next()? {
-            if resolved.matches_title(&row.get::<_, String>(1)?) {
-                ids.push(row.get(0)?);
-            }
-        }
-        if ids.is_empty() {
-            None
-        } else {
-            Some(push(serde_json::to_string(&ids)?.into()))
-        }
-    } else {
-        None
-    };
     let scope = inner_where.join(" AND ");
-    let include_tools = resolved
-        .kinds
-        .as_ref()
-        .is_some_and(|ks| ks.iter().any(|k| k == "tool"));
-    let extra = if include_tools {
+    // Explicit title search covers the display subtitle too. In a general search the
+    // same first question is already a hit in its own right.
+    let mut titles = String::new();
+    if wants("title") || (resolved.kinds.is_none() && (has_fts || resolved.contains.is_some())) {
+        let anchor = if wants("title") {
+            "coalesce((SELECT rowid FROM events WHERE session_id=s.id AND kind='user_message' AND payload->>'content' NOT LIKE 'Refine the % memory of this session.%' ORDER BY seq LIMIT 1), (SELECT rowid FROM events WHERE session_id=s.id ORDER BY seq LIMIT 1))"
+        } else {
+            "(SELECT rowid FROM events WHERE session_id=s.id ORDER BY seq LIMIT 1)"
+        };
+        let subtitle = if wants("title") {
+            "CASE WHEN e.kind='user_message' THEN substr(rtrim(substr(e.payload->>'content',1,instr((e.payload->>'content')||char(10),char(10))-1),char(13)),1,60) END"
+        } else {
+            "NULL"
+        };
+        titles = format!("UNION ALL SELECT s.project,s.id,s.name,e.turn_id,e.seq,e.rowid,e.at,'title',
+            nullif(concat_ws(char(10),s.name,{subtitle}),''),{}
+            FROM sessions s JOIN events e ON e.rowid={anchor} WHERE {scope} AND (s.name IS NOT NULL OR {subtitle} IS NOT NULL)", if relevance {"4.0"} else {"NULL"});
+    }
+    // Output previews stay out of the persistent index. Scan them only on demand.
+    let output_rows = if outputs {
+        format!(
+            "UNION ALL SELECT s.project,s.id,s.name,e.turn_id,e.seq,e.rowid,e.at,'output',
+            e.payload->>'output',{} FROM events e JOIN sessions s ON s.id=e.session_id
+            WHERE {scope} AND e.kind='execution_finished' AND e.turn_id NOT LIKE 'compact-%'",
+            if relevance { "0.5" } else { "NULL" }
+        )
+    } else {
+        String::new()
+    };
+    let extra = if wants("tool") {
         ",'execution_started'"
     } else {
         ""
@@ -247,6 +258,12 @@ fn search_conn(
     };
 
     let mut outer_where = vec!["body IS NOT NULL".to_owned()];
+    if let Some(part) = &resolved.contains {
+        outer_where.push(format!(
+            "instr(lower(body),{})>0",
+            push(part.to_ascii_lowercase().into())
+        ));
+    }
     if let Some(ks) = &resolved.kinds {
         let json = serde_json::to_string(ks)?;
         outer_where.push(format!(
@@ -255,32 +272,31 @@ fn search_conn(
         ));
     }
 
+    let weight =
+        "CASE e.kind WHEN 'user_message' THEN 3.0 WHEN 'execution_started' THEN 1.5 ELSE 2.0 END";
     let score_col = if use_bm25 {
-        "-bm25(events_fts) * CASE e.kind WHEN 'user_message' THEN 3.0 WHEN 'execution_started' THEN 1.5 ELSE 2.0 END"
+        format!("{weight} * (1.0 + min(1.0,-bm25(events_fts) / 10.0))")
+    } else if relevance {
+        weight.to_owned()
     } else {
-        "NULL"
+        "NULL".to_owned()
     };
-    let order_clause = if use_bm25 {
-        "ORDER BY score DESC, cursor DESC"
+    let order_clause = if relevance {
+        "ORDER BY score DESC, cursor DESC, category"
     } else {
-        "ORDER BY cursor DESC"
+        "ORDER BY cursor DESC, category"
     };
     let fetch_limit = if resolved.sort == SearchSort::Recent {
         resolved.limit + 1
     } else {
         resolved.limit
     };
-    let limit_clause = if needs_rust_neg {
+    let limit_clause = if needs_rust_neg || outputs || !titles.is_empty() {
         String::new()
     } else {
         format!("LIMIT {}", push(fetch_limit.into()))
     };
 
-    let titles = title_matches.map(|ids| format!(
-        "UNION ALL SELECT s.project,s.id,s.name,e.turn_id,e.seq,e.rowid,e.at,'title',s.name,{}
-         FROM sessions s JOIN events e ON e.rowid=(SELECT rowid FROM events WHERE session_id=s.id ORDER BY seq LIMIT 1)
-         WHERE s.id IN (SELECT value FROM json_each({ids})) AND {scope}", if use_bm25 {"4.0"} else {"NULL"}
-    )).unwrap_or_default();
     let sql = format!(
         "WITH content AS (
             SELECT s.project, s.id, s.name, e.turn_id, e.seq, e.rowid AS cursor, e.at,
@@ -298,6 +314,7 @@ fn search_conn(
             {fts_join}
             WHERE {}
             {titles}
+            {output_rows}
         )
         SELECT project, id, name, turn_id, seq, cursor, at, category, body, score
         FROM content
@@ -311,12 +328,22 @@ fn search_conn(
     let mut rows = stmt.query(rusqlite::params_from_iter(binds))?;
 
     let mut items = Vec::with_capacity(fetch_limit as usize);
+    let mut seen = std::collections::HashSet::new();
     while let Some(row) = rows.next()? {
         let body: String = row.get(8)?;
+        let kind: String = row.get(7)?;
+        if matches!(kind.as_str(), "title" | "output") && !resolved.matches_body(&body) {
+            continue;
+        }
         if needs_rust_neg && resolved.has_negative_match(&body) {
             continue;
         }
-        let (snippet, match_ranges) = build_snippet_and_ranges(&body, &resolved.positive);
+        let cursor: i64 = row.get(5)?;
+        if !seen.insert(cursor) {
+            continue;
+        }
+        let (snippet, match_ranges) =
+            snippet_with_literal(&body, &resolved.positive, resolved.contains.as_deref());
         let score: Option<f64> = row.get(9)?;
         items.push(SearchHit {
             project: row.get(0)?,
@@ -324,9 +351,9 @@ fn search_conn(
             name: row.get(2)?,
             turn_id: row.get(3)?,
             seq: row.get(4)?,
-            cursor: row.get(5)?,
+            cursor,
             at: row.get(6)?,
-            kind: row.get(7)?,
+            kind,
             snippet,
             match_ranges,
             score,
@@ -402,6 +429,13 @@ mod tests {
         assert_eq!(find("清理队列")?.items[0].kind, "title");
         assert_eq!(find("kind:tool src/taskQueue.rs")?.items[0].kind, "tool");
         assert!(find("kind:tool hidden_marker")?.items.is_empty());
+        assert!(find("hidden_marker")?.items.is_empty());
+        assert_eq!(find("kind:output hidden_marker")?.items[0].seq, 3);
+        let literal = find("kind:tool contains:skQUE")?;
+        assert_eq!(literal.items[0].match_ranges, [(16, 21)]);
+        h.event_in("t2", "user_message", &json!({"content":"首问标题\n第二行"}))?;
+        assert_eq!(find("kind:title 首问标题")?.items[0].seq, 4);
+        assert!(find("kind:title 第二行")?.items.is_empty());
         assert!(
             run_search(
                 &state,

@@ -9,6 +9,10 @@ Loaded in the python interpreter. Every function is async; use top-level `await`
 
 A Python subprocess does not inherit the host channel unless you pass `pass_fds=[99]`, for example `subprocess.run(["praxis", "host", "skills", "list"], pass_fds=[99])`. Bash children inherit it.
 
+## Choose the next operation
+
+Use `await praxis.capabilities("history")` or another topic to filter by name, usage or description. Check `available` and `reason` and use the returned Python signature where present. To resume a task, read `await praxis.goal.get()` and `await praxis.todo.get()`. For prior evidence, search the original session. For a recurring issue, check project memory and shared forum replies before repeating an investigation.
+
 ## Code mode
 
 Write synchronous Python (`pathlib`, `subprocess.run`, etc.) whenever it is simpler; `await` / `asyncio` is only needed when calling async `praxis.*` APIs or running concurrent coroutines. Top-level `await` works directly when you do use it:
@@ -167,7 +171,13 @@ hits = await praxis.web.search("rust ratatui", limit=5)                # unified
 page = await praxis.output.lines(output_id, offset=0, contains="error", limit=50)   # Page(lines, nextOffset, eof)
 events = await praxis.history.read(after=0, limit=20)  # [Event(seq, kind, text)]
 found = await praxis.history.search("cache \"lock timeout\" -noise", kinds=["answer"], since="7d", sort="relevance")
-win = await praxis.history.around(found.items[0], before=10, after=10)  # or around(session_or_id, seq)
+if found.items:
+    win = await praxis.history.around(found.items[0], before=10, after=10)
+    for link in win.links:  # same-session references, including those outside the window
+        print(link.relation, link.kind, link.seq)
+# Use kinds=["title"] for names and first lines, ["tool"] for commands, ["output"] for stored results.
+# Query "contains:taskQueue.rs" for a literal substring, or omit query and filter by session, kinds or time.
+# await praxis.sessions() exposes parent_id and fork_parent_id where recorded.
 # Read a peer's archive through the selected call.
 for call in await peer.calls(turn_id=turn_id, failed=True, limit=5):
     print(call.output)  # first 512 characters, the only evidence if outputId is None
@@ -235,6 +245,9 @@ mem = await praxis.memory.create(
     scope="project", kind="decision", tags=["auth"], importance=4, pinned=True,
 )                                                          # MemoryItem(id, scope, kind, title, content, file_path, ...)
 hits = await praxis.memory.search("HMAC", scope="project", limit=5)
+if hits and hits[0].source_session_id:
+    evidence = await praxis.history.search(session=hits[0].source_session_id, kinds=["question", "answer"])
+record = await praxis.memory.get(mem.id)
 items = await praxis.memory.list(scope="project", kind="decision", limit=20)
 await praxis.memory.update(mem.id, importance=5)
 await praxis.memory.delete(mem.id)

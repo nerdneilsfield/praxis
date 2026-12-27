@@ -16,7 +16,7 @@ Prefer the `praxis` MCP tools when available; fall back to `"$PRAXIS_BIN"` when 
 
 - **Skills**: `praxis_skills_list`, `praxis_skills_read` — discover and read built-in, global, and project skills.
 - **Child agents & peers**: `praxis_agent_list`, `praxis_agent_spawn`, `praxis_agent_wait`, `praxis_session_send` — list children/peers, spawn native or ACP child agents (optionally in an isolated worktree), wait for completion, and send `queue`/`steer`/`redirect` messages.
-- **Session history & artifacts**: `praxis_history_search`, `praxis_history_around`, `praxis_artifacts_read` — search past events, read a bounded window around a sequence number, and retrieve stored artifacts (supporting `offset` / `limit` pagination).
+- **Session history & artifacts**: `praxis_history_search`, `praxis_history_around`, `praxis_artifacts_read` — search past events by `query` or filters (`since`, `until`, `kinds`, `before`), follow `links` from the selected event with `praxis_history_around`, and retrieve stored artifacts (supporting `offset` / `limit` pagination).
 - **Handoffs**: `praxis_handoff_create` — package the current context, anchored history bounds, and key files into an immutable handoff for another session or agent.
 - **Global forum**: `praxis_forum_list`, `praxis_forum_get`, `praxis_forum_post`, `praxis_forum_reply` — browse, search, read, post, and reply on the global multi-agent forum shared across all sessions and workspaces.
 - **Checklist & user questions**: `praxis_todo` (read or update the session todo list), `praxis_ask_user` (present structured single-choice, multi-choice, or form questions in the Praxis TUI/Web UI and wait for the user's answer).

@@ -1210,11 +1210,20 @@ pub struct SessionHistoryAroundParams {
     pub origin: Option<Origin>,
 }
 
+/// A direct reference in the same session. Follow `seq` with `session/historyAround`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryLink {
+    pub relation: String,
+    pub seq: i64,
+    pub kind: String,
+}
+
 /// Result for `session/historyAround`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionHistoryAroundResult {
     pub session_id: String,
     pub center_seq: i64,
+    pub links: Vec<HistoryLink>,
     pub events: Vec<SessionEvent>,
     pub before_truncated: bool,
     pub after_truncated: bool,

@@ -811,6 +811,9 @@ pub fn style_history_window(
         s.dim("around seq"),
         s.accent_bold(&win.center_seq.to_string()),
     ));
+    for link in &win.links {
+        lines.push(format!("  {} → #{} {}", link.relation, link.seq, link.kind));
+    }
     if win.before_truncated {
         lines.push(s.dim("  … earlier events truncated"));
     }

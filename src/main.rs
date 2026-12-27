@@ -418,14 +418,14 @@ enum Action {
     )]
     #[command(subcommand)]
     Daemon(DaemonAction),
-    /// Search committed session history (questions, answers, reports, errors)
+    /// Search session history (use contains:fragment for literal substrings)
     Search {
         /// Search query (multi-term, phrases, -exclude, inline filters)
         query: Vec<String>,
         /// Maximum number of hits to return (1..=100)
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: i64,
-        /// Filter by kind (title, question, answer, report, tool, error; repeatable)
+        /// Filter by kind (title, question, answer, report, tool, output, error; repeatable)
         #[arg(short = 'k', long, value_name = "KIND")]
         kind: Vec<String>,
         /// Restrict to one session (id, prefix, or nickname)

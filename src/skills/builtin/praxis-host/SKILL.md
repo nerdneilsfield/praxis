@@ -8,9 +8,12 @@ description: Read before calling the host from Bash with `praxis host ...` (outp
 Works in both interpreters and in programs they start (Bash children inherit the host channel; a Python subprocess needs `pass_fds=[99]`). Every command prints JSON. It only works inside a running program. In Python prefer the `praxis` module (`praxis-python`, `praxis-agents`).
 
 ```
+praxis host capabilities
 praxis host output lines ID [--offset BYTES] [--contains TEXT] [--limit N | --all]  # default 500 lines
 praxis host history read [--after SEQ] [--limit N]
-praxis host history search QUERY [--session ID] [--project DIR] [--group NAME] [-k KIND] [-v EXCLUDE] [--since TIME] [--until TIME] [--sort recent|relevance] [--before CURSOR] [-n|--limit N]
+praxis host history search [QUERY] [--session ID] [--project DIR] [--workspace DIR] [--exclude-bots] [--group NAME] [-k KIND] [-v EXCLUDE] [--since TIME] [--until TIME] [--sort recent|relevance] [--before CURSOR] [-n|--limit N]
+# Use -k title, -k tool or -k output and contains:fragment for literal matches.
+# Follow links from the returned window with the same session ID and the linked sequence.
 praxis host history around SEQ [--session ID] [--before N] [--after N]
 praxis host process start COMMAND | read ID [--offset BYTES] [--limit N] | stop ID
 praxis host jobs start [--name NAME] [--wake] COMMAND | list [--session ID] [--state STATE] | get ID [--session ID] | read ID [--offset BYTES] [--limit N] [--tail-bytes N] | stop ID
@@ -28,6 +31,7 @@ praxis host web map [--search TEXT] [--limit N] [--include-path PATH]... [--excl
 praxis host web crawl [URL] [--job-id ID] [--limit N] [--max-depth N] [--include-path PATH]... [--exclude-path PATH]... [--backend BACKEND]
 praxis host web search [--limit N] [--backend BACKEND] QUERY
 praxis host ports forward PORT [--label LABEL] | list | close ID
+praxis host memory get ID
 praxis host memory list [--scope project|global] [--kind KIND] [--query QUERY] [-n|--limit N]
 praxis host memory search QUERY [--scope project|global] [--kind KIND] [-n|--limit N]
 praxis host memory create TITLE CONTENT [--scope project|global] [--kind fact|preference|decision|episode] [--tag TAG]... [--importance 1..5] [--pinned] [--no-auto-inject]

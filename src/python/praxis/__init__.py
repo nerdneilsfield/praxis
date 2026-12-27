@@ -261,7 +261,16 @@ class Hit:
 
 
 @dataclass
+class HistoryLink:
+    """同一会话的直接引用。用 history.around(window.session_id, link.seq) 回读。"""
+    relation: str
+    seq: int
+    kind: str
+
+
+@dataclass
 class HistoryWindow:
+    links: list[HistoryLink]
     session_id: str
     center_seq: int
     events: list[Event]
@@ -461,7 +470,8 @@ class history:
         before=None,
         limit=20,
     ):
-        """搜索问题、回答、报告和错误，不标记已读。kinds 可选 question、answer、report、error。
+        """搜索历史，不标记已读。kinds 可选 title、question、answer、report、error、tool（命令）、output（结果）。
+        用 contains:片段 搜索字面子串。返回 SearchPage，可将 items 中的 Hit 交给 history.around。
         已有过滤条件时可省略关键词。workspace 精确匹配目录，project 覆盖同一项目。
         include_bots=False 排除 Bot 对话。sort 可选 recent 或 relevance。
         将 next_before 传给 before 翻页（仅 recent 排序），None 表示已到末页。
@@ -494,7 +504,7 @@ class history:
 
     @staticmethod
     async def around(session, seq=None, *, before=20, after=20):
-        """读取指定 seq 前后的会话事件窗口（只读，不标记已读）。
+        """读取指定 seq 前后的会话事件窗口及 links（来源、替换、执行、压缩关系），不标记已读。
 
         第一个参数可传 Hit、Session 或会话 id（None 表示当前会话）。
         """
@@ -514,6 +524,7 @@ class history:
             after=after,
         )
         return HistoryWindow(
+            links=[_take(HistoryLink, row) for row in data["links"]],
             session_id=data["session_id"],
             center_seq=data["center_seq"],
             events=[_event_from(row) for row in data["events"]],
@@ -1175,7 +1186,9 @@ class Session:
     """一个会话的句柄。只保存 id，下一个代码块里仍可调用。"""
 
     def __init__(self, id, name=None, *, wire_id=None, _self=False, workspace=None,
-                 project=None, state=None, is_bot=False, bot_scope=None, archived=False):
+                 project=None, state=None, is_bot=False, bot_scope=None, archived=False, parent_id=None, fork_parent_id=None):
+        self.fork_parent_id = fork_parent_id
+        self.parent_id = parent_id
         self.workspace = workspace
         self.project = project
         self.state = state
@@ -1585,9 +1598,10 @@ class plan:
         return await _call("plan.propose", summary=summary)
 
 
-async def capabilities():
+async def capabilities(query=None):
     """查询当前工作区、有效权限、模型、上下文窗口与各项能力可用性。
 
+    query 按名称、用法和中文说明筛选，并返回对应 Python 签名。
     回合内调用可能探测已启用的 MCP 服务；不会启动作业。
     info = await praxis.capabilities()
     for item in info["capabilities"]:
@@ -1595,7 +1609,26 @@ async def capabilities():
     用 help(praxis.jobs.start) 查看签名，await praxis.skills.read("praxis-python")
     查看完整示例。对 await praxis.mcp.servers() 返回的名称调用 await praxis.mcp.tools(name)。
     """
-    return await _call("capabilities")
+    info = await _call("capabilities")
+    if not query:
+        return info
+    import inspect
+
+    # Resolve signatures from the installed SDK, retaining the host's availability decisions.
+    terms = query.casefold().split()
+    matches = []
+    for entry in info["capabilities"]:
+        root, *parts = entry["name"].split(".")
+        api = globals().get(root)
+        for part in parts:
+            api = getattr(api, part, None)
+        doc = (inspect.getdoc(api) or "").split("\n")[0] if callable(api) else ""
+        text = f"{entry['name']} {entry['help']} {doc}".casefold()
+        if all(term in text for term in terms):
+            if callable(api):
+                entry = dict(entry, signature=f"praxis.{entry['name']}{inspect.signature(api)}", description=doc)
+            matches.append(entry)
+    return dict(info, capabilities=matches)
 
 
 async def models():
@@ -2068,6 +2101,9 @@ class MemoryItem:
     pinned: bool = False
     auto_inject: bool = True
     file_path: str | None = None
+    source_session_id: str | None = None
+    score: float | None = None
+    reason: str | None = None
     is_overview: bool = False
     created_at: int = 0
     updated_at: int = 0
@@ -2075,6 +2111,11 @@ class MemoryItem:
 
 class memory:
     """持久化项目与全局记忆（需要 Daemon）。"""
+
+    @staticmethod
+    async def get(id):
+        """按 ID 或前缀读取完整记忆。source_session_id 可用于 history.search(session=...)。"""
+        return _take(MemoryItem, await _call("memory.get", id=id))
 
     @staticmethod
     async def list(*, scope=None, kind=None, query=None, limit=None):
@@ -2103,6 +2144,8 @@ class memory:
         items = []
         for hit in hits:
             row = hit["memory"] if isinstance(hit, dict) and "memory" in hit else hit
+            if row is not hit:
+                row = dict(row, score=hit.get("score"), reason=hit.get("reason"))
             items.append(_take(MemoryItem, row))
         return items
 
@@ -2355,7 +2398,8 @@ async def sessions():
         Session(row["session_id"], name=row.get("name"), workspace=row.get("workspace"),
                 project=row.get("project"), state=row.get("status"),
                 is_bot=row.get("is_bot", False), bot_scope=row.get("bot_scope"),
-                archived=row.get("archived", False))
+                archived=row.get("archived", False), parent_id=row.get("parent"),
+                fork_parent_id=row.get("fork_parent"))
         for row in rows
     ]
 

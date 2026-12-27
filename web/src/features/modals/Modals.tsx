@@ -49,9 +49,11 @@ import { rpc } from "../../rpc/connection";
 import type {
   McpTool,
   ForumPostSummary,
+  MemoryInfo,
   QuotaSnapshot,
   QuotaWindow,
   SearchHit,
+  HistoryLink,
   SearchSort,
   SessionsListResult,
 } from "../../rpc/types.generated";
@@ -241,6 +243,51 @@ const ModalShell: React.FC<{
   </div>
 );
 
+const historyKinds: Record<string, string> = {
+  title: "标题", question: "提问", answer: "回复", report: "报告",
+  tool: "工具调用", output: "工具结果", error: "错误",
+};
+
+function linkLabel({ relation, kind }: HistoryLink) {
+  if (relation === "execution") return kind === "execution_started" ? "查看命令" : "查看结果";
+  const labels: Record<string, string> = {
+    source_seq: "原始消息", replaces: "修改前", replaced_by: "修改后", referenced_by: "引用记录",
+    goal_seq: "原目标", from_seq: "摘要起点", to_seq: "摘要终点", through: "折叠边界",
+    summarized_by: "压缩摘要", folded_by: "折叠记录", replayed_by: "重放记录", replayed_from: "原执行",
+  };
+  return labels[relation] || relation;
+}
+
+function HistoryEvidence({ hit, jump }: { hit: SearchHit; jump: (seq: number) => void }) {
+  const [open, setOpen] = useState(false);
+  const { data, error } = useQuery({
+    queryKey: ["history-evidence", hit.session_id, hit.seq],
+    enabled: open,
+    queryFn: () => rpc.call("session/historyAround", {
+      session_id: hit.session_id, seq: hit.seq, before: 0, after: 0,
+    }),
+  });
+  const event = data?.events.find(e => e.seq === hit.seq);
+  return (
+    <details className="px-2.5 pb-1 text-xs text-[var(--text-muted)]" onToggle={e => setOpen(e.currentTarget.open)}>
+      <summary className="cursor-pointer py-1">原始事件与关联记录</summary>
+      {error ? <p>{String(error)}</p> : !data ? "读取中…" : <>
+        <div className="flex flex-wrap gap-2">
+          {data.links.map(link => (
+            <button type="button" key={`${link.relation}-${link.seq}`} onClick={() => jump(link.seq)}
+              className="rounded border px-2 py-1 text-[var(--accent)]" style={{borderColor: "var(--border-subtle)"}}>
+              {linkLabel(link)} #{link.seq}
+            </button>
+          ))}
+        </div>
+        <pre className="my-2 max-h-60 overflow-auto whitespace-pre-wrap break-all rounded bg-[var(--bg-canvas)] p-2 text-[var(--text-primary)]">
+          {event ? JSON.stringify(event.payload, null, 2) : "找不到该事件"}
+        </pre>
+      </>}
+    </details>
+  );
+}
+
 /** Render UTF-8 byte ranges highlighted cleanly inside a search snippet. */
 function renderHighlightedSnippet(snippet: string, ranges?: [unknown, unknown][]): React.ReactNode {
   if (!ranges || ranges.length === 0) return snippet;
@@ -319,6 +366,7 @@ export const Modals: React.FC<{
   const [searchSort, setSearchSort] = useState<SearchSort>("relevance");
   const [searchKinds, setSearchKinds] = useState<string[]>([]);
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
+  const [memoryHits, setMemoryHits] = useState<MemoryInfo[]>([]);
   const [forumHits, setForumHits] = useState<ForumPostSummary[]>([]);
   const [forumTotal, setForumTotal] = useState(0);
   const [searchNextBefore, setSearchNextBefore] = useState<number | null>(null);
@@ -1211,6 +1259,7 @@ export const Modals: React.FC<{
       setSearching(false);
       setSubmittedSearchQuery("");
       setSearchHits([]);
+      setMemoryHits([]);
       setForumHits([]);
       setForumTotal(0);
       setSearchNextBefore(null);
@@ -1224,8 +1273,9 @@ export const Modals: React.FC<{
     ) => {
       const q = append ? submittedSearchQuery.trim() : searchQuery.trim();
       const scopeMode = overrideScope ?? searchScope;
-      if (!q && (scopeMode === "forum" || !searchKinds.length)) return;
+      if (!q && (scopeMode === "forum" || (!searchKinds.length && scopeMode === "all"))) return;
       if (unavailable(scopeMode)) return;
+      if (!append) resetSearchResults();
       const reqId = ++searchReqIdRef.current;
 
       setSearching(true);
@@ -1274,9 +1324,10 @@ export const Modals: React.FC<{
           limit: 30,
         });
 
-        if (!append && (scopeMode === "all" || scopeMode === "project")) {
+        if (!append && q && !searchKinds.length && (scopeMode === "all" || scopeMode === "project")) {
+          const topic = q.replace(/^contains:([^ ]+)$/, "$1");
           const forumPromise = rpc.call("forum/list", {
-            search: q,
+            search: topic,
             workspace:
               scopeMode === "project"
                 ? (activeSessionProject || effectiveWorkspace)
@@ -1284,13 +1335,22 @@ export const Modals: React.FC<{
             status: "all",
             limit: 10,
           });
-          const [res, forumRes] = await Promise.all([sessionPromise, forumPromise]);
+          const memoryPromise = rpc.call("memory/search", { query: topic, workspace: effectiveWorkspace, limit: 5 });
+          const [res, forumRes, memoryRes] = await Promise.allSettled([sessionPromise, forumPromise, memoryPromise]);
           if (reqId !== searchReqIdRef.current) return;
+          for (const result of [res, forumRes, memoryRes]) {
+            if (result.status === "rejected") pushToast("error", String(result.reason));
+          }
+          if (memoryRes.status === "fulfilled") setMemoryHits(memoryRes.value.hits.map(hit => hit.memory));
           setSubmittedSearchQuery(q);
-          setSearchHits(res.items);
-          setSearchNextBefore(res.next_before ?? null);
-          setForumHits(forumRes.posts);
-          setForumTotal(forumRes.total);
+          if (res.status === "fulfilled") {
+            setSearchHits(res.value.items);
+            setSearchNextBefore(res.value.next_before ?? null);
+          }
+          if (forumRes.status === "fulfilled") {
+            setForumHits(forumRes.value.posts);
+            setForumTotal(forumRes.value.total);
+          }
         } else {
           const res = await sessionPromise;
           if (reqId !== searchReqIdRef.current) return;
@@ -1316,7 +1376,7 @@ export const Modals: React.FC<{
     const visibleSessionHits = searchScope === "forum" ? [] : searchHits;
 
     return (
-      <ModalShell title="全局历史与论坛搜索" onClose={close} wide>
+      <ModalShell title="搜索历史、记忆与论坛" onClose={close} wide>
         <div className="space-y-2 border-b p-3" style={{ borderColor: "var(--border-subtle)" }}>
           <div className="flex gap-2">
             <div className="relative flex-1">
@@ -1330,12 +1390,12 @@ export const Modals: React.FC<{
                 value={searchQuery}
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
-                  setSearchNextBefore(null);
+                  resetSearchResults();
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.nativeEvent.isComposing) void runSearch(false);
                 }}
-                placeholder='支持中文分词、短语 "exact"、排除词 -noise，或直接搜论坛与收藏...'
+                placeholder='关键词、"短语"、-排除词、contains:子串、since:7d'
                 className="w-full rounded-md border py-1.5 pl-8 pr-3 text-sm"
                 style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
               />
@@ -1356,7 +1416,7 @@ export const Modals: React.FC<{
             <div className="flex flex-wrap items-center gap-1">
               {(
                 [
-                  ["all", "全部会话"],
+                  ["all", "全部"],
                   ["project", "当前项目"],
                   ["session", "当前会话"],
                   ["forum", "论坛 / 收藏"],
@@ -1388,7 +1448,7 @@ export const Modals: React.FC<{
                   <span className="mx-1" style={{ color: "var(--border-strong)" }}>
                     |
                   </span>
-                  {Object.entries({title:"标题", question:"提问", answer:"回复", report:"报告", tool:"工具调用", error:"错误"}).map(([k,label]) => {
+                  {Object.entries(historyKinds).map(([k,label]) => {
                     const active = searchKinds.includes(k);
                     return (
                       <button
@@ -1447,12 +1507,25 @@ export const Modals: React.FC<{
         </div>
 
         <div className="divide-y p-2 text-xs" style={{ borderColor: "var(--border-subtle)" }}>
-          {visibleForumHits.length === 0 && visibleSessionHits.length === 0 ? (
+          {!memoryHits.length && visibleForumHits.length === 0 && visibleSessionHits.length === 0 ? (
             <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
-              输入关键词后按 Enter 搜索历史事件、论坛帖子与收藏回答，点击即可定位。
+              {searching ? "正在搜索…" : submittedSearchQuery ? "没有找到匹配内容" : "输入关键词搜索历史、当前工作区与全局记忆、论坛和收藏。选择事件类型后可直接搜索。"}
             </div>
           ) : (
             <>
+              {memoryHits.length > 0 && <section className="space-y-1 pb-2">
+                <h3 className="px-2 py-1 text-[11px] font-semibold text-[var(--text-muted)]">相关记忆 · {memoryHits.length}</h3>
+                {memoryHits.map(m => <details key={m.id} className="rounded px-2 py-1.5 open:bg-[var(--bg-hover)]">
+                  <summary className="cursor-pointer break-words font-medium text-[var(--accent)]">
+                    {m.title} <span className="text-[var(--text-muted)]">· {m.scope === "project" ? "项目" : "全局"}</span>
+                  </summary>
+                  <p className="my-2 whitespace-pre-wrap break-words leading-relaxed">{m.content}</p>
+                  {m.source_session_id && <button type="button" className="mr-4 text-[var(--signal)]" onClick={() => {
+                    close(); selectSession(m.source_session_id!);
+                  }}>打开来源会话</button>}
+                  <button type="button" className="text-[var(--signal)]" onClick={() => { close(); openRightTab("memory"); }}>管理记忆</button>
+                </details>)}
+              </section>}
               {visibleForumHits.length > 0 && (
                 <div className="space-y-1 pb-2">
                   <div
@@ -1583,7 +1656,7 @@ export const Modals: React.FC<{
 
               {visibleSessionHits.length > 0 && (
                 <div className={visibleForumHits.length > 0 ? "pt-2" : ""}>
-                  {visibleForumHits.length > 0 && (
+                  {(visibleForumHits.length > 0 || memoryHits.length > 0) && (
                     <div
                       className="px-2 py-1 text-[11px] font-semibold"
                       style={{ color: "var(--text-muted)" }}
@@ -1592,8 +1665,8 @@ export const Modals: React.FC<{
                     </div>
                   )}
                   {visibleSessionHits.map((hit) => (
+                    <div key={`${hit.session_id}-${hit.seq}-${hit.cursor}`}>
                     <button
-                      key={`${hit.session_id}-${hit.seq}-${hit.cursor}`}
                       type="button"
                       onClick={() => {
                         close();
@@ -1606,7 +1679,7 @@ export const Modals: React.FC<{
                           className="min-w-0 flex-1 truncate font-semibold"
                           style={{ color: "var(--accent)" }}
                         >
-                          {hit.name || hit.session_id.slice(0, 8)} · {hit.kind}
+                          {hit.name || hit.session_id.slice(0, 8)} · {historyKinds[hit.kind] || hit.kind}
                         </span>
                         <span
                           className="mono tabular shrink-0 text-[10px] sm:text-[11px]"
@@ -1622,6 +1695,11 @@ export const Modals: React.FC<{
                         {renderHighlightedSnippet(hit.snippet, hit.match_ranges)}
                       </div>
                     </button>
+                    <HistoryEvidence hit={hit} jump={seq => {
+                      close();
+                      onJumpToSeq(hit.session_id, seq);
+                    }} />
+                    </div>
                   ))}
                   {searchNextBefore !== null && searchQuery.trim() === submittedSearchQuery && (
                     <div className="p-2 text-center">
