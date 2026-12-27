@@ -47,7 +47,7 @@ export const STAGE_VIEWS: ReadonlyArray<{
   { id: "board", label: "看板", shortcut: "Alt+6" },
 ];
 
-function renderStageIcon(id: ViewMode, size = 13): React.ReactNode {
+export function renderStageIcon(id: ViewMode, size = 13): React.ReactNode {
   switch (id) {
     case "chat":
       return <MessageSquare size={size} />;
@@ -96,6 +96,9 @@ export function usePopoverAnchor(
         top: `${top}px`,
         left: `${left}px`,
         width: `${width}px`,
+        maxHeight: `${vh - top - 8}px`,
+        overflowY: "auto",
+        overscrollBehavior: "contain",
       });
     };
     update();
@@ -321,7 +324,7 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
         }}
       >
         {STAGE_VIEWS.map((item) => {
-          const active = !hasActiveTerminalTab && viewMode === item.id;
+          const active = item.id === (hasActiveTerminalTab ? "terminal" : viewMode);
           const badge = getBadge(item.id);
           return (
             <button
@@ -331,14 +334,15 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
               title={getTooltip(item.id, item.label, item.shortcut, badge)}
               aria-label={item.label}
               aria-current={active ? "page" : undefined}
-              className="relative inline-flex h-[22px] w-6 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-hover)]"
+              className="relative inline-flex h-7 min-w-7 gap-1 xl:px-1.5 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-hover)]"
               style={{
                 background: active ? "var(--bg-surface)" : "transparent",
                 color: active ? "var(--signal)" : "var(--text-secondary)",
                 boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
               }}
             >
-              {renderStageIcon(item.id, 13)}
+              {renderStageIcon(item.id, 15)}
+              <span className="hidden xl:inline">{item.label}</span>
               {badge > 0 && (
                 <span
                   className="tabular pointer-events-none absolute -right-0.5 -top-0.5 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1 text-[9px] font-semibold leading-none"
@@ -364,7 +368,7 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
           onClick={() => setStageNavExpanded(false)}
           className="inline-flex h-[22px] w-5 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
           style={{ color: "var(--text-muted)" }}
-          title="收起为下拉胶囊"
+          title="收起视图切换栏"
           aria-label="收起视图切换栏"
         >
           <ChevronLeft size={12} />
@@ -373,7 +377,7 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
     );
   }
 
-  const currentItem = STAGE_VIEWS.find((v) => v.id === viewMode) ?? STAGE_VIEWS[0];
+  const currentItem = STAGE_VIEWS.find((v) => v.id === (hasActiveTerminalTab ? "terminal" : viewMode)) ?? STAGE_VIEWS[0];
   const totalBadge = forumUnreadCount + gitDirtyCount;
 
   return (

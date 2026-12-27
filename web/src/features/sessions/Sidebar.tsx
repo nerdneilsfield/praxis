@@ -5,6 +5,7 @@ import { useShallow } from "zustand/react/shallow";
 import {
   Archive,
   ArchiveRestore,
+  Ellipsis,
   Bot,
   ChevronDown,
   ChevronRight,
@@ -385,7 +386,7 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
   const contextMenuStyle = useMemo<React.CSSProperties | null>(() => {
     if (!contextMenu || !contextMenuSession || typeof window === "undefined") return null;
     const width = 208;
-    const height = 286;
+    const height = 330;
     const left = Math.max(8, Math.min(contextMenu.x, window.innerWidth - width - 8));
     const top = Math.max(8, Math.min(contextMenu.y, window.innerHeight - height - 8));
     return {
@@ -960,7 +961,6 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
     );
     const expanded = Boolean(expandedParents[s.session_id]) || hasWaitingDescendant;
     const isActive = s.session_id === visibleChatId;
-    const isPinned = pinnedSet.has(s.session_id);
     const isArchived = Boolean(s.archived_at);
     const isAcp = s.backend === "acp";
     const isWaiting = s.waiting || (waitingBySession.get(s.session_id) ?? 0) > 0;
@@ -981,7 +981,8 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
             setHoverState(null);
             setContextMenu({ sessionId: s.session_id, x: e.clientX, y: e.clientY });
           }}
-          className="group flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs"
+          aria-current={isActive ? "page" : undefined}
+          className="session-row group flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs"
           style={{
             paddingLeft: `${8 + depth * 14}px`,
             background: isActive ? "var(--bg-active)" : "transparent",
@@ -1144,98 +1145,22 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
                 {cost}
               </span>
             )}
-            <div
-              className={`${
-                selected ? "hidden" : isActive
-                  ? "flex"
-                  : "hidden group-hover:flex group-focus-within:flex [@media(hover:none)]:flex"
-              } items-center gap-0.5`}
-            >
-              {!isArchived && (
-                <>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      togglePinnedSession(s.session_id);
-                    }}
-                    className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
-                    style={{ color: isPinned ? "var(--signal)" : undefined }}
-                    title={isPinned ? "取消置顶" : "置顶对话"}
-                    aria-label={isPinned ? "取消置顶对话" : "置顶对话"}
-                  >
-                    <Pin size={11} />
-                  </button>
-                  {!isAcp && s.last_seq > 0 && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void forkSession(s.session_id);
-                      }}
-                      className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
-                      title="从该会话分叉新会话"
-                      aria-label="从该会话分叉新会话"
-                    >
-                      <GitFork size={11} />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setRenamingId(s.session_id);
-                      setRenameText(s.name || "");
-                    }}
-                    className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
-                    title="重命名"
-                    aria-label="重命名会话"
-                  >
-                    <Pencil size={11} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void archiveSession(s.session_id, true);
-                    }}
-                    className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
-                    title="归档会话"
-                    aria-label="归档会话"
-                  >
-                    <Archive size={11} />
-                  </button>
-                </>
-              )}
-              {isArchived && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void archiveSession(s.session_id, false);
-                  }}
-                  className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
-                  title="取消归档"
-                  aria-label="取消归档"
-                >
-                  <ArchiveRestore size={11} />
-                </button>
-              )}
-              {s.last_seq === 0 && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void discardSession(s.session_id);
-                  }}
-                  className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
-                  title="清理空会话"
-                  aria-label="清理空会话"
-                >
-                  <Trash2 size={11} />
-                </button>
-              )}
-            </div>
+            {!selected && (
+              <button
+                type="button"
+                aria-label={`会话操作 · ${sessionLabel(s)}`}
+                aria-haspopup="menu"
+                aria-expanded={contextMenu?.sessionId === s.session_id}
+                className="session-more flex shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setContextMenu({ sessionId: s.session_id, x: rect.left, y: rect.bottom });
+                }}
+              >
+                <Ellipsis size={16} />
+              </button>
+            )}
           </div>
         </div>
         {blocked && (
@@ -2303,7 +2228,7 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
               <div
                 ref={contextMenuRef}
                 role="menu"
-                className="praxis-animate-in z-[110] rounded-lg border p-1 text-xs"
+                className="session-menu praxis-animate-in z-[110] overflow-y-auto rounded-lg border p-1 text-xs"
                 style={contextMenuStyle}
               >
                 <button

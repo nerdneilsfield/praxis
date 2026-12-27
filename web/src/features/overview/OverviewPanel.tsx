@@ -1,3 +1,4 @@
+import { contextMeter } from "../../utils/contextMeter";
 import React, { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -50,14 +51,6 @@ interface ShowAutoState {
   started_at?: number;
   turns_used?: number;
   spent_usd?: number;
-}
-
-interface UsageContextStats {
-  estimated_tokens?: number | null;
-  measured_input_tokens?: number | null;
-  context_window?: number | null;
-  effective_context_window?: number | null;
-  auto_compact_at?: number | null;
 }
 
 function parseGithubRepoUrl(rawUrl: string): { owner: string; repo: string } | null {
@@ -262,12 +255,7 @@ export const OverviewPanel: React.FC<{
   const goalObj = show.goal as { text?: string; check?: string; done?: boolean } | null | undefined;
   const autoObj = (show.auto ?? null) as ShowAutoState | null;
   const autoActive = autoObj != null;
-  const ctxObj = (usage.context ?? show.context ?? {}) as UsageContextStats;
-  const ctxWindow = Number(
-    ctxObj.effective_context_window ?? ctxObj.context_window ?? show.context_window ?? 0,
-  );
-  const ctxUsed = Number(ctxObj.estimated_tokens ?? ctxObj.measured_input_tokens ?? 0);
-  const ctxPct = ctxWindow > 0 ? Math.min(100, Math.round((ctxUsed / ctxWindow) * 100)) : 0;
+  const meter = contextMeter(usage.context, show.context, show.context_window);
 
   const todos: TodoEntry[] = useMemo(() => {
     if (liveTodos && liveTodos.length > 0) return liveTodos;
@@ -740,28 +728,28 @@ export const OverviewPanel: React.FC<{
         style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
       >
         <div className="font-semibold">当前会话上下文</div>
-        {ctxWindow > 0 && (
+        {meter.limit > 0 && (
           <div>
             <div className="mb-1 flex justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
               <span className="tabular">
-                {ctxUsed === ctxObj.measured_input_tokens ? "实测" : "估算"} {ctxUsed.toLocaleString()} / {ctxWindow.toLocaleString()}
+                {meter.label} {meter.used?.toLocaleString() ?? "—"} / {meter.limit.toLocaleString()}
               </span>
-              <span className="tabular">{ctxPct}%</span>
+              <span className="tabular">{meter.pct == null ? "—" : `${meter.pct}%`}</span>
             </div>
             <div className="h-1.5 overflow-hidden rounded-full" style={{ background: "var(--bg-elevated)" }}>
               <div
                 className="h-full"
                 style={{
-                  width: `${ctxPct}%`,
-                  background: ctxPct >= 85 ? "var(--danger)" : ctxPct >= 65 ? "var(--warn)" : "var(--accent)",
+                  width: `${meter.fill * 100}%`,
+                  background: meter.color,
                 }}
               />
             </div>
           </div>
         )}
         <div className="flex flex-wrap justify-between gap-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-          {ctxObj.measured_input_tokens != null && <span>上次实测输入 {ctxObj.measured_input_tokens.toLocaleString()}</span>}
-          {!isAcp && ctxObj.auto_compact_at != null && <span>自动压缩阈值 {ctxObj.auto_compact_at.toLocaleString()}</span>}
+          {meter.measured != null && <span>上次实测输入 {meter.measured.toLocaleString()}</span>}
+          {!isAcp && meter.threshold != null && <span>自动压缩阈值 {meter.threshold.toLocaleString()}</span>}
         </div>
         <div className="flex flex-wrap items-center justify-between gap-1 border-t pt-2" style={{ borderColor: "var(--border-subtle)" }}>
           <span className="font-semibold">累计用量（含子代理）</span>

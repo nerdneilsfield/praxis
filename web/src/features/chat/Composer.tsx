@@ -321,7 +321,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const [skillIndex, setSkillIndex] = useState(0);
   const [skillDismissed, setSkillDismissed] = useState(false);
   const [queueExpanded, setQueueExpanded] = useState(
-    () => typeof window !== "undefined" && window.matchMedia("(min-width: 768px)").matches,
+    () => typeof window !== "undefined" && window.matchMedia("(min-width: 768px) and (min-height: 600px)").matches,
   );
   const showQueueItems = queueExpanded && queued.length > 0;
   const [editingQueueSeq, setEditingQueueSeq] = useState<number | null>(null);
@@ -2137,7 +2137,7 @@ export const Composer: React.FC<ComposerProps> = ({
             <summary className="cursor-pointer py-1">
               已保留 ({retained.length}) · 不会自动发送
             </summary>
-            <div className="max-h-36 space-y-1 overflow-y-auto overscroll-contain">
+            <div className="max-h-[min(9rem,18dvh)] space-y-1 overflow-y-auto overscroll-contain">
               {retained.map((item) => (
                 <div key={item.seq} className="flex items-start gap-2 rounded px-2 py-1" style={{ background: "var(--bg-elevated)" }}>
                   <span className="mono shrink-0" style={{ color: "var(--text-muted)" }}>#{item.seq}</span>
@@ -2186,7 +2186,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 <span>{live.paused ? "恢复队列" : "暂停队列"}</span>
               </button>
             </div>
-            <div className="max-h-36 space-y-1 overflow-y-auto overscroll-contain empty:hidden mb-2 md:mb-1">
+            <div className="max-h-[min(9rem,18dvh)] space-y-1 overflow-y-auto overscroll-contain empty:hidden mb-2 md:mb-1">
               {showQueueItems && queued.map((item, idx) => {
                 const isDragging = dragSeq === item.seq;
                 const dropBefore = dropTarget?.seq === item.seq && dropTarget.pos === "before";
@@ -2724,7 +2724,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         : "回合运行中 — Enter 排队，「更多」中可选下一步补充、打断并改做、旁白提问或定时发送…"
                     : isCoarse
                       ? "输入消息…"
-                      : "输入消息、/命令、@文件、$技能，或 !sh / !py 直接执行..."
+                      : "输入消息，/ 命令，@ 引用文件，$ 技能，!sh 或 !py 执行"
               }
               className="praxis-composer-input min-w-0 flex-1 resize-none bg-transparent px-1.5 py-0.5 text-[var(--prose-size)] leading-relaxed focus:outline-none sm:py-1"
             />

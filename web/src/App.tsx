@@ -1,3 +1,4 @@
+import { contextMeter } from "./utils/contextMeter";
 import { BotWelcome } from "./features/bots/BotTasks";
 import { BotsView } from "./features/bots/BotsView";
 import { WorkbenchNav } from "./components/WorkbenchNav";
@@ -25,10 +26,8 @@ import {
   FolderGit2,
   GitBranch,
   Globe,
-  LayoutGrid,
   MessageSquare,
   MessageSquareShare,
-  MessageSquareText,
   PanelLeft,
   PanelRight,
   PanelRightClose,
@@ -71,6 +70,7 @@ import {
   HeaderOverflowMenu,
   HeaderToolsMenu,
   STAGE_VIEWS,
+  renderStageIcon,
   usePopoverAnchor,
 } from "./components/HeaderTools";
 import { NotificationCenter } from "./components/NotificationCenter";
@@ -699,11 +699,20 @@ export const App: React.FC = () => {
   const connectionState = useAppStore((s) => s.connectionState);
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
-  const sidebarWidth = useAppStore((s) => s.sidebarWidth);
+  const viewMode = useAppStore((s) => s.viewMode);
+  const [viewportWidth, setViewportWidth] = useState(window.innerWidth);
+  useEffect(() => {
+    const resize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+  const sidebarMax = Math.max(210, Math.min(440, Math.floor(viewportWidth * 0.30)));
+  const drawerMax = Math.max(320, Math.min(720, Math.floor(viewportWidth * 0.34)));
+  const sidebarWidth = Math.min(useAppStore((s) => s.sidebarWidth), sidebarMax);
   const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
   const rightDrawerOpen = useAppStore((s) => s.rightDrawerOpen);
   const setRightDrawerOpen = useAppStore((s) => s.setRightDrawerOpen);
-  const rightDrawerWidth = useAppStore((s) => s.rightDrawerWidth);
+  const rightDrawerWidth = Math.min(useAppStore((s) => s.rightDrawerWidth), viewMode === "chat" ? drawerMax : 720);
   const setRightDrawerWidth = useAppStore((s) => s.setRightDrawerWidth);
   const rightDrawerTab = useAppStore((s) => s.rightDrawerTab);
   const setRightDrawerTab = useAppStore((s) => s.setRightDrawerTab);
@@ -716,7 +725,6 @@ export const App: React.FC = () => {
   const setTerminalDockHeight = useAppStore((s) => s.setTerminalDockHeight);
   const splitSecondary = useAppStore((s) => s.splitSecondary);
   const setSplitSecondary = useAppStore((s) => s.setSplitSecondary);
-  const viewMode = useAppStore((s) => s.viewMode);
   const setViewMode = useAppStore((s) => s.setViewMode);
   const forumUnreadCount = useAppStore((s) => s.forumUnreadCount);
   const toggleStudioFullscreen = useAppStore((s) => s.toggleStudioFullscreen);
@@ -1474,20 +1482,7 @@ export const App: React.FC = () => {
     typeof activeShow.mode === "string" ? activeShow.mode : undefined;
   const { model: activeModel, effort: activeEffort } = sessionModelSettings(activeShow, liveMeta);
   const activePermPreset = derivePermissionsPreset(activeShow.permissions);
-  const usageCtx =
-    activeUsage.context && typeof activeUsage.context === "object"
-      ? (activeUsage.context as Record<string, unknown>)
-      : undefined;
-  const ctxWindow = Number(
-    usageCtx?.effective_context_window ??
-      usageCtx?.context_window ??
-      activeShow.context_window ??
-      0,
-  );
-  const ctxUsed = Number(
-    usageCtx?.estimated_tokens ?? usageCtx?.measured_input_tokens ?? 0,
-  );
-  const ctxPct = ctxWindow > 0 ? Math.min(100, Math.round((ctxUsed / ctxWindow) * 100)) : null;
+  const meter = contextMeter(activeUsage.context, activeShow.context, activeShow.context_window);
   const sessionCostLabel = formatCost(activeSummary?.own_cost_usd);
   const activeLive = useMemo<LiveSessionState | null>(
     () =>
@@ -2611,15 +2606,6 @@ export const App: React.FC = () => {
     );
   }
 
-  const stageNavItems = [
-    ["chat", "对话", <MessageSquare key="c" size={12} />, 0],
-    ["forum", "论坛", <MessageSquareText key="fo" size={12} />, forumUnreadCount],
-    ["files", "文件", <FileCode2 key="f" size={12} />, 0],
-    ["git", "Git", <FileDiff key="g" size={12} />, gitDirtyCount],
-    ["terminal", "终端", <Terminal key="t" size={12} />, 0],
-    ["board", "看板", <LayoutGrid key="b" size={12} />, 0],
-  ] as const;
-
   return (
     <div
       data-phone-chat={(isChatStageActive && !phoneTools) || undefined}
@@ -2632,8 +2618,8 @@ export const App: React.FC = () => {
       }}
     >
       {navigation}
-      <header className="glass-surface relative z-30 flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-1 border-b border-[var(--border-subtle)] px-2 text-xs sm:gap-2 sm:px-2.5">
-        <div className="flex flex-1 items-center gap-1 sm:flex-none">
+      <header className="workspace-toolbar relative z-10 flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-1 border-b border-[var(--border-subtle)] px-2 text-xs sm:gap-2 sm:px-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1 sm:flex-none">
           <button
             type="button"
             onClick={() => setSidebarOpen(!sidebarOpen)}
@@ -2641,6 +2627,7 @@ export const App: React.FC = () => {
             style={{ color: sidebarOpen ? "var(--signal)" : "var(--text-secondary)" }}
             title="收起/展开左侧栏 (Cmd/Ctrl+B)"
             aria-label="切换左侧栏"
+            aria-expanded={sidebarOpen}
           >
             <PanelLeft size={15} />
           </button>
@@ -2648,7 +2635,7 @@ export const App: React.FC = () => {
           {isChatStageActive && (
             <button
               type="button"
-              className="flex h-9 min-w-8 flex-1 items-center justify-center gap-1 text-sm font-medium sm:hidden"
+              className="flex h-10 min-w-0 flex-1 items-center justify-start gap-1 text-sm font-medium sm:hidden"
               aria-label="会话与工作区工具"
               aria-expanded={phoneTools}
               onClick={() => setPhoneTools(!phoneTools)}
@@ -2667,27 +2654,7 @@ export const App: React.FC = () => {
           />
         </div>
 
-        {/* Right toolbar controls (compact stage switcher + high-frequency actions + overflow menu) */}
-        <div className="flex shrink-0 items-center gap-1">
-          {decisionCount > 0 && (
-            <button
-              type="button"
-              onClick={() => openRightTab("decisions")}
-              className="inline-flex h-7 min-w-7 items-center justify-center gap-1 rounded-md border px-1.5 font-medium sm:h-6 sm:min-w-0"
-              style={{
-                background: "var(--warn-soft)",
-                borderColor: "var(--warn)",
-                color: "var(--warn)",
-              }}
-              title={`${decisionCount} 项待决定审批`}
-              aria-label={`${decisionCount} 项待决定审批`}
-            >
-              <AlertTriangle size={12} />
-              <span className="tabular">{decisionCount}</span>
-              <span className="hidden sm:inline">待决定</span>
-            </button>
-          )}
-
+        <div className="workspace-actions flex shrink-0 items-center gap-1">
           <DesktopStageNav
             viewMode={viewMode}
             hasActiveTerminalTab={Boolean(activeTerminalTab)}
@@ -2752,6 +2719,7 @@ export const App: React.FC = () => {
             style={{ color: rightDrawerOpen ? "var(--accent)" : "var(--text-secondary)" }}
             title="收起/展开右侧工作台 (Cmd/Ctrl+\)"
             aria-label="切换右侧工作台"
+            aria-expanded={rightDrawerOpen}
           >
             <PanelRight size={14} />
           </button>
@@ -2770,53 +2738,7 @@ export const App: React.FC = () => {
         </Suspense>
       )}
 
-      {/* Mobile & Tablet Workspace Stage Switcher (< 1024px) */}
-      <nav
-        aria-label="移动端视图切换"
-        className="phone-stage glass-surface flex shrink-0 items-center border-b px-2 py-1 text-xs lg:hidden"
-        style={{ borderColor: "var(--border-subtle)" }}
-      >
-        <div
-          className="grid w-full grid-cols-6 gap-0.5 rounded-lg border p-0.5"
-          style={{
-            background: "var(--bg-shell)",
-            borderColor: "var(--border-default)",
-          }}
-        >
-          {stageNavItems.map(([id, label, icon, badge]) => {
-            const active = !activeTerminalTab && viewMode === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setViewMode(id)}
-                className="inline-flex min-h-8 min-w-0 items-center justify-center gap-0.5 rounded-md px-0.5 py-0.5 text-[11px] font-medium sm:gap-1 sm:px-2 sm:text-xs"
-                style={{
-                  background: active ? "var(--bg-surface)" : "transparent",
-                  color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                  boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
-                }}
-              >
-                <span className="shrink-0" style={{ color: active ? "var(--signal)" : "currentColor" }}>
-                  {icon}
-                </span>
-                <span className="truncate">{label}</span>
-                {badge > 0 && (
-                  <span
-                    className="tabular shrink-0 rounded-full px-1 text-[9px] sm:text-[10px]"
-                    style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
-                  >
-                    {badge > 99 ? "99+" : badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </nav>
-
-      {/* Main Workspace Area: Recessed Japanese Architectural Tray + Sculpted Floating Panels */}
-      <div className="relative flex min-h-0 flex-1 overflow-hidden md:p-1 md:gap-1.5">
+      <div className="workspace-body relative flex min-h-0 flex-1 overflow-hidden">
         {/* Left Sidebar (overlay on narrow screens, recessed tray column on desktop) */}
         {sidebarOpen && (
           <>
@@ -2825,7 +2747,7 @@ export const App: React.FC = () => {
               onClick={() => setSidebarOpen(false)}
             />
             <div
-              className="praxis-sidebar-shell fixed inset-y-0 left-0 z-30 flex w-[272px] shrink-0 flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] md:static md:z-auto md:w-[var(--sidebar-w)] md:pt-0 md:pb-0"
+              className="praxis-sidebar-shell fixed inset-y-0 left-0 z-30 flex w-[min(88vw,320px)] shrink-0 flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] md:static md:z-auto md:w-[var(--sidebar-w)] md:pt-0 md:pb-0"
               style={{
                 ["--sidebar-w" as string]: `${sidebarWidth}px`,
                 background: "var(--bg-shell)",
@@ -2837,7 +2759,7 @@ export const App: React.FC = () => {
               side="left"
               width={sidebarWidth}
               min={210}
-              max={440}
+              max={sidebarMax}
               defaultWidth={272}
               onResize={setSidebarWidth}
               label="调整左侧栏宽度"
@@ -2845,9 +2767,8 @@ export const App: React.FC = () => {
           </>
         )}
 
-        {/* Center Sculpted Floating Stage: Chat OR Full-Screen File Studio OR Full-Screen Git OR Board */}
         <main
-          className="praxis-stage-frame relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[14px] md:border"
+          className="praxis-stage-frame relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:border-x"
           style={{ borderColor: "var(--border-subtle)" }}
           onDragEnter={(e) => {
             if (!isChatStageActive || !e.dataTransfer?.types?.includes("Files")) return;
@@ -2979,7 +2900,7 @@ export const App: React.FC = () => {
           ) : activeSessionId && activeLive ? (
             <>
               {/* Floating Session Identity Strip + Compact Git Pill & Orchestration Popover */}
-              <div className="phone-session-strip relative z-10 shrink-0">
+              <div className="phone-session-strip relative z-10 shrink-0 border-b border-[var(--border-subtle)]">
                 <div
                   className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1 text-xs"
                   style={{ background: "var(--bg-canvas)" }}
@@ -3752,12 +3673,12 @@ export const App: React.FC = () => {
                       权限 {activePermPreset === "low" ? "低权限模式" : activePermPreset}
                     </button>
                   )}
-                  {ctxPct !== null && (
+                  {meter.pct != null && meter.used != null && (
                     <button
                       type="button"
                       onClick={() => openRightTab("overview")}
                       className="tabular inline-flex items-center gap-1.5 hover:text-[var(--text-primary)]"
-                      title={`上下文使用 ${ctxUsed.toLocaleString()} / ${ctxWindow.toLocaleString()} tokens`}
+                      title={`上下文使用 ${meter.used.toLocaleString()} / ${meter.limit.toLocaleString()} tokens`}
                     >
                       <span
                         className="inline-block h-1.5 w-10 overflow-hidden rounded-full"
@@ -3766,17 +3687,12 @@ export const App: React.FC = () => {
                         <span
                           className="block h-full"
                           style={{
-                            width: `${ctxPct}%`,
-                            background:
-                              ctxPct >= 85
-                                ? "var(--danger)"
-                                : ctxPct >= 65
-                                  ? "var(--warn)"
-                                  : "var(--accent)",
+                            width: `${meter.fill * 100}%`,
+                            background: meter.color,
                           }}
                         />
                       </span>
-                      <span>{ctxPct}%</span>
+                      <span>{meter.pct}%</span>
                     </button>
                   )}
                   {sessionCostLabel && (
@@ -3891,7 +3807,7 @@ export const App: React.FC = () => {
                   side="right"
                   width={rightDrawerWidth}
                   min={320}
-                  max={720}
+                  max={drawerMax}
                   defaultWidth={400}
                   onResize={setRightDrawerWidth}
                   label="调整右侧工作台宽度"
@@ -3901,7 +3817,7 @@ export const App: React.FC = () => {
             <aside
               className={
                 viewMode === "chat"
-                  ? "praxis-stage-frame fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col overflow-hidden border-l pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] lg:static lg:z-auto lg:w-[var(--right-w)] lg:max-w-none lg:shrink-0 lg:rounded-[14px] lg:border lg:pt-0 lg:pb-0"
+                  ? "praxis-stage-frame fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col overflow-hidden border-l pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] lg:static lg:z-auto lg:w-[var(--right-w)] lg:max-w-none lg:shrink-0 lg:border-l lg:pt-0 lg:pb-0"
                   : "praxis-stage-frame fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col overflow-hidden border-l pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-2xl lg:w-[var(--right-w)] lg:max-w-[90vw]"
               }
               style={{
@@ -3923,7 +3839,8 @@ export const App: React.FC = () => {
                         ref={active ? activeDrawerTabRef : undefined}
                         type="button"
                         onClick={() => setRightDrawerTab(tab.id)}
-                        className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded px-2 py-1 sm:min-h-0"
+                        aria-pressed={active}
+                        className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-md px-2.5 sm:min-h-8"
                         style={{
                           background: active ? "var(--bg-active)" : "transparent",
                           color: active ? "var(--text-primary)" : "var(--text-secondary)",
@@ -4124,6 +4041,26 @@ export const App: React.FC = () => {
           </>
         )}
       </div>
+
+      <nav aria-label="移动端视图切换" className="phone-stage grid shrink-0 grid-cols-6 lg:hidden">
+        {STAGE_VIEWS.map(({ id, label }) => {
+          const active = id === (activeTerminalTab ? "terminal" : viewMode);
+          const count = id === "forum" ? forumUnreadCount : id === "git" ? gitDirtyCount : 0;
+          return (
+            <button
+              key={id}
+              type="button"
+              aria-current={active ? "page" : undefined}
+              onClick={() => setViewMode(id)}
+              className="relative flex min-w-0 flex-col items-center justify-center gap-1 rounded-lg sm:flex-row sm:gap-2"
+            >
+              {renderStageIcon(id, 17)}
+              {label}
+              {count > 0 && <span className="tabular">{count > 99 ? "99+" : count}</span>}
+            </button>
+          );
+        })}
+      </nav>
 
       {/* Modals (mounted on demand) */}
       {activeModal !== null && (

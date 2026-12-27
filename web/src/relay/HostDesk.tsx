@@ -145,16 +145,16 @@ export function HostDesk({ initial }: { initial: Bookmark }) {
   }
 
   return <>
-    <nav aria-label="已打开的主机" className="flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-shell)] px-2 py-1 text-xs">
+    <nav aria-label="已打开的主机" className="workbench-nav flex shrink-0 items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-shell)] px-2 py-1 text-xs">
       <div ref={tabs} className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
         {opened.map(h => {
           const conn = connections.find(c => c.key === h.alias);
           const primary = !conn?.instanceKey || (connections.find(c => c.instanceKey === conn.instanceKey && c.canReply())
             ?? connections.find(c => c.instanceKey === conn.instanceKey)) === conn;
           return <button key={h.alias} aria-pressed={current === h.alias} title={`${h.name} · ${h.alias} · ${h.relay}`}
-            className="flex min-h-8 shrink-0 items-center gap-2 rounded px-2 hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]"
+            className="flex min-h-8 shrink-0 items-center gap-2 rounded px-2 hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--signal-soft)] aria-pressed:text-[var(--signal)]"
             onClick={() => present(h.alias)}>
-            <bdi className="max-w-36 truncate">{h.name}</bdi><code>{h.alias.slice(0, 8)}</code>
+            <bdi className="max-w-36 truncate">{h.name}</bdi><code className="hidden sm:inline">{h.alias.slice(0, 8)}</code>
             {conn ? <Activity conn={conn} primary={primary}/> : "未连接"}
           </button>;
         })}

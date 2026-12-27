@@ -1,3 +1,4 @@
+import { contextMeter } from "../../utils/contextMeter";
 import React, { useEffect, useRef, useState } from "react";
 import { Loader2, Minimize2 } from "lucide-react";
 import { rpc } from "../../rpc/connection";
@@ -70,21 +71,9 @@ export const ContextRing: React.FC<ContextRingProps> = ({
     };
   }, [open]);
 
-  const ctxRaw = activeUsage?.context ?? activeShow?.context;
-  const ctx =
-    ctxRaw && typeof ctxRaw === "object" ? (ctxRaw as Record<string, unknown>) : {};
-
-  const hasMeasured =
-    typeof ctx.measured_input_tokens === "number" && Number.isFinite(ctx.measured_input_tokens);
-  const used = Number(ctx.estimated_tokens ?? ctx.measured_input_tokens ?? 0);
-  const limit = Number(
-    ctx.effective_context_window ?? ctx.context_window ?? activeShow?.context_window ?? 0,
-  );
-  const ratio = limit > 0 ? Math.min(1, Math.max(0, used / limit)) : 0;
-  const pct = limit > 0 ? Math.min(100, Math.round(ratio * 100)) : 0;
-
-  const ringColor =
-    pct > 85 ? "var(--danger)" : pct >= 70 ? "var(--warn)" : "var(--accent)";
+  const { used, limit, measured, pct, color: ringColor, fill: ratio, label, threshold } =
+    contextMeter(activeUsage?.context, activeShow?.context, activeShow?.context_window);
+  const known = pct != null && used != null;
 
   const rawCost =
     activeUsage?.total_cost_usd ?? activeUsage?.cost_usd;
@@ -136,10 +125,10 @@ export const ContextRing: React.FC<ContextRingProps> = ({
         style={{
           borderColor: open ? "var(--accent-border)" : "var(--border-subtle)",
           background: open ? "var(--accent-soft)" : "var(--bg-elevated)",
-          color: pct >= 70 ? ringColor : "var(--text-secondary)",
+          color: (pct ?? 0) >= 70 ? ringColor : "var(--text-secondary)",
         }}
         title={
-          limit > 0
+          known
             ? `上下文占用 ${formatTokens(used)} / ${formatTokens(limit)} (${pct}%) · 点击查看详情`
             : "上下文占用详情"
         }
@@ -181,7 +170,7 @@ export const ContextRing: React.FC<ContextRingProps> = ({
           )}
         </svg>
         <span className="mono tabular font-medium">
-          {limit > 0 ? `${pct}%` : "--"}
+          {known ? `${pct}%` : "—"}
         </span>
       </button>
 
@@ -201,20 +190,20 @@ export const ContextRing: React.FC<ContextRingProps> = ({
             <span
               className="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
               style={{
-                background: hasMeasured ? "var(--accent-soft)" : "var(--bg-elevated)",
-                color: hasMeasured ? "var(--accent)" : "var(--text-muted)",
+                background: measured != null ? "var(--accent-soft)" : "var(--bg-elevated)",
+                color: measured != null ? "var(--accent)" : "var(--text-muted)",
               }}
             >
-              {hasMeasured && used === ctx.measured_input_tokens ? "实测" : "估算"}
+              {label}
             </span>
           </div>
 
           <div className="mb-1.5 flex items-baseline justify-between gap-2">
             <span className="mono tabular font-medium" style={{ color: "var(--text-primary)" }}>
-              {limit > 0 ? `${formatTokens(used)} / ${formatTokens(limit)}` : `${formatTokens(used)}`}
+              {used != null ? formatTokens(used) : "—"} / {limit > 0 ? formatTokens(limit) : "—"}
             </span>
             <span className="mono tabular font-semibold" style={{ color: ringColor }}>
-              {limit > 0 ? `${pct}%` : "--"}
+              {known ? `${pct}%` : "—"}
             </span>
           </div>
 
@@ -225,16 +214,19 @@ export const ContextRing: React.FC<ContextRingProps> = ({
             <div
               className="h-full rounded-full"
               style={{
-                width: `${pct}%`,
+                width: `${ratio * 100}%`,
                 background: ringColor,
                 transition: "width var(--dur-short) var(--ease-out)",
               }}
             />
           </div>
 
-          {hasMeasured && (
+          {!isAcp && threshold != null && (
+            <div className="mb-2 text-[var(--text-secondary)]">自动压缩阈值 {threshold.toLocaleString()}</div>
+          )}
+          {measured != null && (
             <div className="mb-2" style={{ color: "var(--text-secondary)" }}>
-              上次实测输入 {Number(ctx.measured_input_tokens).toLocaleString()}
+              上次实测输入 {measured.toLocaleString()}
             </div>
           )}
           {(costUsd !== null || turnCount !== null || compactions !== null) && (

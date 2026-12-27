@@ -1388,7 +1388,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   terminalDockOpen: loadBoolPref("praxis-terminal-dock-open", false),
   terminalDockHeight: loadNumberPref("praxis-terminal-dock-height", 260, 140, 520),
   splitSecondary: null,
-  stageNavExpanded: loadBoolPref("praxis-stage-nav-expanded", false),
+  stageNavExpanded: loadBoolPref("praxis-stage-nav-expanded", true),
   viewMode: "chat",
   activeModal: null,
   newAcpWorkspace: null,

@@ -249,7 +249,7 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
       className="flex h-full min-h-0 w-full min-w-0 overflow-hidden bg-[var(--bg-shell)]"
     >
       <aside
-        className={`${active ? "hidden md:flex" : "flex"} min-h-0 w-full shrink-0 flex-col border-r md:w-64 lg:w-72`}
+        className={`${active ? "hidden md:flex" : "flex"} min-h-0 w-full shrink-0 flex-col border-r bg-[var(--bg-surface)] md:w-64 lg:w-72`}
         style={{ borderColor: "var(--border-subtle)" }}
       >
         <div className="shrink-0 px-3 pb-3 pt-3">
@@ -284,7 +284,7 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
           <div
             role="group"
             aria-label="Bot 范围"
-            className="mt-3 flex gap-1 rounded-lg bg-black/5 p-1 dark:bg-white/5"
+            className="mt-3 flex gap-1 rounded-lg bg-[var(--bg-elevated)] p-1"
           >
             {(["global", "workspace"] as const).map((value) => (
               <button
@@ -378,7 +378,7 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
       {active ? (
         <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <header
-            className="flex min-h-12 shrink-0 items-center gap-2 border-b px-2 py-1.5 md:px-4"
+            className="bots-toolbar flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b px-2 py-1.5 md:px-4"
             style={{ borderColor: "var(--border-subtle)" }}
           >
             <a

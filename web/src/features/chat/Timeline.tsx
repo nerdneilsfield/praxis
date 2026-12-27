@@ -1711,12 +1711,12 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
         <button type="button" aria-label="更多消息操作" onMouseDown={(event) => event.preventDefault()} className="rounded px-1 hover:bg-[var(--bg-hover)]"
           onClick={(event) => onMenu(event, item)}>•••</button>
         <button type="button" title="导出此消息为 Markdown" aria-label="导出此消息为 Markdown"
-          className="rounded p-1 hover:bg-[var(--bg-hover)]" onClick={() => downloadChat(sessionId, [item], true)}>
+          className="message-export rounded p-1 hover:bg-[var(--bg-hover)]" onClick={() => downloadChat(sessionId, [item], true)}>
           <Download size={13} />
         </button>
         <input type="checkbox" title="多选导出 Markdown" aria-label="多选导出 Markdown"
           checked={exportSelected} onChange={() => onSelectExport(item)}
-          className="mr-1 cursor-pointer accent-[var(--accent)]" />
+          className={`${exportSelecting ? "" : "message-export"} mr-1 cursor-pointer accent-[var(--accent)]`} />
       </div>
     ) : null;
 
@@ -1730,7 +1730,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
           style={{ ...ringStyle, borderColor: "var(--user-bar)" }}
           className="praxis-timeline-card group rounded-md border-l-2 bg-[var(--bg-surface)] px-3.5 py-2.5"
         >
-          <div className="mb-1 flex items-center justify-between gap-2 text-xs">
+          <div className="praxis-answer-header mb-1 flex items-center justify-between gap-2 text-xs">
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <span className="truncate font-semibold" style={{ color: "var(--user-bar)" }}>
                 你{item.origin ? ` · ${item.origin}` : ""}
@@ -1746,48 +1746,50 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                 </time>
               )}
             </div>
-            <div className="flex shrink-0 items-center gap-0.5">
+            <div className="praxis-answer-actions flex shrink-0 items-center gap-0.5">
               {exportActions}
               <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                 <CopyBtn text={item.text} title="复制提问" />
-                <button
-                  type="button"
-                  onClick={() => onReuseUserText(item.text)}
-                  className="rounded p-1 hover:bg-[var(--bg-hover)]"
-                  style={{ color: "var(--text-muted)" }}
-                  title="载入输入框重新编辑发送"
-                >
-                  <Pencil size={12} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onPinSeq(item.seq)}
-                  className="rounded p-1 hover:bg-[var(--bg-hover)]"
-                  style={{ color: "var(--text-muted)" }}
-                  title="置顶消息 (/pin)"
-                >
-                  <Pin size={12} />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onFoldSeq(item.seq)}
-                  className="rounded p-1 hover:bg-[var(--bg-hover)]"
-                  style={{ color: "var(--text-muted)" }}
-                  title="折叠至此消息 (/fold)"
-                >
-                  <FoldVertical size={12} />
-                </button>
-                {!isAcp && item.turnId && (
+                <div className="message-shortcuts contents">
                   <button
                     type="button"
-                    onClick={() => onForkAt(item.turnId, "before")}
+                    onClick={() => onReuseUserText(item.text)}
                     className="rounded p-1 hover:bg-[var(--bg-hover)]"
                     style={{ color: "var(--text-muted)" }}
-                    title="从此回合之前分叉新会话"
+                    title="载入输入框重新编辑发送"
                   >
-                    <GitFork size={12} />
+                    <Pencil size={12} />
                   </button>
-                )}
+                  <button
+                    type="button"
+                    onClick={() => onPinSeq(item.seq)}
+                    className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                    style={{ color: "var(--text-muted)" }}
+                    title="置顶消息 (/pin)"
+                  >
+                    <Pin size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onFoldSeq(item.seq)}
+                    className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                    style={{ color: "var(--text-muted)" }}
+                    title="折叠至此消息 (/fold)"
+                  >
+                    <FoldVertical size={12} />
+                  </button>
+                  {!isAcp && item.turnId && (
+                    <button
+                      type="button"
+                      onClick={() => onForkAt(item.turnId, "before")}
+                      className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--text-muted)" }}
+                      title="从此回合之前分叉新会话"
+                    >
+                      <GitFork size={12} />
+                    </button>
+                  )}
+                </div>
               </div>
               <span className="mono tabular ml-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
                 #{item.seq}
@@ -1912,76 +1914,78 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
               {exportActions}
               <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                 {item.text && <CopyBtn text={item.text} title="复制 Markdown 回复" label="复制" />}
-                {item.text && (
-                  <button
-                    type="button"
-                    onClick={() => onVerifyMessage(item.text)}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                    style={{ color: "var(--ok)" }}
-                    title="只读核验本回复引用的路径、符号、命令与 URL (BTW)"
-                  >
-                    <ShieldCheck size={12} />
-                    <span>核验</span>
-                  </button>
-                )}
-                {item.text && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      window.dispatchEvent(
-                        new CustomEvent("praxis:open-send-im", {
-                          detail: { title: `Praxis 回复 #${item.seq}`, text: item.text },
-                        }),
-                      )
-                    }
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                    style={{ color: "var(--text-muted)" }}
-                    title="推送到飞书 / IM / 论坛"
-                  >
-                    <Share2 size={12} />
-                    <span>推送</span>
-                  </button>
-                )}
-                {!isAcp && item.turnId && (
-                  <button
-                    type="button"
-                    onClick={() => onForkAt(item.turnId, "after")}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                    style={{ color: "var(--text-muted)" }}
-                    title="从此处之后分叉新会话"
-                  >
-                    <GitFork size={12} />
-                    <span>分叉</span>
-                  </button>
-                )}
-                {item.text && !favoritedTarget && (
-                  <button
-                    type="button"
-                    disabled={favoriteBusy}
-                    onClick={() => onFavoriteMessage(item.seq, item.text)}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                    style={{ color: "var(--text-muted)" }}
-                    title="收藏此回答到工作区论坛帖"
-                  >
-                    {favoriteBusy ? (
-                      <Loader2 size={12} className="animate-spin" />
-                    ) : (
-                      <Star size={12} />
-                    )}
-                    <span>收藏</span>
-                  </button>
-                )}
-                {item.text && (
-                  <button
-                    type="button"
-                    onClick={() => onAskBtwAbout(item.text.slice(0, 240))}
-                    className="rounded p-1 hover:bg-[var(--bg-hover)]"
-                    style={{ color: "var(--text-muted)" }}
-                    title="在 BTW 旁路中针对此答复追问"
-                  >
-                    <MessageSquarePlus size={12} />
-                  </button>
-                )}
+                <div className="message-shortcuts contents">
+                  {item.text && (
+                    <button
+                      type="button"
+                      onClick={() => onVerifyMessage(item.text)}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--ok)" }}
+                      title="只读核验本回复引用的路径、符号、命令与 URL (BTW)"
+                    >
+                      <ShieldCheck size={12} />
+                      <span>核验</span>
+                    </button>
+                  )}
+                  {item.text && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        window.dispatchEvent(
+                          new CustomEvent("praxis:open-send-im", {
+                            detail: { title: `Praxis 回复 #${item.seq}`, text: item.text },
+                          }),
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--text-muted)" }}
+                      title="推送到飞书 / IM / 论坛"
+                    >
+                      <Share2 size={12} />
+                      <span>推送</span>
+                    </button>
+                  )}
+                  {!isAcp && item.turnId && (
+                    <button
+                      type="button"
+                      onClick={() => onForkAt(item.turnId, "after")}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--text-muted)" }}
+                      title="从此处之后分叉新会话"
+                    >
+                      <GitFork size={12} />
+                      <span>分叉</span>
+                    </button>
+                  )}
+                  {item.text && !favoritedTarget && (
+                    <button
+                      type="button"
+                      disabled={favoriteBusy}
+                      onClick={() => onFavoriteMessage(item.seq, item.text)}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                      style={{ color: "var(--text-muted)" }}
+                      title="收藏此回答到工作区论坛帖"
+                    >
+                      {favoriteBusy ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <Star size={12} />
+                      )}
+                      <span>收藏</span>
+                    </button>
+                  )}
+                  {item.text && (
+                    <button
+                      type="button"
+                      onClick={() => onAskBtwAbout(item.text.slice(0, 240))}
+                      className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--text-muted)" }}
+                      title="在 BTW 旁路中针对此答复追问"
+                    >
+                      <MessageSquarePlus size={12} />
+                    </button>
+                  )}
+                </div>
               </div>
               {favoritedTarget && (
                 <button
@@ -3753,7 +3757,12 @@ export const Timeline: React.FC<TimelineProps> = ({
       )}
       {(menu || preview) && (
         <dialog ref={dialog} className="fixed m-auto rounded-lg bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xl backdrop:bg-black/30"
-          style={menu ? { margin: 0, left: Math.min(menu.x, innerWidth - 160), top: Math.max(0, Math.min(menu.y, innerHeight - 280)) } : undefined}
+          aria-label={menu ? "消息操作" : "检查文件变更"}
+          style={menu ? {
+            margin: 0, left: Math.max(8, Math.min(menu.x, innerWidth - 200)),
+            top: Math.max(8, Math.min(menu.y, innerHeight - 464)),
+            maxHeight: "min(448px, calc(100dvh - 16px))", overflowY: "auto",
+          } : undefined}
           onCancel={() => { setMenu(undefined); setPreview(undefined); }}
           onClick={(event) => {
             if (event.target === event.currentTarget) {
@@ -3762,7 +3771,7 @@ export const Timeline: React.FC<TimelineProps> = ({
             }
           }}>
           {menu && (
-            <div className="grid w-40 p-1 text-sm [&_button]:rounded [&_button]:p-2 [&_button]:text-left [&_button:hover]:bg-[var(--bg-hover)] [&_button:disabled]:opacity-40"
+            <div className="grid w-[192px] p-1 text-sm [&_button]:min-h-10 [&_button]:rounded [&_button]:p-2 [&_button]:text-left [&_button:hover]:bg-[var(--bg-hover)] [&_button:disabled]:opacity-40"
               onClick={() => setMenu(undefined)}>
               <button onClick={() => setHighlightSeq(sessionId, menu.message.seq)}>跳转到此消息</button>
               <button onClick={async () => {
@@ -3770,6 +3779,22 @@ export const Timeline: React.FC<TimelineProps> = ({
               }}>{menu.selection ? "复制选区" : "复制"}</button>
               {!inBot && <button onClick={() => setHandoff(menu)}>交给 Bot</button>}
               <button onClick={() => downloadChat(sessionId, [menu.message], true)}>导出 Markdown</button>
+              <button onClick={() => selectExport(menu.message)}>{exportSelection.has(menu.message.seq) ? "取消选择" : "多选导出"}</button>
+              {menu.message.kind === "user" ? <>
+                <button onClick={() => handleReuseUserText(menu.message.text)}>重新编辑</button>
+                <button onClick={() => handlePinSeq(menu.message.seq)}>置顶消息</button>
+                <button onClick={() => handleFoldSeq(menu.message.seq)}>折叠至此消息</button>
+              </> : <>
+                <button onClick={() => handleAskBtwAbout(menu.message.text.slice(0, 240))}>旁白追问</button>
+                <button onClick={() => handleVerifyMessage(menu.message.text)}>核验回复</button>
+                <button onClick={() => window.dispatchEvent(new CustomEvent("praxis:open-send-im", {
+                  detail: { title: `Praxis 回复 #${menu.message.seq}`, text: menu.message.text },
+                }))}>推送到飞书 / IM / 论坛</button>
+                {!favoritedByKey[`${sessionId}:${menu.message.seq}`] && (
+                  <button disabled={favoritingKeys.has(`${sessionId}:${menu.message.seq}`)}
+                    onClick={() => void handleFavoriteMessage(menu.message.seq, menu.message.text)}>收藏到论坛</button>
+                )}
+              </>}
               <button disabled={isAcp || !menu.message.turnId} onClick={() =>
                 handleForkAt(menu.message.turnId, menu.message.kind === "user" ? "before" : "after")}>分叉</button>
               <button disabled={isAcp || busy || pending || !menu.message.turnId}
