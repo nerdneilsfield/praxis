@@ -191,20 +191,6 @@ const EMPTY_BTW: BtwState = {
   draft: "",
 };
 
-function derivePermissionsPreset(p: unknown): string {
-  if (!p || typeof p !== "object") return "";
-  const obj = p as Record<string, unknown>;
-  if (typeof obj.preset === "string" && obj.preset) return obj.preset;
-  const mode = obj.mode;
-  const approval = obj.approval;
-  if (mode === "read-only") return "read-only";
-  if (mode === "workspace-write" && approval === "on-request") return "low";
-  if (mode === "workspace-write" && approval === "auto") return "auto";
-  if (mode === "off") return "full-access";
-  if (typeof mode === "string" && mode) return mode;
-  return "";
-}
-
 function isAllowedPortPreviewUrl(raw: string): boolean {
   const trimmed = raw.trim();
   return /^\/api\/ports\//.test(trimmed) || /^https?:\/\//i.test(trimmed);
@@ -1489,7 +1475,6 @@ export const App: React.FC = () => {
   const activeMode =
     typeof activeShow.mode === "string" ? activeShow.mode : undefined;
   const { model: activeModel, effort: activeEffort } = sessionModelSettings(activeShow, liveMeta);
-  const activePermPreset = derivePermissionsPreset(activeShow.permissions);
   const meter = contextMeter(activeUsage.context, activeShow.context, activeShow.context_window);
   const sessionCostLabel = formatCost(activeSummary?.own_cost_usd);
   const activeLive = useMemo<LiveSessionState | null>(
@@ -3634,16 +3619,6 @@ export const App: React.FC = () => {
                     <Terminal size={11} />
                     <span className="status-label hidden sm:inline">终端</span>
                   </button>
-                  {activePermPreset && (
-                    <button
-                      type="button"
-                      onClick={() => openRightTab("overview")}
-                      className="status-permissions hidden hover:text-[var(--text-primary)] md:inline"
-                      title="点击调整权限预设"
-                    >
-                      权限 {activePermPreset === "low" ? "低权限模式" : activePermPreset}
-                    </button>
-                  )}
                   {meter.pct != null && meter.used != null && (
                     <button
                       type="button"

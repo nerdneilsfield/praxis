@@ -46,6 +46,7 @@ import type { InboxEntry, RpcMethodMap } from "../../rpc/types.generated";
 import type { DraftFile, LiveSessionState, SessionDraft } from "../../stores/app";
 import { useAppStore, useSuspendNativeBrowser } from "../../stores/app";
 import { formatDraftComments, type DraftComment } from "../../components/SelectionCommentBar";
+import { PermissionControls, permissionPreset, type ShowPermissions } from "../overview/Permissions";
 import { usePopoverAnchor } from "../../components/HeaderTools";
 import { ScheduleSendPopover } from "../../components/ScheduleSendPopover";
 import { ZoomLightbox } from "../../components/ZoomLightbox";
@@ -330,6 +331,16 @@ export const Composer: React.FC<ComposerProps> = ({
   const editingQueueSeq = queueEdit?.seq ?? null;
   const editingQueueText = queueEdit?.text ?? "";
   const currentEdit = () => conn.store.getState().drafts[sessionId]?.queueEdit;
+  const [permissionsOpen, setPermissionsOpen] = useState(false);
+  const [permissionsBusy, setPermissionsBusy] = useState(false);
+  const permissionsButton = useRef<HTMLButtonElement>(null);
+  const permissionsPanel = useRef<HTMLDivElement>(null);
+  const permissions = activeShow?.permissions as ShowPermissions | undefined;
+  const preset = permissionPreset(permissions);
+  const permissionLabel = preset?.label ?? (permissions?.mode ? "自定义" : "权限");
+  const permissionsStyle = usePopoverAnchor(
+    permissionsOpen, permissionsButton, permissionsPanel, 320, () => setPermissionsOpen(false), "above",
+  );
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreButtonRef = useRef<HTMLButtonElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
@@ -396,7 +407,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const [extraOptBusyId, setExtraOptBusyId] = useState<string | null>(null);
   const [expandedEditorOpen, setExpandedEditorOpen] = useState(false);
   const [schedulePopoverOpen, setSchedulePopoverOpen] = useState(false);
-  useSuspendNativeBrowser(expandedEditorOpen || moreMenuOpen || Boolean(lightboxImage));
+  useSuspendNativeBrowser(expandedEditorOpen || moreMenuOpen || permissionsOpen || Boolean(lightboxImage));
 
   const clearLongPressTimer = useCallback(() => {
     if (longPressTimerRef.current !== null) {
@@ -2772,6 +2783,37 @@ export const Composer: React.FC<ComposerProps> = ({
                 <Paperclip size={14} />
               </button>
 
+              {!isAcp && (
+                <>
+                  <button ref={permissionsButton} type="button" aria-haspopup="dialog"
+                    aria-label={`切换权限，当前${permissionLabel}`} aria-expanded={permissionsOpen}
+                    title={preset?.hint ?? "当前会话权限"}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs hover:bg-[var(--bg-hover)] sm:h-7"
+                    style={{ color: preset?.id === "full-access" ? "var(--danger)" : preset?.id === "auto" ? "var(--warn)" : "var(--text-secondary)" }}
+                    onClick={() => setPermissionsOpen(v => !v)}>
+                    <Shield size={14} />{permissionLabel}<ChevronDown size={11} />
+                  </button>
+                  {permissionsOpen && permissionsStyle && createPortal(
+                    <div ref={permissionsPanel} role="dialog" aria-label="当前会话权限"
+                      className="z-[120] rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-popover)]"
+                      style={permissionsStyle}>
+                      <PermissionControls permissions={permissions} busy={permissionsBusy} applyControl={async control => {
+                        setPermissionsBusy(true);
+                        try {
+                          const result = await conn.client.call("control/apply", { session_id: sessionId, workspace, control });
+                          if (result.report) pushToast("ok", result.report);
+                          await onRefreshSession();
+                        } catch (error) {
+                          pushToast("error", error instanceof Error ? error.message : String(error));
+                        } finally {
+                          setPermissionsBusy(false);
+                        }
+                      }} />
+                      {!permissions?.mode && <p className="mt-2 text-xs">尚未获取当前会话权限</p>}
+                    </div>, document.body,
+                  )}
+                </>
+              )}
               {/* Inline Model Picker (Native) */}
               {!isAcp && (
                 <div ref={modelMenuRef} className="relative inline-flex shrink-0 items-center">

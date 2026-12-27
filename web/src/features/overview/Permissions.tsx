@@ -4,7 +4,7 @@ import { rpc } from "../../rpc/connection";
 import type { Approval, BotScope, ControlOp, SandboxMode } from "../../rpc/types.generated";
 import { permissionsPresetControl } from "../chat/slashCommands";
 
-interface ShowPermissions {
+export interface ShowPermissions {
   mode?: SandboxMode;
   approval?: Approval;
   network?: boolean | null;
@@ -24,9 +24,13 @@ function derivePermissionsPreset(p: ShowPermissions | null | undefined): string 
 const presets = [
   { id: "read-only", label: "只读", hint: "工作区只读，仍可写入临时目录。" },
   { id: "low", label: "低权限模式", hint: "允许写入工作区，越过沙箱限制时可请求批准。" },
-  { id: "auto", label: "自动", hint: "默认使用自动模式。需要在沙箱外执行时自动放行。" },
+  { id: "auto", label: "自动", hint: "需要在沙箱外执行时自动放行。" },
   { id: "full-access", label: "完全访问", hint: "关闭执行沙箱，命令可使用主机账户的权限。" },
 ];
+
+export function permissionPreset(current: ShowPermissions | undefined) {
+  return presets.find(p => p.id === derivePermissionsPreset(current));
+}
 
 export function PermissionControls({ permissions, busy, applyControl }: {
   permissions: unknown;
@@ -34,8 +38,7 @@ export function PermissionControls({ permissions, busy, applyControl }: {
   applyControl: (control: ControlOp) => void;
 }) {
   const current = permissions as ShowPermissions | undefined;
-  const presetId = derivePermissionsPreset(current);
-  const active = presets.find((p) => p.id === presetId);
+  const active = permissionPreset(current);
   return (
     <fieldset disabled={busy || !current?.mode || !current.approval} className="min-w-0 space-y-2 text-xs disabled:opacity-60">
       <legend className="mb-1 flex items-center gap-1 text-[var(--text-secondary)]">
