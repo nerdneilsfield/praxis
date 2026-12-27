@@ -448,7 +448,7 @@ export const DiffPanel: React.FC<{
       />
       {/* Top Git Control Bar */}
       <div
-        className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2"
+        className="stage-toolbar flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2"
         style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
       >
         <div className="flex flex-wrap items-center gap-1.5">

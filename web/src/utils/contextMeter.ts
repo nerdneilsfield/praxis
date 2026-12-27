@@ -8,7 +8,9 @@ interface ContextStats {
 
 // The session snapshot and usage response carry the same context fields.
 export function contextMeter(usage: unknown, snapshot: unknown, windowSize: unknown) {
-  const ctx = (usage ?? snapshot ?? {}) as ContextStats;
+  // An explicit null clears a previous measurement. Never mix two prompt snapshots.
+  const hasStats = usage && typeof usage === "object" && Object.keys(usage).length > 0;
+  const ctx = ((hasStats ? usage : snapshot) ?? {}) as ContextStats;
   const limit = Number(ctx.effective_context_window ?? ctx.context_window ?? windowSize ?? 0);
   const measured = ctx.measured_input_tokens;
   const used = ctx.estimated_tokens ?? measured;

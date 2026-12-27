@@ -184,8 +184,8 @@ export const PALETTE_THEME_COLOR: Record<JapanesePaletteId, string> = {
   kintsugi: "#11100f",
 };
 
-function isMobileViewport(): boolean {
-  return typeof window !== "undefined" && window.innerWidth < 768;
+export function docksRightPanel(state: Pick<AppStore, "viewMode" | "activeTerminalTabId">, width: number) {
+  return width >= 1024 && state.viewMode === "chat" && !state.activeTerminalTabId;
 }
 
 export interface TimelineDetailConfig {
@@ -336,6 +336,7 @@ export interface DraftFile {
 }
 
 export interface SessionDraft {
+  queueEdit?: { seq: number; original: string; text: string };
   source?: { sessionId: string; seq: number; title: string };
   text: string;
   images: Array<ImageInput & { previewUrl: string }>;
@@ -1014,6 +1015,7 @@ export interface AppStore {
   remoteHost: string | null;
   allowDaemonStop: boolean;
 
+  panelOverlay: "left" | "right" | null;
   sidebarOpen: boolean;
   sidebarWidth: number;
   rightDrawerOpen: boolean;
@@ -1181,6 +1183,7 @@ export interface AppStore {
   clearBtw: (sessionId: string) => void;
 
   // Drafts
+  setQueueEdit: (sessionId: string, edit: SessionDraft["queueEdit"]) => void;
   setDraftText: (sessionId: string, text: string) => void;
   appendToDraft: (sessionId: string, snippet: string, source?: SessionDraft["source"]) => void;
   addDraftImage: (sessionId: string, img: ImageInput & { previewUrl: string }) => void;
@@ -1370,19 +1373,10 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   remoteHost: null,
   allowDaemonStop: false,
 
-  sidebarOpen: isMobileViewport()
-    ? false
-    : loadBoolPref(
-        "praxis-sidebar-open",
-        typeof window === "undefined" ? true : window.innerWidth >= 960,
-      ),
+  panelOverlay: null,
+  sidebarOpen: loadBoolPref("praxis-sidebar-open", typeof window === "undefined" || window.innerWidth >= 960),
   sidebarWidth: loadNumberPref("praxis-sidebar-width", 272, 210, 440),
-  rightDrawerOpen: isMobileViewport()
-    ? false
-    : loadBoolPref(
-        "praxis-right-open",
-        typeof window === "undefined" ? true : window.innerWidth >= 1320,
-      ),
+  rightDrawerOpen: loadBoolPref("praxis-right-open", typeof window === "undefined" || window.innerWidth >= 1320),
   rightDrawerWidth: loadNumberPref("praxis-right-width", 420, 320, 760),
   rightDrawerTab: "overview",
   terminalDockOpen: loadBoolPref("praxis-terminal-dock-open", false),
@@ -1531,6 +1525,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       pendingForumTarget: { postId, replyId },
       activeForumPostId: postId,
       viewMode: "forum",
+      panelOverlay: null,
       activeTerminalTabId: null,
     }),
   clearPendingForumTarget: () => set({ pendingForumTarget: null }),
@@ -1608,16 +1603,16 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   setConnection: (connectionState, initInfo) => set({ connectionState, initInfo }),
   setGatewayMeta: (meta) => set(meta),
   setSidebarOpen: (sidebarOpen) => {
+    if (typeof window !== "undefined" && window.innerWidth < 768) {
+      set({ panelOverlay: sidebarOpen ? "left" : null });
+      return;
+    }
     try {
       localStorage.setItem("praxis-sidebar-open", sidebarOpen ? "1" : "0");
     } catch {
       // ignore
     }
-    if (sidebarOpen && isMobileViewport()) {
-      set({ sidebarOpen: true, rightDrawerOpen: false });
-    } else {
-      set({ sidebarOpen });
-    }
+    set({ sidebarOpen });
   },
   setSidebarWidth: (sidebarWidth) => {
     try {
@@ -1628,16 +1623,16 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     set({ sidebarWidth });
   },
   setRightDrawerOpen: (rightDrawerOpen) => {
+    if (!docksRightPanel(get(), typeof window === "undefined" ? 1024 : window.innerWidth)) {
+      set({ panelOverlay: rightDrawerOpen ? "right" : null });
+      return;
+    }
     try {
       localStorage.setItem("praxis-right-open", rightDrawerOpen ? "1" : "0");
     } catch {
       // ignore
     }
-    if (rightDrawerOpen && isMobileViewport()) {
-      set({ rightDrawerOpen: true, sidebarOpen: false });
-    } else {
-      set({ rightDrawerOpen });
-    }
+    set({ rightDrawerOpen });
   },
   setRightDrawerWidth: (rightDrawerWidth) => {
     try {
@@ -1649,16 +1644,8 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   },
   setRightDrawerTab: (rightDrawerTab) => set({ rightDrawerTab }),
   openRightTab: (rightDrawerTab) => {
-    try {
-      localStorage.setItem("praxis-right-open", "1");
-    } catch {
-      // ignore
-    }
-    if (isMobileViewport()) {
-      set({ rightDrawerOpen: true, rightDrawerTab, sidebarOpen: false });
-    } else {
-      set({ rightDrawerOpen: true, rightDrawerTab });
-    }
+    set({ rightDrawerTab });
+    get().setRightDrawerOpen(true);
   },
   setTerminalDockOpen: (terminalDockOpen) => {
     try {
@@ -1693,6 +1680,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   setViewMode: (viewMode) =>
     set((s) => ({
       viewMode,
+      panelOverlay: null,
       activeTerminalTabId: null,
       ...(viewMode === "chat" && s.activeSessionId && s.tabMru[0] !== sessionTabKey(s.activeSessionId)
         ? { tabMru: moveTabMruFront(storage, s.tabMru, sessionTabKey(s.activeSessionId)) }
@@ -1816,6 +1804,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
         activeSessionId: sessionId,
         activeTerminalTabId: null,
         viewMode: "chat",
+        panelOverlay: null,
         sessions,
         ...(sessionWorkspaces !== s.sessionWorkspaces ? { sessionWorkspaces } : {}),
       };
@@ -1991,13 +1980,14 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
         openTerminalTabs,
         tabMru,
         activeTerminalTabId: tab.id,
-        ...(isMobileViewport() ? { sidebarOpen: false } : {}),
+        panelOverlay: null,
       };
     }),
 
   selectTerminalTab: (terminalId) =>
     set((s) => ({
       activeTerminalTabId: terminalId,
+      panelOverlay: null,
       tabMru: moveTabMruFront(storage, s.tabMru, terminalTabKey(terminalId)),
     })),
 
@@ -2755,6 +2745,11 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     }),
 
   // Drafts
+  setQueueEdit: (sessionId, queueEdit) =>
+    set((s) => {
+      const prev = s.drafts[sessionId] ?? { text: "", images: [] };
+      return { drafts: { ...s.drafts, [sessionId]: { ...prev, queueEdit } } };
+    }),
   setDraftText: (sessionId, text) =>
     set((s) => {
       appended.delete(sessionId);
@@ -2899,6 +2894,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
         drafts: {
           ...s.drafts,
           [sessionId]: {
+            ...prev,
             text: nextText,
             source: nextText && !(consumeBase && addition.source === prev.source) ? prev.source : undefined,
             images: nextImages,
@@ -2989,40 +2985,25 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       return { decisions };
     }),
 
-  openWorkspaceFile: (target) =>
-    set((s) => {
-      const openFileTarget = { ...target, nonce: nextOpenFileNonce++ };
-      if (
-        s.viewMode === "forum" ||
-        s.viewMode === "files" ||
-        s.viewMode === "git" ||
-        s.viewMode === "board" ||
-        s.viewMode === "terminal"
-      ) {
-        return { viewMode: "files", openFileTarget };
-      }
-      return {
-        rightDrawerOpen: true,
-        rightDrawerTab: "files",
-        openFileTarget,
-      };
-    }),
+  openWorkspaceFile: (target) => {
+    const openFileTarget = { ...target, nonce: nextOpenFileNonce++ };
+    const { viewMode, activeTerminalTabId } = get();
+    if (viewMode !== "chat" || activeTerminalTabId) {
+      set({ viewMode: "files", activeTerminalTabId: null, panelOverlay: null, openFileTarget });
+    } else {
+      get().openRightTab("files");
+      set({ openFileTarget });
+    }
+  },
   clearOpenFileTarget: () => set({ openFileTarget: null }),
   openTurnDiff: (turnId, sessionId) => {
-    try {
-      localStorage.setItem("praxis-right-open", "1");
-    } catch {
-      // ignore
-    }
+    get().openRightTab("diff");
     set({
       diffTurnTarget: {
         ...(sessionId !== undefined ? { sessionId } : {}),
         turnId,
         nonce: nextDiffTurnNonce++,
       },
-      rightDrawerOpen: true,
-      rightDrawerTab: "diff",
-      ...(isMobileViewport() ? { sidebarOpen: false } : {}),
     });
   },
   clearDiffTurnTarget: () => set({ diffTurnTarget: null }),

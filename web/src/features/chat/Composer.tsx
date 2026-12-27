@@ -324,15 +324,11 @@ export const Composer: React.FC<ComposerProps> = ({
     () => typeof window !== "undefined" && window.matchMedia("(min-width: 768px) and (min-height: 600px)").matches,
   );
   const showQueueItems = queueExpanded && queued.length > 0;
-  const [editingQueueSeq, setEditingQueueSeq] = useState<number | null>(null);
-  const [editingQueueText, setEditingQueueText] = useState("");
-  const [editingQueueOriginalText, setEditingQueueOriginalText] = useState("");
-  const editingQueueSeqRef = useRef<number | null>(null);
-  editingQueueSeqRef.current = editingQueueSeq;
-  const editingQueueTextRef = useRef("");
-  editingQueueTextRef.current = editingQueueText;
-  const editingQueueOriginalTextRef = useRef("");
-  editingQueueOriginalTextRef.current = editingQueueOriginalText;
+  const setQueueEdit = useAppStore((s) => s.setQueueEdit);
+  const queueEdit = draft.queueEdit;
+  const editingQueueSeq = queueEdit?.seq ?? null;
+  const editingQueueText = queueEdit?.text ?? "";
+  const currentEdit = () => conn.store.getState().drafts[sessionId]?.queueEdit;
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [redirectConfirm, setRedirectConfirm] = useState<{
@@ -350,19 +346,25 @@ export const Composer: React.FC<ComposerProps> = ({
   const activeInputText = isEditingQueue ? editingQueueText : draft.text;
   const setActiveInputText = useCallback(
     (next: string) => {
-      if (isEditingQueue) {
-        setEditingQueueText(next);
+      if (queueEdit) {
+        setQueueEdit(sessionId, { ...queueEdit, text: next });
       } else {
         setDraftText(sessionId, next);
       }
     },
-    [isEditingQueue, sessionId, setDraftText],
+    [queueEdit, sessionId, setDraftText, setQueueEdit],
   );
   const startEditQueueItem = useCallback((item: InboxEntry) => {
     if (useAppStore.getState().submittingSessions.has(sessionId)) return;
-    setEditingQueueSeq(item.seq);
-    setEditingQueueText(item.text);
-    setEditingQueueOriginalText(item.text);
+    if (queueEdit?.seq === item.seq) {
+      textareaRef.current?.focus();
+      return;
+    }
+    if (queueEdit && queueEdit.text !== queueEdit.original) {
+      pushToast("info", "请先保存或取消当前编辑，再编辑另一条消息");
+      return;
+    }
+    setQueueEdit(sessionId, { seq: item.seq, original: item.text, text: item.text });
     setQueueEditConflict(null);
     setMoreMenuOpen(false);
     setHistoryIdx(null);
@@ -370,12 +372,10 @@ export const Composer: React.FC<ComposerProps> = ({
     requestAnimationFrame(() => {
       textareaRef.current?.focus();
     });
-  }, [sessionId]);
+  }, [sessionId, queueEdit, setQueueEdit, pushToast]);
   const cancelEditQueueItem = useCallback(() => {
-    setEditingQueueSeq(null);
-    setEditingQueueText("");
-    setEditingQueueOriginalText("");
-  }, []);
+    if (!submitting) setQueueEdit(sessionId, undefined);
+  }, [sessionId, submitting, setQueueEdit]);
   const [historyIdx, setHistoryIdx] = useState<number | null>(null);
   const [dragSeq, setDragSeq] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ seq: number; pos: "before" | "after" } | null>(null);
@@ -522,7 +522,7 @@ export const Composer: React.FC<ComposerProps> = ({
       }
     });
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (e.isComposing || e.keyCode === 229 || document.querySelector("dialog[open]")) return;
       if (e.key === "Escape") {
         if (lightboxImage || useAppStore.getState().activeModal !== null) return;
         e.preventDefault();
@@ -561,7 +561,7 @@ export const Composer: React.FC<ComposerProps> = ({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (e.isComposing || e.keyCode === 229 || document.querySelector("dialog[open]")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -855,9 +855,9 @@ export const Composer: React.FC<ComposerProps> = ({
       padAround?: boolean;
     },
   ) => {
-    const activeQueue = editingQueueSeqRef.current !== null;
+    const activeQueue = currentEdit();
     const latestText = activeQueue
-      ? editingQueueTextRef.current
+      ? activeQueue.text
       : (useAppStore.getState().drafts[sessionId]?.text ?? "");
     const ta =
       opts?.targetEl ?? (expandedEditorOpen ? expandedTextareaRef.current : textareaRef.current);
@@ -886,7 +886,7 @@ export const Composer: React.FC<ComposerProps> = ({
     const nextText = `${before}${prefix}${snippet}${suffix}${after}`;
     const nextCaret = before.length + prefix.length + snippet.length;
     if (activeQueue) {
-      setEditingQueueText(nextText);
+      setQueueEdit(sessionId, { ...activeQueue, text: nextText });
     } else {
       setDraftText(sessionId, nextText);
     }
@@ -900,7 +900,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const handleDroppedFiles = async (fileList: FileList | File[]) => {
     if (fileList.length === 0) return;
-    if (editingQueueSeqRef.current !== null) {
+    if (currentEdit()) {
       pushToast("info", "编辑队列消息期间暂不支持拖入图片/文件");
       return;
     }
@@ -957,7 +957,7 @@ export const Composer: React.FC<ComposerProps> = ({
     }
     if (pasted.length > 0) {
       e.preventDefault();
-      if (editingQueueSeqRef.current !== null) {
+      if (currentEdit()) {
         pushToast("info", "编辑队列消息期间暂不支持粘贴图片/文件");
         return;
       }
@@ -974,7 +974,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
     e.preventDefault();
     const capturedSessionId = sessionId;
-    const capturedQueueSeq = editingQueueSeqRef.current;
+    const capturedQueueSeq = currentEdit()?.seq;
     const selStart = targetEl?.selectionStart ?? null;
     const selEnd = targetEl?.selectionEnd ?? null;
     beginPendingImageAdd(capturedSessionId);
@@ -983,7 +983,7 @@ export const Composer: React.FC<ComposerProps> = ({
       .then((clip) => {
         if (sessionIdRef.current !== capturedSessionId) return;
         if (clip.hasImage && clip.imageDataUrl) {
-          if (editingQueueSeqRef.current !== null) {
+          if (currentEdit()) {
             pushToast("info", "编辑队列消息期间暂不支持粘贴图片/文件");
             return;
           }
@@ -993,7 +993,7 @@ export const Composer: React.FC<ComposerProps> = ({
           }
         }
         if (clip.text) {
-          if (editingQueueSeqRef.current !== capturedQueueSeq) return;
+          if (currentEdit()?.seq !== capturedQueueSeq) return;
           insertTextIntoDraft(clip.text, { targetEl, selStart, selEnd });
         }
       })
@@ -1209,7 +1209,8 @@ export const Composer: React.FC<ComposerProps> = ({
     // Editing an existing queued item in place (isolated from draft text/files/images/comments).
     // The host is re-read before replacing: if the item already started or another device
     // changed it, the edit is kept as a new draft without overwriting the original draft.
-    if (editingQueueSeq !== null) {
+    if (queueEdit) {
+      const editingQueueSeq = queueEdit.seq;
       const editedText = editingQueueText.trim();
       if (!editedText) return;
       const warning = compactSendWarning(editedText, "queue", false, false);
@@ -1223,14 +1224,12 @@ export const Composer: React.FC<ComposerProps> = ({
         const status = queueEditStatus(
           p.pending,
           editingQueueSeq,
-          editingQueueOriginalTextRef.current,
+          queueEdit.original,
         );
         if (status !== "ok") {
-          const priorDraft = useAppStore.getState().drafts[sessionId]?.text ?? "";
+          const priorDraft = conn.store.getState().drafts[sessionId]?.text ?? "";
           setDraftText(sessionId, mergeDraftText(priorDraft, editedText));
-          setEditingQueueSeq(null);
-          setEditingQueueText("");
-          setEditingQueueOriginalText("");
+          setQueueEdit(sessionId, undefined);
           setExpandedEditorOpen(false);
           setQueueEditConflict({
             seq: editingQueueSeq,
@@ -1253,9 +1252,7 @@ export const Composer: React.FC<ComposerProps> = ({
           replaces: editingQueueSeq,
           preserve_paused: true,
         });
-        setEditingQueueSeq(null);
-        setEditingQueueText("");
-        setEditingQueueOriginalText("");
+        setQueueEdit(sessionId, undefined);
         void conn.sync.refreshPending(sessionId).catch(() => pushToast("warn", "收件箱刷新失败"));
         pushToast("ok", "已更新待交付消息");
         setExpandedEditorOpen(false);
@@ -1267,7 +1264,7 @@ export const Composer: React.FC<ComposerProps> = ({
       return;
     }
 
-    const latestDraft = useAppStore.getState().drafts[sessionId] ?? EMPTY_DRAFT;
+    const latestDraft = conn.store.getState().drafts[sessionId] ?? EMPTY_DRAFT;
     const latestDraftFiles = latestDraft.files ?? EMPTY_FILES;
     const latestDraftComments = latestDraft.comments ?? EMPTY_COMMENTS;
     const latestHasUploadingFiles = latestDraftFiles.some((f) => f.uploading);
@@ -1498,7 +1495,8 @@ export const Composer: React.FC<ComposerProps> = ({
       return;
     }
     const onWindowKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (document.querySelector("dialog[open], [data-drawer-overlay]")) return;
       if (e.target === textareaRef.current || e.target === expandedTextareaRef.current) return;
       if (useAppStore.getState().activeModal) return;
       if (lightboxImage) return;
@@ -1738,7 +1736,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const dismissQueueItem = async (seq: number) => {
     try {
-      await rpc.call("inbox/dismiss", { session_id: sessionId, seq });
+      await conn.client.call("inbox/dismiss", { session_id: sessionId, seq });
       void conn.sync.refreshPending(sessionId).catch(() => pushToast("warn", "收件箱刷新失败"));
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
@@ -2133,7 +2131,7 @@ export const Composer: React.FC<ComposerProps> = ({
         <InlineDecisionDock sessionId={sessionId} onRefreshSession={onRefreshSession} />
 
         {retained.length > 0 && (
-          <details className="mb-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+          <details className="retained-inbox mb-2 text-xs" style={{ color: "var(--text-secondary)" }}>
             <summary className="cursor-pointer py-1">
               已保留 ({retained.length}) · 不会自动发送
             </summary>
@@ -2156,7 +2154,7 @@ export const Composer: React.FC<ComposerProps> = ({
         {/* Pending Inbox Queue Bar */}
         {(queued.length > 0 || live.paused) && (
           <div
-            className="mb-2 rounded-md border px-2 text-xs md:py-1"
+            className="pending-inbox mb-2 rounded-md border px-2 text-xs md:py-1"
             style={{
               borderColor: "var(--border-default)",
               background: "var(--bg-surface)",
@@ -2510,7 +2508,8 @@ export const Composer: React.FC<ComposerProps> = ({
               <button
                 type="button"
                 onClick={cancelEditQueueItem}
-                className="shrink-0 hover:underline"
+                disabled={submitting}
+                className="shrink-0 hover:underline disabled:opacity-50"
               >
                 取消编辑
               </button>
@@ -2720,7 +2719,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     ? isAcp
                       ? "ACP 运行中仅支持排队，不插入当前回合…"
                       : isCoarse
-                        ? "运行中，Enter 排队；更多操作可选下一步补充或打断并改做…"
+                        ? "输入消息，点排队发送…"
                         : "回合运行中 — Enter 排队，「更多」中可选下一步补充、打断并改做、旁白提问或定时发送…"
                     : isCoarse
                       ? "输入消息…"
@@ -3711,7 +3710,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         ? "文件上传中，请稍候"
                         : live.busy
                           ? "排队发送（长按或右键可定时/周期发送）"
-                          : "发送消息（Enter 发送，长按或右键可定时/周期发送）"
+                          : isCoarse ? "发送消息（长按可定时发送）" : "发送消息（Enter 发送，长按或右键可定时/周期发送）"
                 }
                 onPointerDown={(e) => {
                   if (e.pointerType === "mouse" && e.button !== 0) return;

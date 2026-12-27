@@ -1247,7 +1247,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     >
       {/* Architectural Hairline Terminal Tab Bar */}
       <div
-        className="flex h-10 sm:h-9 shrink-0 items-center justify-between gap-2 border-b px-2 text-xs"
+        className="stage-toolbar flex h-10 sm:h-9 shrink-0 items-center justify-between gap-2 border-b px-2 text-xs"
         style={{
           background: "var(--bg-surface)",
           borderColor: "var(--border-subtle)",

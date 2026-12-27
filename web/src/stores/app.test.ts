@@ -1227,3 +1227,23 @@ test("MRU switching skips hidden sessions and keeps visible terminal tabs", () =
     useAppStore.setState(original, true);
   }
 });
+
+test("a queue edit survives handoff and navigation without changing the dock preference", () => {
+  const store = useAppStore.getState();
+  const id = "queue-edit";
+  const edit = { seq: 4, original: "before", text: "after" };
+  store.setViewMode("chat");
+  store.setRightDrawerOpen(true);
+  store.setDraftText(id, "draft");
+  store.setQueueEdit(id, edit);
+  store.setViewMode("files");
+  store.openRightTab("overview");
+  expect(useAppStore.getState().panelOverlay).toBe("right");
+  store.setRightDrawerOpen(false);
+  store.appendToDraft(id, "handoff");
+  store.setViewMode("chat");
+  expect(useAppStore.getState().rightDrawerOpen).toBe(true);
+  expect(useAppStore.getState().drafts[id]).toMatchObject({ queueEdit: edit, text: "draft\nhandoff" });
+  store.setQueueEdit(id, undefined);
+  expect(useAppStore.getState().drafts[id].text).toBe("draft\nhandoff");
+});

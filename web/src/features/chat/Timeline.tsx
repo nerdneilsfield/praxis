@@ -1915,7 +1915,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
               <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                 {item.text && <CopyBtn text={item.text} title="复制 Markdown 回复" label="复制" />}
                 <div className="message-shortcuts contents">
-                  {item.text && (
+                  {!isAcp && item.text && (
                     <button
                       type="button"
                       onClick={() => onVerifyMessage(item.text)}
@@ -1974,7 +1974,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                       <span>收藏</span>
                     </button>
                   )}
-                  {item.text && (
+                  {!isAcp && item.text && (
                     <button
                       type="button"
                       onClick={() => onAskBtwAbout(item.text.slice(0, 240))}
@@ -2670,7 +2670,6 @@ export const Timeline: React.FC<TimelineProps> = ({
   const bumpUnreadNew = useAppStore((s) => s.bumpUnreadNew);
   const setHighlightSeq = useAppStore((s) => s.setHighlightSeq);
   const selectSession = useAppStore((s) => s.selectSession);
-  const setDraftText = useAppStore((s) => s.setDraftText);
   const appendToDraft = useAppStore((s) => s.appendToDraft);
   const addDraftComment = useAppStore((s) => s.addDraftComment);
   const setBtwOpen = useAppStore((s) => s.setBtwOpen);
@@ -3250,7 +3249,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   useEffect(() => {
     if (!isPrimary) return;
     const onOpenSearch = () => {
-      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return;
       setSearchOpen(true);
       setSearchFocusTrigger((n) => n + 1);
     };
@@ -3521,10 +3520,11 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   const handleReuseUserText = useCallback(
     (text: string) => {
-      setDraftText(sessionId, text);
-      pushToast("info", "已将提问内容载入输入框");
+      const draft = useAppStore.getState().drafts[sessionId];
+      appendToDraft(sessionId, text);
+      pushToast("info", draft?.queueEdit ? "已追加到原草稿，队列编辑保留" : draft?.text ? "已追加到当前草稿" : "已将提问内容载入输入框");
     },
-    [sessionId, setDraftText, pushToast],
+    [sessionId, appendToDraft, pushToast],
   );
 
   const handlePinSeq = useCallback(
@@ -3785,8 +3785,10 @@ export const Timeline: React.FC<TimelineProps> = ({
                 <button onClick={() => handlePinSeq(menu.message.seq)}>置顶消息</button>
                 <button onClick={() => handleFoldSeq(menu.message.seq)}>折叠至此消息</button>
               </> : <>
-                <button onClick={() => handleAskBtwAbout(menu.message.text.slice(0, 240))}>旁白追问</button>
-                <button onClick={() => handleVerifyMessage(menu.message.text)}>核验回复</button>
+                {!isAcp && menu.message.text && <>
+                  <button onClick={() => handleAskBtwAbout(menu.message.text.slice(0, 240))}>旁白追问</button>
+                  <button onClick={() => handleVerifyMessage(menu.message.text)}>核验回复</button>
+                </>}
                 <button onClick={() => window.dispatchEvent(new CustomEvent("praxis:open-send-im", {
                   detail: { title: `Praxis 回复 #${menu.message.seq}`, text: menu.message.text },
                 }))}>推送到飞书 / IM / 论坛</button>
@@ -4062,7 +4064,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                   <button
                     key={card.title}
                     type="button"
-                    onClick={() => setDraftText(sessionId, card.prompt)}
+                    onClick={() => appendToDraft(sessionId, card.prompt)}
                     className="group flex flex-col items-start rounded-xl border p-2.5 text-left hover:bg-[var(--bg-hover)] sm:p-3.5"
                     style={{
                       borderColor: "var(--border-subtle)",

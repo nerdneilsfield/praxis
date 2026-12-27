@@ -592,7 +592,7 @@ export const ForumView: React.FC = () => {
     >
       {/* Top Toolbar */}
       <div
-        className="shrink-0 space-y-2 border-b px-3 py-2.5 text-xs sm:px-4"
+        className="stage-toolbar shrink-0 space-y-2 border-b px-3 py-2.5 text-xs sm:px-4"
         style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">

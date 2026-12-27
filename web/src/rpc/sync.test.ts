@@ -43,3 +43,27 @@ test("late pending reads cannot undo pause or replace another session's inbox", 
   expect(store.getState().sessions.first.paused).toBe(true);
   expect(store.getState().sessions.second.paused).toBe(false);
 });
+
+test("a fresh ACP report updates the window and a billed request cannot replace it", () => {
+  const store = createAppStore({ storage: memoryStorage(), uploads: new UploadTable() });
+  const queryClient = new QueryClient();
+  const sync = new SessionSyncManager({ client: new WsRpcClient(), store, queryClient });
+  store.getState().ensureSession("acp");
+  const key = ["session-usage", "acp"];
+  queryClient.setQueryData(key, { context: { effective_context_window: 400_000 } });
+  try {
+    const report = (seq: number, payload: Record<string, number>) =>
+      sync["handleSessionNotification"]("acp", {
+        type: "event", seq, cursor: seq, at: "", turn_id: "t1", kind: "model_usage",
+        payload: { purpose: "turn", ...payload },
+      });
+    report(1, { context_used: 0, context_window: 80_000 });
+    report(2, { input_tokens: 7_000 });
+    expect(queryClient.getQueryData(key)).toMatchObject({
+      context: { estimated_tokens: 0, measured_input_tokens: 0, effective_context_window: 80_000 },
+    });
+  } finally {
+    sync.stop();
+    queryClient.clear();
+  }
+});

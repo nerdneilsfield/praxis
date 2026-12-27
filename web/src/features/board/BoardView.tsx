@@ -283,7 +283,7 @@ export const BoardView: React.FC = () => {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div
-        className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs"
+        className="stage-toolbar flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs"
         style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
       >
         <div className="flex flex-wrap items-center gap-2">

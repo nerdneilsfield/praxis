@@ -7,8 +7,11 @@ import { cancelOriginal, retryReply, checkReply, dismissReply } from "../../rpc/
 import { decisionKey, type PendingDecisionItem } from "../../stores/app";
 import { DiffViewer } from "../../components/DiffViewer";
 
-const DecisionCard: React.FC<{ conn: Connection; item: PendingDecisionItem }> = ({ conn, item }) => {
-  const { questions, answers, setAnswers, remainingSecs, submitting, submitAnswer, error } =
+type DecisionNavigation = { onNavigate?: () => void };
+
+const DecisionCard: React.FC<DecisionNavigation & { conn: Connection; item: PendingDecisionItem }> = ({ conn, item, onNavigate }) => {
+  const formId = React.useId();
+  const { questions, answers, setAnswers, countdown, submitting, submitAnswer, error } =
     useDecision(conn, item);
 
   return (
@@ -28,24 +31,27 @@ const DecisionCard: React.FC<{ conn: Connection; item: PendingDecisionItem }> = 
           )}
           <span>{KIND_LABELS[item.kind] ?? `待决定 (${item.kind})`}</span>
         </div>
-        <div className="flex items-center gap-2">
-          {remainingSecs !== null && (
+        <div className="flex flex-wrap items-center gap-2">
+          {countdown && (
             <span
               className="tabular inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px]"
               style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
             >
               <Clock size={11} />
-              {remainingSecs}s ({item.on_timeout || "deny"})
+              {countdown}
             </span>
           )}
           <button
             type="button"
             disabled={conn.client.getState() !== "connected"}
-            onClick={() => showConnectedSession(conn, item.session_id)}
+            onClick={() => {
+              if (showConnectedSession(conn, item.session_id)) onNavigate?.();
+            }}
+            title={`打开会话 ${item.session_id}`}
             className="mono rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
             style={{ color: "var(--accent)" }}
           >
-            {item.session_id.slice(0, 8)}
+            打开会话 · {item.session_id.slice(0, 8)}
           </button>
         </div>
       </div>
@@ -175,7 +181,7 @@ const DecisionCard: React.FC<{ conn: Connection; item: PendingDecisionItem }> = 
                         >
                           <input
                             type={q.multi_select ? "checkbox" : "radio"}
-                            name={JSON.stringify([conn.key, item.session_id, item.decision_id, qIdx])}
+                            name={`${formId}-${qIdx}`}
                             checked={selected}
                             onChange={() => {
                               const next = answers.slice();
@@ -301,7 +307,7 @@ const DecisionCard: React.FC<{ conn: Connection; item: PendingDecisionItem }> = 
   );
 };
 
-function HostDecisions({ conn, primary }: { conn: Connection; primary: boolean }) {
+function HostDecisions({ conn, primary, onNavigate }: DecisionNavigation & { conn: Connection; primary: boolean }) {
   const decisions = useStore(conn.store, s => s.decisions);
   const replies = useStore(conn.replies, s => s);
   const online = conn.canReply();
@@ -317,18 +323,18 @@ function HostDecisions({ conn, primary }: { conn: Connection; primary: boolean }
       {(reply.state === "confirmed" || reply.state === "error") && <button className="ml-auto" onClick={() => dismissReply(conn,key)}>收起</button>}
     </div>)}
     <div hidden={!primary} className="space-y-2">
-      {list.map(item => <DecisionCard key={decisionKey(item.session_id, item.decision_id)} conn={conn} item={item} />)}
+      {list.map(item => <DecisionCard key={decisionKey(item.session_id, item.decision_id)} conn={conn} item={item} onNavigate={onNavigate} />)}
     </div>
   </section>;
 }
 
-export function DecisionPanel() {
+export function DecisionPanel({ onNavigate }: DecisionNavigation) {
   const connections = useConnections();
-  return <div className="divide-y divide-[var(--border-subtle)]">
+  return <div className="decision-panel divide-y divide-[var(--border-subtle)]">
     {connections.map(conn => {
       const primary = !conn.instanceKey || (connections.find(c => c.instanceKey === conn.instanceKey && c.canReply())
         ?? connections.find(c => c.instanceKey === conn.instanceKey)) === conn;
-      return <HostDecisions key={conn.key} conn={conn} primary={primary} />;
+      return <HostDecisions key={conn.key} conn={conn} primary={primary} onNavigate={onNavigate} />;
     })}
   </div>;
 }

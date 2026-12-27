@@ -9,3 +9,9 @@ test("unknown context, a measured zero and an overfull prompt remain distinct", 
     effective_context_window: 40_000 }, undefined, 80_000);
   expect([full.pct, full.fill, full.label]).toEqual([105, 1, "估算"]);
 });
+
+test("an empty response uses the snapshot and an explicit reset clears the reading", () => {
+  const snapshot = { measured_input_tokens: 30, context_window: 60 };
+  expect(contextMeter({}, snapshot, null).pct).toBe(50);
+  expect(contextMeter({ measured_input_tokens: null }, snapshot, 60).pct).toBeNull();
+});

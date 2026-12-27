@@ -129,8 +129,8 @@ export const ContextRing: React.FC<ContextRingProps> = ({
         }}
         title={
           known
-            ? `上下文占用 ${formatTokens(used)} / ${formatTokens(limit)} (${pct}%) · 点击查看详情`
-            : "上下文占用详情"
+            ? `上下文占用（${label}）${formatTokens(used)} / ${formatTokens(limit)} (${pct}%) · 点击查看详情`
+            : used == null ? "上下文占用未报告 · 点击查看详情" : "上下文窗口未报告 · 点击查看详情"
         }
         aria-expanded={open}
         aria-label="上下文用量"

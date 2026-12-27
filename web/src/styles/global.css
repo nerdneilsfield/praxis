@@ -147,7 +147,20 @@ button {
   border-radius: var(--radius-md);
 }
 .workspace-actions button:hover { background: var(--bg-hover); }
-.workbench-nav, .workspace-toolbar, .phone-stage, .bots-toolbar, .session-menu {
+.stage-toolbar {
+  min-height: 40px;
+  padding-inline: 10px;
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+}
+.stage-toolbar :is(button, select) { border-radius: var(--radius-md); }
+.stage-toolbar > button { min-height: 28px; }
+@media (pointer: coarse) {
+  .stage-toolbar :is(button, select), .decision-panel button, .inline-decisions button { min-height: 36px; }
+  .stage-toolbar :is(button, select) { min-width: 36px; }
+}
+.workbench-nav, .workspace-toolbar, .phone-stage, .bots-toolbar, .session-menu,
+.stage-toolbar, .decision-panel, .inline-decisions {
   & :is(button, a):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 }
 .session-more { width: 25px; height: 25px; }
@@ -556,14 +569,27 @@ button {
   [data-phone-chat] .phone-extra { display: none; }
 }
 
+#root { max-height: var(--chat-visible-height, none); }
+[data-chat-keyboard] {
+  & :is(.phone-stage, .phone-status, .phone-session-strip, .workspace-toolbar, .workbench-nav,
+         .pending-inbox, .retained-inbox, .decision-heading) { display: none; }
+  & .phone-input textarea { max-height: max(40px, calc(var(--keyboard-height-available) * .28)); }
+  & .inline-decisions { padding: 0; margin-bottom: 4px; }
+  & .decision-items { max-height: calc(var(--keyboard-height-available) * .31); }
+  & .phone-input > button:first-child { display: flex; }
+  & .phone-composer { --compact-composer: 1; padding-block: 4px; }
+}
+
 @media (width < 40rem), (max-height: 500px) and (width < 64rem) {
-  #root { max-height: var(--chat-visible-height, none); }
   .phone-composer {
     padding: 4px 8px max(6px, env(safe-area-inset-bottom));
   }
+  .workspace-body .phone-composer { padding-bottom: 6px; }
+  .phone-composer { --compact-composer: 1; }
+}
+@container style(--compact-composer: 1) {
   .praxis-composer-dock { padding: 4px; }
   .phone-input { align-items: center; }
-  .workspace-body .phone-composer { padding-bottom: 6px; }
   .phone-input textarea { font-size: max(16px, 1rem); padding-block: 7px; max-height: 30dvh; }
   .phone-input textarea::placeholder { font-size: 14px; }
   .praxis-composer-dock:has([data-phone-folded]) {

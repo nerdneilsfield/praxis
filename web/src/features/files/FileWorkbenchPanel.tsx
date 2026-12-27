@@ -2235,7 +2235,7 @@ export const FileWorkbenchPanel: React.FC<{
     <div ref={panelRef} className="flex h-full flex-col text-xs">
       {/* Multi-file tab bar + finder toggle + full-screen toggle */}
       <div
-        className="flex items-center gap-1.5 border-b px-2.5 py-1.5"
+        className="stage-toolbar flex items-center gap-1.5 border-b px-2.5 py-1.5"
         style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
       >
         <button

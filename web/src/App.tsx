@@ -57,6 +57,7 @@ import { useConnection, useConnections } from "./rpc/connection";
 import { SessionSyncManager } from "./rpc/sync";
 import {
   createEmptyLiveSession,
+  docksRightPanel,
   selectVisibleChatId,
   useAppStore,
   type BtwState,
@@ -683,36 +684,36 @@ export const App: React.FC = () => {
   const queryClient = useQueryClient();
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const [isMobile, setIsMobile] = useState(() =>
-    typeof window !== "undefined" ? window.matchMedia("(max-width: 767px)").matches : false,
-  );
-
-  useEffect(() => {
-    const mq = window.matchMedia("(max-width: 767px)");
-    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
-    setIsMobile(mq.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-
-  const theme = useAppStore((s) => s.theme);
-  const connectionState = useAppStore((s) => s.connectionState);
-  const sidebarOpen = useAppStore((s) => s.sidebarOpen);
-  const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
-  const viewMode = useAppStore((s) => s.viewMode);
   const [viewportWidth, setViewportWidth] = useState(window.innerWidth);
+  const isMobile = viewportWidth < 768;
+  const activeTerminalTabId = useAppStore((s) => s.activeTerminalTabId);
+  const viewMode = useAppStore((s) => s.viewMode);
+  const dockRight = docksRightPanel({ viewMode, activeTerminalTabId }, viewportWidth);
+  const panelOverlay = useAppStore((s) => s.panelOverlay);
+  const leftToggle = useRef<HTMLButtonElement>(null);
+  const rightToggle = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     const resize = () => setViewportWidth(window.innerWidth);
     window.addEventListener("resize", resize);
     return () => window.removeEventListener("resize", resize);
   }, []);
+  useLayoutEffect(() => {
+    if ((panelOverlay === "left" && !isMobile) || (panelOverlay === "right" && dockRight)) {
+      conn.store.setState({ panelOverlay: null });
+    }
+  }, [conn, panelOverlay, isMobile, dockRight]);
+
+  const theme = useAppStore((s) => s.theme);
+  const connectionState = useAppStore((s) => s.connectionState);
+  const sidebarOpen = useAppStore((s) => isMobile ? s.panelOverlay === "left" : s.sidebarOpen);
+  const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const sidebarMax = Math.max(210, Math.min(440, Math.floor(viewportWidth * 0.30)));
   const drawerMax = Math.max(320, Math.min(720, Math.floor(viewportWidth * 0.34)));
   const sidebarWidth = Math.min(useAppStore((s) => s.sidebarWidth), sidebarMax);
   const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
-  const rightDrawerOpen = useAppStore((s) => s.rightDrawerOpen);
+  const rightDrawerOpen = useAppStore((s) => dockRight ? s.rightDrawerOpen : s.panelOverlay === "right");
   const setRightDrawerOpen = useAppStore((s) => s.setRightDrawerOpen);
-  const rightDrawerWidth = Math.min(useAppStore((s) => s.rightDrawerWidth), viewMode === "chat" ? drawerMax : 720);
+  const rightDrawerWidth = Math.min(useAppStore((s) => s.rightDrawerWidth), dockRight ? drawerMax : 720);
   const setRightDrawerWidth = useAppStore((s) => s.setRightDrawerWidth);
   const rightDrawerTab = useAppStore((s) => s.rightDrawerTab);
   const setRightDrawerTab = useAppStore((s) => s.setRightDrawerTab);
@@ -741,7 +742,6 @@ export const App: React.FC = () => {
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const selectSession = useAppStore((s) => s.selectSession);
   const openTerminalTabs = useAppStore((s) => s.openTerminalTabs);
-  const activeTerminalTabId = useAppStore((s) => s.activeTerminalTabId);
   const openTerminalTab = useAppStore((s) => s.openTerminalTab);
   const selectTerminalTab = useAppStore((s) => s.selectTerminalTab);
   const updateTerminalTabTitle = useAppStore((s) => s.updateTerminalTabTitle);
@@ -1114,6 +1114,7 @@ export const App: React.FC = () => {
             el.closest(".cm-editor")),
       );
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (window.location.hash.startsWith("#/bots") || document.querySelector("dialog[open]")) return;
       if (shortcutsOpenRef.current) {
         if (
@@ -1139,11 +1140,12 @@ export const App: React.FC = () => {
       } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
         e.preventDefault();
         const st = conn.store.getState();
-        st.setSidebarOpen(!st.sidebarOpen);
+        st.setSidebarOpen(window.innerWidth < 768 ? st.panelOverlay !== "left" : !st.sidebarOpen);
       } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === "\\") {
         e.preventDefault();
         const st = conn.store.getState();
-        st.setRightDrawerOpen(!st.rightDrawerOpen);
+        const docked = docksRightPanel(st, window.innerWidth);
+        st.setRightDrawerOpen(docked ? !st.rightDrawerOpen : st.panelOverlay !== "right");
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
         e.preventDefault();
         const st = conn.store.getState();
@@ -1225,6 +1227,12 @@ export const App: React.FC = () => {
         e.preventDefault();
         e.stopPropagation();
         setActiveModal(null);
+      } else if (e.key === "Escape" && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
+        const { panelOverlay } = conn.store.getState();
+        if (!panelOverlay) return;
+        e.preventDefault();
+        conn.store.setState({ panelOverlay: null });
+        (panelOverlay === "left" ? leftToggle : rightToggle).current?.focus();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -2403,15 +2411,25 @@ export const App: React.FC = () => {
     const root = document.documentElement;
     // Mobile browser bars and keyboards can resize the visible area before 100dvh updates.
     const syncHeight = () => {
+      const editing = document.activeElement?.matches(".phone-input textarea");
+      // Keep the layout steady between pointer down (blur) and the send click.
+      const keyboard = (editing || root.hasAttribute("data-chat-keyboard")) &&
+        viewport.scale === 1 && root.clientHeight - viewport.height > 100;
+      root.toggleAttribute("data-chat-keyboard", Boolean(keyboard));
       if (viewport.scale !== 1) return;
       root.style.setProperty("--chat-visible-height", `${viewport.height + viewport.offsetTop}px`);
+      root.style.setProperty("--keyboard-height-available", `${viewport.height}px`);
     };
     syncHeight();
+    document.addEventListener("focusin", syncHeight);
     viewport.addEventListener("resize", syncHeight);
     viewport.addEventListener("scroll", syncHeight);
     return () => {
       viewport.removeEventListener("resize", syncHeight);
       viewport.removeEventListener("scroll", syncHeight);
+      document.removeEventListener("focusin", syncHeight);
+      root.removeAttribute("data-chat-keyboard");
+      root.style.removeProperty("--keyboard-height-available");
       root.style.removeProperty("--chat-visible-height");
     };
   }, [isChatStageActive]);
@@ -2622,6 +2640,7 @@ export const App: React.FC = () => {
         <div className="flex min-w-0 flex-1 items-center gap-1 sm:flex-none">
           <button
             type="button"
+            ref={leftToggle}
             onClick={() => setSidebarOpen(!sidebarOpen)}
             className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:h-6 sm:w-6"
             style={{ color: sidebarOpen ? "var(--signal)" : "var(--text-secondary)" }}
@@ -2714,6 +2733,7 @@ export const App: React.FC = () => {
 
           <button
             type="button"
+            ref={rightToggle}
             onClick={() => setRightDrawerOpen(!rightDrawerOpen)}
             className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:h-6 sm:w-6"
             style={{ color: rightDrawerOpen ? "var(--accent)" : "var(--text-secondary)" }}
@@ -2743,6 +2763,7 @@ export const App: React.FC = () => {
         {sidebarOpen && (
           <>
             <div
+              data-drawer-overlay={isMobile || undefined}
               className="fixed inset-0 z-20 touch-none bg-black/45 md:hidden"
               onClick={() => setSidebarOpen(false)}
             />
@@ -3793,15 +3814,12 @@ export const App: React.FC = () => {
         {/* Right Workbench Drawer (inline + resizable in chat desktop, overlay with backdrop otherwise) */}
         {rightDrawerOpen && (
           <>
-            <div
-              className={
-                viewMode === "chat"
-                  ? "fixed inset-0 z-20 touch-none bg-black/35 lg:hidden"
-                  : "fixed inset-0 z-20 touch-none bg-black/35"
-              }
+            {!dockRight && <div
+              data-drawer-overlay
+              className="fixed inset-0 z-20 touch-none bg-black/35"
               onClick={() => setRightDrawerOpen(false)}
-            />
-            {viewMode === "chat" && (
+            />}
+            {dockRight && (
               <div className="hidden lg:flex">
                 <ResizeHandle
                   side="right"
@@ -3816,7 +3834,7 @@ export const App: React.FC = () => {
             )}
             <aside
               className={
-                viewMode === "chat"
+                dockRight
                   ? "praxis-stage-frame fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col overflow-hidden border-l pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] lg:static lg:z-auto lg:w-[var(--right-w)] lg:max-w-none lg:shrink-0 lg:border-l lg:pt-0 lg:pb-0"
                   : "praxis-stage-frame fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col overflow-hidden border-l pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-2xl lg:w-[var(--right-w)] lg:max-w-[90vw]"
               }

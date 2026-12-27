@@ -728,7 +728,10 @@ export class SessionSyncManager {
               ...prev.context,
               measured_input_tokens: measured,
               estimated_tokens: measured,
-              ...(typeof usage.context_window === "number" && { context_window: usage.context_window }),
+              ...(typeof usage.context_window === "number" && {
+                context_window: usage.context_window,
+                ...(usage.context_used != null && { effective_context_window: usage.context_window }),
+              }),
             } };
           });
         }

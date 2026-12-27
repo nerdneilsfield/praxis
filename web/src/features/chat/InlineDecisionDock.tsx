@@ -27,7 +27,8 @@ const InlineDecisionItem: React.FC<{
   const details = React.useRef<HTMLDialogElement>(null);
   const openRightTab = useAppStore((s) => s.openRightTab);
   const [showDiff, setShowDiff] = useState(false);
-  const { questions, answers, setAnswers, remainingSecs, submitting, submitAnswer, error } =
+  const formId = React.useId();
+  const { questions, answers, setAnswers, countdown, submitting, submitAnswer, error } =
     useDecision(useConnection(), item, onRefreshSession);
 
   const isEscalate = item.kind === "escalate";
@@ -50,13 +51,13 @@ const InlineDecisionItem: React.FC<{
           <span>{KIND_LABELS[item.kind] ?? `待决定 (${item.kind})`}</span>
         </div>
         <div className="flex items-center gap-1.5">
-          {remainingSecs !== null && (
+          {countdown && (
             <span
               className="mono tabular inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px]"
               style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
             >
               <Clock size={10} />
-              {remainingSecs}s ({item.on_timeout || "deny"})
+              {countdown}
             </span>
           )}
           <button
@@ -240,7 +241,7 @@ const InlineDecisionItem: React.FC<{
                         >
                           <input
                             type={q.multi_select ? "checkbox" : "radio"}
-                            name={`inline-q-${item.decision_id}-${qIdx}`}
+                            name={`${formId}-${qIdx}`}
                             checked={selected}
                             onChange={() => {
                               const next = answers.slice();
@@ -391,14 +392,14 @@ export const InlineDecisionDock: React.FC<InlineDecisionDockProps> = ({
 
   return (
     <div
-      className="praxis-animate-in mb-2 rounded-2xl border p-2.5"
+      className="inline-decisions praxis-animate-in mb-2 rounded-xl border p-2.5"
       style={{
         borderColor: hasEscalate ? "var(--danger)" : "var(--warn)",
         background: "var(--bg-surface)",
         boxShadow: "var(--shadow-composer)",
       }}
     >
-      <div className="mb-2 flex items-center justify-between gap-2 px-0.5">
+      <div className="decision-heading mb-2 flex items-center justify-between gap-2 px-0.5">
         <div className="flex items-center gap-2 text-xs font-medium">
           <span
             className="inline-block h-2 w-2 shrink-0 animate-pulse rounded-full"
@@ -440,7 +441,7 @@ export const InlineDecisionDock: React.FC<InlineDecisionDockProps> = ({
         )}
       </div>
 
-      <div className="max-h-[40dvh] space-y-2 overflow-y-auto overscroll-contain">
+      <div className="decision-items max-h-[40dvh] space-y-2 overflow-y-auto overscroll-contain">
         {visibleItems.map((item) => (
           <InlineDecisionItem
             key={`${item.session_id}/${item.decision_id}`}

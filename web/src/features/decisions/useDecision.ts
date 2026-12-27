@@ -71,6 +71,11 @@ export function useDecision(
     ? Math.max(0, Math.ceil((item.expires_at - nowMs) / 1000))
     : null;
 
+  const timeoutAction = item.on_timeout === "accept" ? "到期允许" : item.on_timeout === "deny" ? "到期拒绝" : "";
+  const countdown = remainingSecs === null ? null : !online ? "离线，状态待核实"
+    : remainingSecs === 0 ? "已到期，等待主机确认"
+    : [`${remainingSecs} 秒`, timeoutAction].filter(Boolean).join(" · ");
+
   const submitAnswer = async (
     accepted: boolean,
     alsoCancel = false,
@@ -117,7 +122,7 @@ export function useDecision(
     questions,
     answers,
     setAnswers,
-    remainingSecs,
+    countdown,
     submitting,
     submitAnswer,
     error,
