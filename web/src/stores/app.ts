@@ -1376,7 +1376,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   panelOverlay: null,
   sidebarOpen: loadBoolPref("praxis-sidebar-open", typeof window === "undefined" || window.innerWidth >= 960),
   sidebarWidth: loadNumberPref("praxis-sidebar-width", 272, 210, 440),
-  rightDrawerOpen: loadBoolPref("praxis-right-open", typeof window === "undefined" || window.innerWidth >= 1320),
+  rightDrawerOpen: loadBoolPref("praxis-right-open", false),
   rightDrawerWidth: loadNumberPref("praxis-right-width", 420, 320, 760),
   rightDrawerTab: "overview",
   terminalDockOpen: loadBoolPref("praxis-terminal-dock-open", false),

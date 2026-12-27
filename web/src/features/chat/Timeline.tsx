@@ -17,6 +17,9 @@ import {
   Copy,
   Download,
   FileDiff,
+  Bug,
+  ChartNoAxesCombined,
+  GitCommitHorizontal,
   FoldVertical,
   GitFork,
   Loader2,
@@ -1726,12 +1729,12 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
         <div
           id={`seq-${sessionId}-${item.seq}`}
           onContextMenu={contextMenu}
-          style={{ ...ringStyle, borderColor: "var(--user-bar)" }}
-          className="praxis-timeline-card group rounded-md border-l-2 bg-[var(--bg-surface)] px-3.5 py-2.5"
+          style={ringStyle}
+          className="praxis-timeline-card user-turn group"
         >
           <div className="praxis-answer-header mb-1 flex items-center justify-between gap-2 text-xs">
             <div className="flex min-w-0 flex-1 items-center gap-2">
-              <span className="truncate font-semibold" style={{ color: "var(--user-bar)" }}>
+              <span className="truncate font-semibold">
                 你{item.origin ? ` · ${item.origin}` : ""}
               </span>
               {shortTime && (
@@ -1890,12 +1893,13 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
         <div
           id={`seq-${sessionId}-${item.seq}`}
           onContextMenu={contextMenu}
-          style={{ ...ringStyle, borderColor: "var(--assistant-bar)" }}
-          className="praxis-timeline-card group border-l-2 py-1 pl-3.5"
+          style={ringStyle}
+          className="praxis-timeline-card assistant-turn group"
         >
           <div className="praxis-answer-header mb-1 flex items-center justify-between gap-2 text-xs">
             <div className="flex min-w-0 flex-1 items-center gap-2">
-              <span className="truncate font-semibold" style={{ color: "var(--assistant-bar)" }}>
+              <HankoMark size={19} className="shrink-0" />
+              <span className="truncate font-semibold">
                 Praxis
               </span>
               {shortTime && (
@@ -3747,7 +3751,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   }, [tocTurns, visibleStartIndex]);
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div className="conversation relative flex min-h-0 flex-1 flex-col">
       <BotDraftSource sessionId={sessionId} />
       {handoff && <BotDraftDialog sessionId={sessionId} message={handoff.message} selection={handoff.selection} onClose={() => setHandoff(undefined)} />}
       {!isAcp && canRedo && (
@@ -3938,7 +3942,7 @@ export const Timeline: React.FC<TimelineProps> = ({
               );
             }
           }}
-          className={chatWide ? "mx-auto max-w-7xl lg:pr-8" : "mx-auto max-w-4xl"}
+          className={chatWide ? "mx-auto max-w-7xl" : "conversation-column mx-auto"}
         >
           {hasMore && (
             <div className="flex justify-center pb-3">
@@ -3995,85 +3999,19 @@ export const Timeline: React.FC<TimelineProps> = ({
               </button>
             </div>
           ) : items.length === 0 && !busy ? emptyState ?? (
-            <div className="praxis-studio-canvas my-2 rounded-xl border p-4 sm:my-8 sm:rounded-2xl sm:p-10" style={{ borderColor: "var(--border-subtle)" }}>
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between sm:gap-6">
-                <div className="space-y-2 sm:space-y-3">
-                  <div className="flex items-center gap-2.5 sm:gap-3">
-                    <HankoMark size={30} />
-                    <div className="min-w-0">
-                      <div className="text-base font-semibold tracking-tight sm:text-xl">Praxis · 実践工作台</div>
-                      <div className="mono truncate text-[11px] sm:text-xs" style={{ color: "var(--text-muted)" }}>
-                        {workspace || "准备就绪"}
-                      </div>
-                    </div>
-                  </div>
-                  <p className="max-w-lg text-xs leading-relaxed sm:text-sm" style={{ color: "var(--text-secondary)" }}>
-                    输入任务目标开始对话，或使用 <code className="mono">/</code> 触发命令、
-                    <code className="mono">@</code> 引用文件、<code className="mono">!sh</code> /{" "}
-                    <code className="mono">!py</code> 直接执行解释器。
-                  </p>
-                </div>
-                <div className="hidden shrink-0 flex-wrap gap-1.5 text-xs lg:flex">
-                  <button
-                    type="button"
-                    onClick={() => useAppStore.getState().setViewMode("files")}
-                    className="rounded-lg border px-3 py-1.5 font-medium hover:bg-[var(--bg-hover)]"
-                    style={{ borderColor: "var(--border-default)", background: "var(--bg-surface)" }}
-                  >
-                    全屏文件工作台
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => useAppStore.getState().setViewMode("git")}
-                    className="rounded-lg border px-3 py-1.5 font-medium hover:bg-[var(--bg-hover)]"
-                    style={{
-                      borderColor: "var(--signal-border)",
-                      background: "var(--signal-soft)",
-                      color: "var(--signal)",
-                    }}
-                  >
-                    Git & Diff 控制中心
-                  </button>
-                </div>
-              </div>
-
-              <div className="mt-4 grid grid-cols-1 gap-2 sm:mt-6 sm:grid-cols-2 sm:gap-2.5">
+            <div className="conversation-start">
+              <HankoMark size={36} />
+              <h1>想在这个项目里做什么？</h1>
+              {workspace && <p className="mono" title={workspace}>{workspace}</p>}
+              <div className="starter-actions">
                 {[
-                  {
-                    title: "架构与代码审阅",
-                    desc: "检查当前工作区改动、潜在回归与性能热点",
-                    prompt: "请审查当前工作区最近改动，列出潜在问题与最小修复建议。",
-                  },
-                  {
-                    title: "根因排查与修复",
-                    desc: "复现故障、定位根因并验证测试通过",
-                    prompt: "帮我排查一个问题，先不要改代码，请列出检查步骤：",
-                  },
-                  {
-                    title: "数据分析与图表",
-                    desc: "在持久 Python 环境中分析 CSV / 日志并输出可视化",
-                    prompt: "请检查工作区中的数据文件，用 Python 分析关键指标并生成摘要。",
-                  },
-                  {
-                    title: "整理 Git 提交",
-                    desc: "审查暂存与未暂存 Diff，拟定清晰的 Commit",
-                    prompt: "请查看当前 git status 和 git diff，总结改动并拟定提交信息。",
-                  },
-                ].map((card) => (
-                  <button
-                    key={card.title}
-                    type="button"
-                    onClick={() => appendToDraft(sessionId, card.prompt)}
-                    className="group flex flex-col items-start rounded-xl border p-2.5 text-left hover:bg-[var(--bg-hover)] sm:p-3.5"
-                    style={{
-                      borderColor: "var(--border-subtle)",
-                      background: "var(--bg-surface)",
-                    }}
-                  >
-                    <div className="text-xs font-semibold group-hover:text-[var(--signal)] sm:text-sm">{card.title}</div>
-                    <div className="mt-0.5 text-[11px] sm:mt-1 sm:text-xs" style={{ color: "var(--text-secondary)" }}>
-                      {card.desc}
-                    </div>
+                  { icon: FileDiff, title: "审查改动", prompt: "请审查当前工作区最近改动，列出潜在问题与最小修复建议。" },
+                  { icon: Bug, title: "排查问题", prompt: "请先复现并定位以下问题，暂时不要改代码。\n" },
+                  { icon: ChartNoAxesCombined, title: "分析数据", prompt: "请检查工作区中的数据文件，用 Python 分析关键指标并生成摘要。" },
+                  { icon: GitCommitHorizontal, title: "整理提交", prompt: "请查看当前 git status 和 git diff，总结改动并拟定提交信息。" },
+                ].map(({ icon: Icon, title, prompt }) => (
+                  <button key={title} type="button" title={prompt} onClick={() => appendToDraft(sessionId, prompt)}>
+                    <Icon size={16} />{title}
                   </button>
                 ))}
               </div>

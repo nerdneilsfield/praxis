@@ -34,12 +34,12 @@ export function WorkbenchNav({ bots, host, count, gateway, openHub, onChat, chro
           : <bdi className="truncate" title={host}>{host}</bdi>}
       </div>
       {children}
-      <a href="#/bots" aria-label="Bots" title="Bots" aria-current={bots ? "page" : undefined} className={bots ? "inline-flex text-[var(--signal)]" : "inline-flex lg:hidden"}><Bot size={17}/>{bots && "Bots"}</a>
+      <a href="#/bots" aria-label="Bots" title="Bots" aria-current={bots ? "page" : undefined} className="bots-entry inline-flex"><Bot size={17}/><span className="hidden xl:inline">Bots</span></a>
       <button onClick={() => setPanel("inbox")} title="统一待办" aria-label={count ? `统一待办，${count} 项` : "统一待办"}>
         <ClipboardList size={16}/>
         {count > 0 && <b className="tabular text-[var(--warn)]">{count > 99 ? "99+" : count}</b>}
       </button>
-      <button className={bots ? "" : "pair-action"} aria-label="配对" title="配对设备" onClick={() => setPanel("devices")}><QrCode size={16}/></button>
+      <button className="pair-action" aria-label="配对" title="配对设备" onClick={() => setPanel("devices")}><QrCode size={16}/></button>
     </header>
     {panel === "devices" && <PairDevices host={host} gateway={gateway} onClose={close}/>}
     {panel === "inbox" && <Inbox close={close}/>}

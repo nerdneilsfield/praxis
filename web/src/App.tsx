@@ -1,6 +1,7 @@
 import { contextMeter } from "./utils/contextMeter";
 import { BotWelcome } from "./features/bots/BotTasks";
 import { BotsView } from "./features/bots/BotsView";
+import { HankoMark } from "./components/HankoMark";
 import { WorkbenchNav } from "./components/WorkbenchNav";
 import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -20,6 +21,8 @@ import {
   ChevronDown,
   Columns2,
   Command,
+  Plus,
+  ChevronRight,
   ExternalLink,
   FileCode2,
   FileDiff,
@@ -707,9 +710,8 @@ export const App: React.FC = () => {
   const connectionState = useAppStore((s) => s.connectionState);
   const sidebarOpen = useAppStore((s) => isMobile ? s.panelOverlay === "left" : s.sidebarOpen);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
-  const panelSpace = viewportWidth >= 1024 ? viewportWidth - 60 : viewportWidth;
-  const sidebarMax = Math.max(210, Math.min(440, Math.floor(panelSpace * 0.30)));
-  const drawerMax = Math.max(320, Math.min(720, Math.floor(panelSpace * 0.34)));
+  const sidebarMax = Math.max(210, Math.min(440, Math.floor(viewportWidth * 0.30)));
+  const drawerMax = Math.max(320, Math.min(720, Math.floor(viewportWidth * 0.34)));
   const sidebarWidth = Math.min(useAppStore((s) => s.sidebarWidth), sidebarMax);
   const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
   const rightDrawerOpen = useAppStore((s) => dockRight ? s.rightDrawerOpen : s.panelOverlay === "right");
@@ -786,7 +788,9 @@ export const App: React.FC = () => {
   });
   const [splitMenuOpen, setSplitMenuOpen] = useState(false);
   const [subagentTrackOpen, setSubagentTrackOpen] = useState(false);
-  const splitMenuRef = useRef<HTMLDivElement | null>(null);
+  const splitMenuRef = useRef<HTMLButtonElement | null>(null);
+  const splitPanelRef = useRef<HTMLDivElement | null>(null);
+  const splitStyle = usePopoverAnchor(splitMenuOpen, splitMenuRef, splitPanelRef, 196, () => setSplitMenuOpen(false));
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const sessionMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const sessionMenuPanelRef = useRef<HTMLDivElement | null>(null);
@@ -796,7 +800,6 @@ export const App: React.FC = () => {
   const [drawerJumperOpen, setDrawerJumperOpen] = useState(false);
   const drawerJumperBtnRef = useRef<HTMLButtonElement | null>(null);
   const drawerJumperPanelRef = useRef<HTMLDivElement | null>(null);
-  const activeDrawerTabRef = useRef<HTMLButtonElement | null>(null);
   const [portPreview, setPortPreview] = useState<{ url: string; label?: string } | null>(null);
   const [portPreviewViewport, setPortPreviewViewport] = useState<ViewportPresetId>("desktop");
   const [portPreviewNonce, setPortPreviewNonce] = useState(1);
@@ -859,11 +862,7 @@ export const App: React.FC = () => {
   }, [chatFileDragging]);
 
   useEffect(() => {
-    if (!rightDrawerOpen) {
-      setDrawerJumperOpen(false);
-      return;
-    }
-    activeDrawerTabRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
+    setDrawerJumperOpen(false);
   }, [rightDrawerOpen, rightDrawerTab]);
 
   const rightDrawerBodyRef = useRef<HTMLDivElement | null>(null);
@@ -1633,6 +1632,21 @@ export const App: React.FC = () => {
 
   const authRef = useRef(auth);
   authRef.current = auth;
+  const startWorkspace = selectedWorkspace || defaultWorkspace || auth?.default_workspace || sessionsData?.sessions[0]?.workspace;
+  const [starting, setStarting] = useState(false);
+  const startChat = useCallback(async (workspace: string) => {
+    setStarting(true);
+    try {
+      const created = await conn.client.call("session/create", { workspace });
+      conn.store.getState().selectSession(created.session_id, { workspace: created.workspace || workspace });
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    } catch (error) {
+      conn.store.getState().pushToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setStarting(false);
+    }
+  }, [conn, queryClient]);
+
   const createStandaloneTerminalRef = useRef(createStandaloneTerminal);
   createStandaloneTerminalRef.current = createStandaloneTerminal;
   const handleCloseTerminalTabRef = useRef(handleCloseTerminalTab);
@@ -1704,22 +1718,7 @@ export const App: React.FC = () => {
           st.pushToast("warn", "没有可用工作区");
           return;
         }
-        void conn.client
-          .call("session/create", { workspace: ws })
-          .then((created) => {
-            conn.store.getState().selectSession(created.session_id, {
-              workspace: created.workspace || ws,
-            });
-            void queryClient.invalidateQueries({ queryKey: ["sessions"] });
-          })
-          .catch((err) => {
-            conn.store
-              .getState()
-              .pushToast(
-                "error",
-                `创建会话失败: ${err instanceof Error ? err.message : String(err)}`,
-              );
-          });
+        void startChat(ws);
       } else if (action.type === "switch-tab") {
         if (!authenticated) return;
         if (action.index < 1) return;
@@ -1762,7 +1761,7 @@ export const App: React.FC = () => {
         st.pushToast("info", `已切换工作区: ${shortDir(action.workspace)}`);
       }
     });
-  }, [desktopBridge, queryClient, checkAuth]);
+  }, [desktopBridge, queryClient, checkAuth, startChat]);
 
   useEffect(() => {
     if (!desktopBridge || !auth?.authenticated) return;
@@ -1930,28 +1929,6 @@ export const App: React.FC = () => {
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [portPreview]);
-
-  useEffect(() => {
-    if (!splitMenuOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (splitMenuRef.current?.contains(e.target as Node)) return;
-      setSplitMenuOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        setSplitMenuOpen(false);
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [splitMenuOpen]);
 
   const pickSecondarySessionId = useCallback(
     (preferredId?: string): string | undefined => {
@@ -2401,12 +2378,32 @@ export const App: React.FC = () => {
   }, [sessionsData?.sessions, visibleChatId, appNotifications]);
 
   const [phoneTools, setPhoneTools] = useState(false);
+  const closePhoneTools = useCallback(() => setPhoneTools(false), []);
+  const toolsTrigger = useRef<HTMLButtonElement>(null);
+  const toolsPanel = useRef<HTMLDivElement>(null);
+  const desktopLayout = viewportWidth >= 1024;
+  useEffect(() => {
+    if (!phoneTools) return;
+    toolsPanel.current?.focus();
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
+      event.preventDefault();
+      setPhoneTools(false);
+      toolsTrigger.current?.focus();
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [phoneTools]);
   useEffect(() => {
     setPhoneTools(false);
     setSessionMenuOpen(false);
     setSplitMenuOpen(false);
     setGitMenuOpen(false);
-  }, [activeSessionId, viewMode, activeTerminalTabId, route]);
+  }, [activeSessionId, viewMode, activeTerminalTabId, route, desktopLayout]);
+
+  const sessionActionOpen = Boolean(activeModal || advisorState.open || handoffState.open || distillState.open ||
+    sendImState.open || automationsOpen || promptAppsOpen || arenaOpen || pinnedAppsOpen || shortcutsOpen);
+  useEffect(closePhoneTools, [closePhoneTools, sessionActionOpen, splitSecondary, panelOverlay]);
 
   const isChatStageActive =
     Boolean(botsRoute?.[1]) || (!activeTerminalTab && viewMode === "chat" && Boolean(activeSessionId && activeLive));
@@ -2566,23 +2563,16 @@ export const App: React.FC = () => {
     { id: "scripts", label: "脚本", icon: <Play size={13} /> },
   ];
 
+  const activePanel = drawerTabs.find(tab => tab.id === rightDrawerTab) ?? drawerTabs[0];
   const nativeBrowserSuspended =
     hasGlobalBrowserSuspend ||
+    phoneTools ||
     gitMenuOpen ||
     sessionMenuOpen ||
     splitMenuOpen ||
-    activeModal !== null ||
-    automationsOpen ||
-    promptAppsOpen ||
-    arenaOpen ||
-    pinnedAppsOpen ||
+    sessionActionOpen ||
     diagnosticsOpen ||
     desktopSettingsOpen ||
-    shortcutsOpen ||
-    advisorState.open ||
-    handoffState.open ||
-    distillState.open ||
-    sendImState.open ||
     Boolean(portPreview) ||
     drawerJumperOpen;
 
@@ -2605,7 +2595,7 @@ export const App: React.FC = () => {
     const bots = directory?.sessions.filter((s) => s.bot_instructions != null) ?? [];
     const active = activeBot;
     return (
-      <div className="flex h-full min-h-0 flex-col">
+      <div className="studio flex h-full min-h-0 flex-col">
         <WorkbenchNav {...navigation} />
         <BotsView
           chats={sessionsData?.sessions ?? []}
@@ -2632,6 +2622,16 @@ export const App: React.FC = () => {
       </div>
     );
   }
+
+  const stageNavigation = (
+    <DesktopStageNav
+      viewMode={viewMode}
+      hasActiveTerminalTab={Boolean(activeTerminalTab)}
+      forumUnreadCount={forumUnreadCount}
+      gitDirtyCount={gitDirtyCount}
+      onSelectView={setViewMode}
+    />
+  );
 
   const branchMenu =
     activeGitStatus?.is_repo && activeGitStatus.branch ? (
@@ -2731,7 +2731,7 @@ export const App: React.FC = () => {
   return (
     <div
       data-tools-open={phoneTools || undefined}
-      className={`flex h-full min-h-0 w-full flex-col overflow-hidden ${
+      className={`studio flex h-full min-h-0 w-full flex-col overflow-hidden ${
         desktopBridge?.titleBarOverlay ? "border" : ""
       }`}
       style={{
@@ -2754,309 +2754,320 @@ export const App: React.FC = () => {
             <PanelLeft size={15} />
           </button>
 
-          <button type="button" className="flex min-w-0 flex-1 items-center gap-1 text-sm font-medium lg:hidden"
+          <button type="button" ref={toolsTrigger} className="flex min-w-0 flex-1 items-center gap-1 text-sm font-medium lg:hidden"
             aria-label="会话与工作区工具" aria-expanded={phoneTools} onClick={() => setPhoneTools(!phoneTools)}>
             <span className="truncate">{isChatStageActive ? activeSummary?.name || activeSummary?.title || "对话" : activeTerminalTab?.title || STAGE_VIEWS.find(v => v.id === viewMode)?.label}</span>
             <ChevronDown size={14} className={`shrink-0 ${phoneTools ? "rotate-180" : ""}`} />
           </button>
         </div>
-        <div className="phone-tabs flex min-w-0 flex-1">
-          <TabBar
-            sessionsById={sessionsById}
-            decisions={decisions}
-            onCreateTerminal={() => void createStandaloneTerminal()}
-            onCloseTerminalTab={handleCloseTerminalTab}
-          />
-        </div>
-
-        <div className="workspace-actions desktop-no-drag flex shrink-0 items-center gap-1">
-          {isChatStageActive && activeSessionId && <>
-            {viewportWidth < 1024 && branchMenu}
-            <SubagentTrackPill
-              parentSessionId={activeSessionId}
-              sessions={sessionsData?.sessions ?? []}
+        {phoneTools && <button className="tools-scrim" aria-label="关闭会话工具" onClick={() => setPhoneTools(false)} />}
+        <div className="session-tools" ref={toolsPanel} tabIndex={phoneTools ? -1 : undefined}
+          role={phoneTools ? "region" : undefined} aria-label={phoneTools ? "工作区与已打开的标签" : undefined}>
+          {phoneTools && <div className="tools-heading">
+            <strong>会话工具</strong>
+            <button aria-label="收起会话工具" onClick={() => setPhoneTools(false)}><X size={18} /></button>
+          </div>}
+          <div className="phone-tabs flex min-w-0 flex-1">
+            <TabBar
+              sessionsById={sessionsById}
               decisions={decisions}
-              expanded={subagentTrackOpen}
-              onToggle={() => setSubagentTrackOpen((v) => !v)}
+              onActivate={closePhoneTools}
+              onCreateTerminal={() => void createStandaloneTerminal()}
+              onCloseTerminalTab={handleCloseTerminalTab}
             />
-            <button
-              ref={sessionMenuBtnRef}
-              type="button"
-              onClick={() => setSessionMenuOpen((v) => !v)}
-              className="inline-flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[11px] hover:bg-[var(--bg-hover)]"
-              style={{
-                background: sessionMenuOpen ? "var(--accent-soft)" : "transparent",
-                color: sessionMenuOpen ? "var(--accent)" : "var(--text-secondary)",
-              }}
-              title="会话操作与编排"
-              aria-label="会话操作与编排"
-              aria-expanded={sessionMenuOpen}
-            >
-              <Ellipsis size={17} />
-            </button>
-            {sessionMenuOpen &&
-              sessionMenuStyle &&
-              typeof document !== "undefined" &&
-              createPortal(
-                <div
-                  ref={sessionMenuPanelRef}
-                  className="praxis-animate-in z-50 rounded-xl border p-1.5 text-xs"
-                  style={{
-                    ...sessionMenuStyle,
-                    background: "var(--bg-surface)",
-                    borderColor: "var(--border-strong)",
-                    boxShadow: "var(--shadow-popover)",
-                  }}
-                >
-                  <button type="button" className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-[var(--bg-hover)]"
-                    onClick={() => {
-                      setSessionMenuOpen(false);
-                      window.dispatchEvent(new CustomEvent("praxis:open-timeline-search"));
-                    }}>
-                    <Search size={14} />搜本会话
-                  </button>
-                  <ExportChatButton key={activeSessionId} sessionId={activeSessionId} menuItem />
-                  <div className="mx-2 my-1 border-t border-[var(--border-subtle)]" />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSessionMenuOpen(false);
-                      setAdvisorMounted(true);
-                      setAdvisorState({ open: true, mode: "advisor" });
-                    }}
-                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    <span className="flex items-center gap-2">
-                      <Users size={13} style={{ color: "var(--accent)" }} />
-                      <span>顾问审查 (Advisor)</span>
-                    </span>
-                    <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
-                      /advisor
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSessionMenuOpen(false);
-                      setAdvisorMounted(true);
-                      setAdvisorState({ open: true, mode: "committee" });
-                    }}
-                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    <span className="flex items-center gap-2">
-                      <Users size={13} style={{ color: "var(--signal)" }} />
-                      <span>双专家会诊 (Committee)</span>
-                    </span>
-                    <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
-                      /committee
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSessionMenuOpen(false);
-                      setHandoffState({
-                        open: true,
-                        sessionId: activeSessionId ?? undefined,
-                        workspace: activeProjectWorkspace,
-                      });
-                    }}
-                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    <span className="flex items-center gap-2">
-                      <Share2 size={13} style={{ color: "var(--signal)" }} />
-                      <span>交接并直开新会话</span>
-                    </span>
-                    <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
-                      /handoff
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSessionMenuOpen(false);
-                      setDistillState({ open: true });
-                    }}
-                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    <span className="flex items-center gap-2">
-                      <Wand2 size={13} style={{ color: "var(--accent)" }} />
-                      <span>沉淀为技能 / 模板</span>
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSessionMenuOpen(false);
-                      window.dispatchEvent(new CustomEvent("praxis:open-send-im"));
-                    }}
-                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-                    style={{ color: "var(--text-primary)" }}
-                  >
-                    <span className="flex items-center gap-2">
-                      <MessageSquareShare size={13} style={{ color: "var(--text-secondary)" }} />
-                      <span>推送回复到飞书 / IM</span>
-                    </span>
-                  </button>
-                </div>,
-                document.body,
-              )}
-            <div ref={splitMenuRef} className="relative">
+          </div>
+
+          <div className="workspace-actions desktop-no-drag flex shrink-0 items-center gap-1">
+            <button type="button" aria-label="命令面板" title="命令面板 (⌘ / Ctrl K)" onClick={() => { setPhoneTools(false); setActiveModal("palette"); }}><Command size={15} /></button>
+            {isChatStageActive && activeSessionId && <>
+              {viewportWidth < 1024 && branchMenu}
+              <SubagentTrackPill
+                parentSessionId={activeSessionId}
+                sessions={sessionsData?.sessions ?? []}
+                decisions={decisions}
+                expanded={subagentTrackOpen}
+                onToggle={() => { setSubagentTrackOpen((v) => !v); setPhoneTools(false); }}
+              />
               <button
+                ref={sessionMenuBtnRef}
                 type="button"
-                onClick={() => setSplitMenuOpen((v) => !v)}
-                className="inline-flex size-8 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                onClick={() => setSessionMenuOpen((v) => !v)}
+                className="inline-flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[11px] hover:bg-[var(--bg-hover)]"
                 style={{
-                  background: splitSecondary ? "var(--accent-soft)" : "transparent",
-                  color: splitSecondary ? "var(--accent)" : "var(--text-secondary)",
+                  background: sessionMenuOpen ? "var(--accent-soft)" : "transparent",
+                  color: sessionMenuOpen ? "var(--accent)" : "var(--text-secondary)",
                 }}
-                title="双栏分屏工作台 (/split)"
-                aria-label="分屏"
-                aria-expanded={splitMenuOpen}
+                title="会话操作与编排"
+                aria-label="会话操作与编排"
+                aria-expanded={sessionMenuOpen}
               >
-                <Columns2 size={16} />
+                <Ellipsis size={17} />
               </button>
-              {splitMenuOpen && (
-                <div
-                  className="praxis-animate-in absolute right-0 top-full z-50 mt-1 max-h-[min(66dvh,18rem)] w-44 overflow-y-auto rounded-lg border p-1 text-xs shadow-xl"
-                  style={{
-                    background: "var(--bg-surface)",
-                    borderColor: "var(--border-strong)",
-                    boxShadow: "var(--shadow-popover)",
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSplitSecondary({
-                        kind: "session",
-                        targetId: pickSecondarySessionId(),
-                      });
-                      setSplitMenuOpen(false);
-                    }}
-                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+              {sessionMenuOpen &&
+                sessionMenuStyle &&
+                typeof document !== "undefined" &&
+                createPortal(
+                  <div
+                    ref={sessionMenuPanelRef}
+                    className="praxis-animate-in z-50 rounded-xl border p-1.5 text-xs"
                     style={{
-                      color:
-                        splitSecondary?.kind === "session"
-                          ? "var(--accent)"
-                          : "var(--text-primary)",
+                      ...sessionMenuStyle,
+                      background: "var(--bg-surface)",
+                      borderColor: "var(--border-strong)",
+                      boxShadow: "var(--shadow-popover)",
                     }}
                   >
-                    <MessageSquare size={12} />
-                    <span>并排会话</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSplitSecondary({ kind: "terminal" });
-                      setSplitMenuOpen(false);
-                    }}
-                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-                    style={{
-                      color:
-                        splitSecondary?.kind === "terminal"
-                          ? "var(--accent)"
-                          : "var(--text-primary)",
-                    }}
-                  >
-                    <Terminal size={12} />
-                    <span>分屏终端</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSplitSecondary({ kind: "files" });
-                      setSplitMenuOpen(false);
-                    }}
-                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-                    style={{
-                      color:
-                        splitSecondary?.kind === "files"
-                          ? "var(--accent)"
-                          : "var(--text-primary)",
-                    }}
-                  >
-                    <FileCode2 size={12} />
-                    <span>工作区文件</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSplitSecondary({ kind: "port", url: splitSecondary?.url });
-                      setSplitMenuOpen(false);
-                    }}
-                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-                    style={{
-                      color:
-                        splitSecondary?.kind === "port"
-                          ? "var(--accent)"
-                          : "var(--text-primary)",
-                    }}
-                  >
-                    <Globe size={12} />
-                    <span>端口实时预览</span>
-                  </button>
-                  {splitSecondary && (
+                    <button type="button" className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-[var(--bg-hover)]"
+                      onClick={() => {
+                        setPhoneTools(false);
+                        setSessionMenuOpen(false);
+                        window.dispatchEvent(new CustomEvent("praxis:open-timeline-search"));
+                      }}>
+                      <Search size={14} />搜本会话
+                    </button>
+                    <ExportChatButton key={activeSessionId} sessionId={activeSessionId} menuItem />
+                    <div className="mx-2 my-1 border-t border-[var(--border-subtle)]" />
                     <button
                       type="button"
                       onClick={() => {
-                        setSplitSecondary(null);
+                        setSessionMenuOpen(false);
+                        setAdvisorMounted(true);
+                        setAdvisorState({ open: true, mode: "advisor" });
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Users size={13} style={{ color: "var(--accent)" }} />
+                        <span>顾问审查 (Advisor)</span>
+                      </span>
+                      <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        /advisor
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSessionMenuOpen(false);
+                        setAdvisorMounted(true);
+                        setAdvisorState({ open: true, mode: "committee" });
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Users size={13} style={{ color: "var(--signal)" }} />
+                        <span>双专家会诊 (Committee)</span>
+                      </span>
+                      <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        /committee
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSessionMenuOpen(false);
+                        setHandoffState({
+                          open: true,
+                          sessionId: activeSessionId ?? undefined,
+                          workspace: activeProjectWorkspace,
+                        });
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Share2 size={13} style={{ color: "var(--signal)" }} />
+                        <span>交接并直开新会话</span>
+                      </span>
+                      <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        /handoff
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSessionMenuOpen(false);
+                        setDistillState({ open: true });
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Wand2 size={13} style={{ color: "var(--accent)" }} />
+                        <span>沉淀为技能 / 模板</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSessionMenuOpen(false);
+                        window.dispatchEvent(new CustomEvent("praxis:open-send-im"));
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--text-primary)" }}
+                    >
+                      <span className="flex items-center gap-2">
+                        <MessageSquareShare size={13} style={{ color: "var(--text-secondary)" }} />
+                        <span>推送回复到飞书 / IM</span>
+                      </span>
+                    </button>
+                  </div>,
+                  document.body,
+                )}
+              <div className="relative">
+                <button ref={splitMenuRef}
+                  type="button"
+                  onClick={() => setSplitMenuOpen((v) => !v)}
+                  className="inline-flex size-8 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+                  style={{
+                    background: splitSecondary ? "var(--accent-soft)" : "transparent",
+                    color: splitSecondary ? "var(--accent)" : "var(--text-secondary)",
+                  }}
+                  title="双栏分屏工作台 (/split)"
+                  aria-label="分屏"
+                  aria-expanded={splitMenuOpen}
+                >
+                  <Columns2 size={16} />
+                </button>
+                {splitMenuOpen && splitStyle && createPortal(
+                  <div ref={splitPanelRef}
+                    className="praxis-animate-in z-50 rounded-lg border p-1 text-xs shadow-xl"
+                    style={{
+                      ...splitStyle,
+                      background: "var(--bg-surface)",
+                      borderColor: "var(--border-strong)",
+                      boxShadow: "var(--shadow-popover)",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSplitSecondary({
+                          kind: "session",
+                          targetId: pickSecondarySessionId(),
+                        });
                         setSplitMenuOpen(false);
                       }}
-                      className="mt-1 flex w-full items-center gap-2 border-t px-2 py-1.5 text-left hover:bg-[var(--danger-soft)]"
+                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
                       style={{
-                        borderColor: "var(--border-subtle)",
-                        color: "var(--danger)",
+                        color:
+                          splitSecondary?.kind === "session"
+                            ? "var(--accent)"
+                            : "var(--text-primary)",
                       }}
                     >
-                      <X size={12} />
-                      <span>关闭分屏</span>
+                      <MessageSquare size={12} />
+                      <span>并排会话</span>
                     </button>
-                  )}
-                </div>
-              )}
-            </div>
-          </>}
-          <HeaderToolsMenu
-            onCommand={() => setActiveModal("palette")}
-            pinnedAppsCount={pinnedApps.length}
-            onOpenPrompts={() => setPromptAppsOpen(true)}
-            onOpenArena={() => setArenaOpen(true)}
-            onOpenPinnedApps={() => setPinnedAppsOpen(true)}
-            onOpenAutomations={() => setAutomationsOpen(true)}
-          />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSplitSecondary({ kind: "terminal" });
+                        setSplitMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                      style={{
+                        color:
+                          splitSecondary?.kind === "terminal"
+                            ? "var(--accent)"
+                            : "var(--text-primary)",
+                      }}
+                    >
+                      <Terminal size={12} />
+                      <span>分屏终端</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSplitSecondary({ kind: "files" });
+                        setSplitMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                      style={{
+                        color:
+                          splitSecondary?.kind === "files"
+                            ? "var(--accent)"
+                            : "var(--text-primary)",
+                      }}
+                    >
+                      <FileCode2 size={12} />
+                      <span>工作区文件</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSplitSecondary({ kind: "port", url: splitSecondary?.url });
+                        setSplitMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                      style={{
+                        color:
+                          splitSecondary?.kind === "port"
+                            ? "var(--accent)"
+                            : "var(--text-primary)",
+                      }}
+                    >
+                      <Globe size={12} />
+                      <span>端口实时预览</span>
+                    </button>
+                    {splitSecondary && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSplitSecondary(null);
+                          setSplitMenuOpen(false);
+                        }}
+                        className="mt-1 flex w-full items-center gap-2 border-t px-2 py-1.5 text-left hover:bg-[var(--danger-soft)]"
+                        style={{
+                          borderColor: "var(--border-subtle)",
+                          color: "var(--danger)",
+                        }}
+                      >
+                        <X size={12} />
+                        <span>关闭分屏</span>
+                      </button>
+                    )}
+                  </div>, document.body,
+                )}
+              </div>
+            </>}
+            <HeaderToolsMenu
+              pinnedAppsCount={pinnedApps.length}
+              onOpenPrompts={() => setPromptAppsOpen(true)}
+              onOpenArena={() => setArenaOpen(true)}
+              onOpenPinnedApps={() => setPinnedAppsOpen(true)}
+              onOpenAutomations={() => setAutomationsOpen(true)}
+            />
 
-          <NotificationCenter
-            sessions={sessionsData?.sessions ?? []}
-            openTabs={openTabs}
-            decisions={decisions}
-            unreadDone={unreadDone}
-            activeSessionId={activeSessionId}
-            onJumpToSession={(sid, openDecisions) => {
-              ensureWorkspaceVisibleForSession(sid);
-              selectSession(sid);
-              setViewMode("chat");
-              if (openDecisions) {
-                openRightTab("decisions");
-              }
-            }}
-          />
+            <NotificationCenter
+              sessions={sessionsData?.sessions ?? []}
+              openTabs={openTabs}
+              decisions={decisions}
+              unreadDone={unreadDone}
+              activeSessionId={activeSessionId}
+              onJumpToSession={(sid, openDecisions) => {
+                ensureWorkspaceVisibleForSession(sid);
+                selectSession(sid);
+                setViewMode("chat");
+                if (openDecisions) {
+                  openRightTab("decisions");
+                }
+              }}
+            />
 
-          <HeaderOverflowMenu
-            connectionState={connectionState}
-            connColor={connColor}
-            activeSessionId={activeSessionId}
-            onOpenOutline={() => setActiveModal("outline")}
-            onOpenAuth={() => openStatusTab("auth")}
-            onOpenStatus={() => setActiveModal("status")}
-            onOpenHelp={() => setShortcutsOpen(true)}
-            onLogout={!auth.no_auth ? handleLogout : undefined}
-          />
+            <HeaderOverflowMenu
+              connectionState={connectionState}
+              connColor={connColor}
+              activeSessionId={activeSessionId}
+              onOpenOutline={() => setActiveModal("outline")}
+              onOpenAuth={() => openStatusTab("auth")}
+              onOpenStatus={() => setActiveModal("status")}
+              onOpenHelp={() => setShortcutsOpen(true)}
+              onLogout={!auth.no_auth ? handleLogout : undefined}
+            />
 
+          </div>
         </div>
         <button
           type="button"
@@ -3084,14 +3095,8 @@ export const App: React.FC = () => {
         </Suspense>
       )}
 
-      <div className="workspace-body relative flex min-h-0 flex-1 overflow-hidden">
-        <DesktopStageNav
-          viewMode={viewMode}
-          hasActiveTerminalTab={Boolean(activeTerminalTab)}
-          forumUnreadCount={forumUnreadCount}
-          gitDirtyCount={gitDirtyCount}
-          onSelectView={setViewMode}
-        />
+      <div className="workspace-body relative flex min-h-0 flex-1 overflow-hidden" inert={phoneTools}>
+        {!sidebarOpen && stageNavigation}
         {/* Left Sidebar (overlay on narrow screens, recessed tray column on desktop) */}
         {sidebarOpen && (
           <>
@@ -3107,7 +3112,7 @@ export const App: React.FC = () => {
                 background: "var(--bg-shell)",
               }}
             >
-              <Sidebar />
+              <Sidebar>{stageNavigation}</Sidebar>
             </div>
             <ResizeHandle
               side="left"
@@ -3253,7 +3258,7 @@ export const App: React.FC = () => {
             </Suspense>
           ) : activeSessionId && activeLive ? (
             <>
-                {viewMode === "chat" && activeSummary?.archived_at != null && (
+              {activeSummary?.archived_at != null && (
                   <div
                     className="flex min-w-0 items-center justify-between gap-2 border-y px-3 py-1.5 text-xs sm:px-6"
                     style={{
@@ -3686,39 +3691,24 @@ export const App: React.FC = () => {
             </>
           ) : (
             <>
-              <div className="flex flex-1 flex-col items-center justify-center p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-center text-sm">
-                <div className="font-semibold">选择一个会话，或在左侧新建会话</div>
-                <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-                  按 <kbd className="mono rounded border px-1 py-0.5">Cmd+K</kbd> 打开命令面板，按{" "}
-                  <kbd className="mono rounded border px-1 py-0.5">Ctrl+G</kbd> 进入多会话看板，或按{" "}
-                  <kbd className="mono rounded border px-1 py-0.5">Ctrl+`</kbd> 打开终端。
-                </p>
-                <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setSidebarOpen(true)}
-                    className="inline-flex min-h-9 items-center gap-1.5 rounded-md border px-3.5 py-2 font-medium hover:bg-[var(--bg-hover)]"
-                    style={{
-                      background: "var(--bg-surface)",
-                      borderColor: "var(--border-default)",
-                      color: "var(--text-primary)",
-                    }}
-                  >
-                    <PanelLeft size={14} />
-                    <span>打开会话列表</span>
+              <div className="workspace-start">
+                <div>
+                  <HankoMark size={38} />
+                  <h1>{startWorkspace ? "在项目中开始" : "打开你的第一个项目"}</h1>
+                  {startWorkspace ? <>
+                    <p className="mono break-all" title={startWorkspace}>{startWorkspace}</p>
+                    <button className="primary-action" disabled={starting} onClick={() => void startChat(startWorkspace)}>
+                      <Plus size={17} />{starting ? "正在创建…" : "新建会话"}
+                    </button>
+                  </> : <p>选择一个工作区，代码和对话会保存在对应的主机上。</p>}
+                  <button className="start-link" onClick={() => setSidebarOpen(true)}>
+                    <PanelLeft size={16} />{startWorkspace ? "查看项目和会话" : "选择工作区"}<ChevronRight size={15} />
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveModal("palette")}
-                    className="inline-flex min-h-9 items-center gap-1.5 rounded-md border px-3.5 py-2 font-medium hover:bg-[var(--bg-hover)]"
-                    style={{
-                      background: "var(--accent-soft)",
-                      borderColor: "var(--accent-border)",
-                      color: "var(--accent)",
-                    }}
-                  >
-                    <Command size={14} />
-                    <span>打开命令面板</span>
+                  <button className="start-link" onClick={() => setActiveModal("search")}>
+                    <Search size={16} />搜索历史对话<ChevronRight size={15} />
+                  </button>
+                  <button className="start-link" onClick={() => setActiveModal("palette")}>
+                    <Command size={16} />命令面板<kbd>⌘ / Ctrl K</kbd>
                   </button>
                 </div>
               </div>
@@ -3790,56 +3780,21 @@ export const App: React.FC = () => {
               }}
             >
               <div
-                className="flex items-center justify-between gap-1 border-b px-2 py-1.5 text-xs"
+                className="inspector-bar flex shrink-0 items-center justify-between gap-1 border-b px-2 py-1.5 text-xs"
                 style={{ borderColor: "var(--border-subtle)" }}
               >
-                <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
-                  {drawerTabs.map((tab) => {
-                    const active = rightDrawerTab === tab.id;
-                    return (
-                      <button
-                        key={tab.id}
-                        ref={active ? activeDrawerTabRef : undefined}
-                        type="button"
-                        onClick={() => setRightDrawerTab(tab.id)}
-                        aria-pressed={active}
-                        className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-md px-2.5 sm:min-h-8"
-                        style={{
-                          background: active ? "var(--bg-active)" : "transparent",
-                          color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                        }}
-                      >
-                        {tab.icon}
-                        <span>{tab.label}</span>
-                        {tab.badgeNode ??
-                          (tab.badge ? (
-                            <span
-                              className="tabular rounded-full px-1.5 text-[10px]"
-                              style={{ background: "var(--warn)", color: "var(--text-inverse)" }}
-                            >
-                              {tab.badge}
-                            </span>
-                          ) : null)}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="flex shrink-0 items-center gap-0.5">
-                  <button
-                    ref={drawerJumperBtnRef}
-                    type="button"
-                    onClick={() => setDrawerJumperOpen((v) => !v)}
-                    className="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded p-1.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-1"
-                    style={{
-                      background: drawerJumperOpen ? "var(--accent-soft)" : "transparent",
-                      color: drawerJumperOpen ? "var(--accent)" : "var(--text-secondary)",
-                    }}
-                    title={`全部工作台面板 (${drawerTabs.length} 项直达)`}
-                    aria-label="展开所有工作台标签"
-                    aria-expanded={drawerJumperOpen}
-                  >
-                    <ChevronDown size={14} />
-                  </button>
+                <button ref={drawerJumperBtnRef} type="button" className="panel-picker"
+                  title="切换工作台面板" aria-label="展开所有工作台标签" aria-expanded={drawerJumperOpen}
+                  onClick={() => setDrawerJumperOpen(v => !v)}>
+                  {activePanel.icon}<span>{activePanel.label}</span><ChevronDown size={14} />
+                </button>
+                <div className="flex shrink-0 items-center gap-1">
+                  {drawerTabs.filter(tab => ["overview", "files", "diff", "decisions"].includes(tab.id) && tab.id !== activePanel.id).map(tab => (
+                    <button key={tab.id} type="button" aria-label={tab.label} title={tab.label} className="panel-shortcut"
+                      onClick={() => setRightDrawerTab(tab.id)}>{tab.icon}
+                      {tab.badge && <span className="text-[var(--warn)]">{tab.badge}</span>}
+                    </button>
+                  ))}
                   {drawerJumperOpen &&
                     drawerJumperPortalStyle &&
                     typeof document !== "undefined" &&
@@ -3858,7 +3813,7 @@ export const App: React.FC = () => {
                           className="mb-1 px-1.5 py-0.5 text-[10px] font-medium"
                           style={{ color: "var(--text-muted)" }}
                         >
-                          工作台面板直达
+                          切换面板
                         </div>
                         <div className="grid grid-cols-2 gap-1">
                           {drawerTabs.map((tab) => {
@@ -4005,7 +3960,7 @@ export const App: React.FC = () => {
         )}
       </div>
 
-      <nav aria-label="移动端视图切换" className="phone-stage grid shrink-0 grid-cols-6 lg:hidden">
+      <nav inert={phoneTools} aria-label="移动端视图切换" className="phone-stage grid shrink-0 grid-cols-6 lg:hidden">
         {STAGE_VIEWS.map(({ id, label }) => {
           const active = id === (activeTerminalTab ? "terminal" : viewMode);
           const count = id === "forum" ? forumUnreadCount : id === "git" ? gitDirtyCount : 0;

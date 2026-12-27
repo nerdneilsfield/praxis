@@ -12,6 +12,8 @@ import {
   Copy,
   FolderGit2,
   FolderOpen,
+  History,
+  ListChecks,
   FolderPlus,
   GitBranch,
   GitFork,
@@ -91,13 +93,13 @@ function parseLiveMeta(encoded: string | undefined): {
   return { busy, model, blocked: undefined };
 }
 
-export const Sidebar: React.FC = () => {
+export const Sidebar: React.FC<React.PropsWithChildren> = ({ children }) => {
   const remote = useAppStore(s => s.remoteHost);
   const scope = JSON.stringify([window.praxisDesktop?.profileId, remote]);
-  return <SessionSidebar key={scope} storageKey={`praxis-sidebar-groups:${scope}`} />;
+  return <SessionSidebar key={scope} storageKey={`praxis-sidebar-groups:${scope}`}>{children}</SessionSidebar>;
 };
 
-function SessionSidebar({ storageKey }: { storageKey: string }) {
+function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ storageKey: string }>) {
   const queryClient = useQueryClient();
   const visibleChatId = useAppStore(selectVisibleChatId);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
@@ -718,23 +720,7 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
     try {
       const isWorktree = Boolean(opts?.worktree);
       const trimmedBranch = opts?.branch?.trim() || undefined;
-      const created = await (
-        rpc as unknown as {
-          call: (
-            method: "session/create",
-            params: { workspace: string; worktree?: boolean; branch?: string },
-          ) => Promise<{
-            session_id: string;
-            model: string;
-            effort: string;
-            name: string;
-            backend: string;
-            backend_profile?: string | null;
-            workspace?: string;
-            branch?: string;
-          }>;
-        }
-      ).call(
+      const created = await rpc.call(
         "session/create",
         isWorktree
           ? { workspace: ws, worktree: true, branch: trimmedBranch }
@@ -978,8 +964,8 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
           aria-current={isActive ? "page" : undefined}
           className="session-row group flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs"
           style={{
-            paddingLeft: `${8 + depth * 14}px`,
-            background: isActive ? "var(--bg-active)" : "transparent",
+            paddingLeft: `${8 + Math.min(depth, 4) * 12}px`,
+            background: isActive ? "var(--bg-active)" : undefined,
             color: isActive ? "var(--text-primary)" : "var(--text-secondary)",
             opacity: isArchived && !isActive ? 0.82 : 1,
           }}
@@ -992,7 +978,8 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
                 setExpandedParents((m) => ({ ...m, [s.session_id]: !expanded }));
               }}
               className="inline-flex min-h-8 min-w-8 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
-              aria-label="展开子会话"
+              aria-label={expanded ? "收起子会话" : "展开子会话"}
+              aria-expanded={expanded}
             >
               {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             </button>
@@ -1025,6 +1012,7 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
           ) : (
             <button
               type="button"
+              title={sessionLabel(s)}
               aria-pressed={selected?.includes(s.session_id)}
               onClick={() => {
                 clearHoverTimers();
@@ -1077,7 +1065,7 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
               )}
               {isAcp && (
                 <span
-                  className="mono shrink-0 rounded px-1 py-0.2 text-[10px]"
+                  className="mono max-w-[35%] truncate rounded px-1 text-[10px]"
                   style={{
                     background: "var(--accent-soft)",
                     color: "var(--accent)",
@@ -1086,7 +1074,7 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
                   acp:{s.backend_profile || "agent"}
                 </span>
               )}
-              {s.workspace !== s.project && (
+              {s.project && s.workspace !== s.project && (
                 <GitBranch size={11} className="shrink-0" style={{ color: "var(--text-muted)" }} />
               )}
             </button>
@@ -1175,30 +1163,203 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
 
   return (
     <aside
-      className="flex h-full w-full flex-col"
+      className="session-library flex h-full w-full flex-col"
       style={{
         background: "var(--bg-shell)",
       }}
     >
-      <div className="flex min-h-11 items-center justify-between gap-1 px-2">
-        <TaskCenter sessions={allSessions} waiting={waitingBySession} />
-        <div className="flex items-center gap-1">
-          {/* Split New-Session Button + Worktree / ACP Popover */}
-          <div ref={newMenuRef} className="relative flex items-center">
-            <div
-              className="inline-flex min-h-9 items-stretch overflow-hidden rounded-md border sm:h-7 sm:min-h-0"
+      <div className="library-project">
+        <div ref={addWsRef} className="relative flex items-center gap-1">
+          <select
+            aria-label="工作区"
+            title={selectedWorkspace || "全部工作区"}
+            value={selectedWorkspace ?? ""}
+            onChange={(e) => setSelectedWorkspace(e.target.value || null)}
+            className="min-w-0 flex-1 rounded-lg px-1 py-1.5"
+          >
+            <option value="">全部工作区 ({workspaces.length})</option>
+            {workspaces.map((ws) => (
+              <option key={ws} value={ws}>
+                {shortDir(ws)} — {ws}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !addWsOpen;
+              if (next) {
+                wsFormSessionRef.current += 1;
+                if (!addWsPath && defaultTargetWorkspace) {
+                  const normalized = defaultTargetWorkspace.replace(/\/+$/, "");
+                  const lastSlash = normalized.lastIndexOf("/");
+                  if (lastSlash > 0) {
+                    setAddWsPath(`${normalized.slice(0, lastSlash)}/`);
+                  }
+                }
+              }
+              setAddWsOpen(next);
+            }}
+            className="inline-flex size-8 shrink-0 items-center justify-center rounded-md aria-expanded:text-[var(--accent)]"
+            title="新建 / 添加工作区"
+            aria-label="新建或添加工作区"
+            aria-expanded={addWsOpen}
+          >
+            <FolderPlus size={13} />
+          </button>
+          {localDesktop && (
+            <button
+              type="button"
+              onClick={() => void handlePickLocalDirectory()}
+              className="inline-flex size-8 shrink-0 items-center justify-center rounded-md"
+              title="选择本地文件夹作为工作区"
+              aria-label="选择本地文件夹作为工作区"
+            >
+              <FolderOpen size={13} />
+            </button>
+          )}
+
+          {addWsOpen && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleCreateOrAddWorkspace();
+              }}
+              className="library-popup praxis-animate-in absolute left-0 right-0 top-full z-40 mt-1.5 space-y-2 rounded-lg border p-2.5 text-xs md:right-auto md:w-80"
               style={{
-                background: "var(--accent-soft)",
-                borderColor: "var(--accent-border)",
-                color: "var(--accent)",
+                background: "var(--bg-surface)",
+                borderColor: "var(--border-default)",
+                boxShadow: "var(--shadow-popover)",
               }}
             >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                  新建 / 添加工作区
+                </span>
+                <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                  不存在的目录将自动创建
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  工作区路径（绝对路径或 ~/...）
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    ref={addWsInputRef}
+                    value={addWsPath}
+                    onChange={(e) => setAddWsPath(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                        if (e.key === "Enter") e.preventDefault();
+                        return;
+                      }
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setAddWsOpen(false);
+                      }
+                    }}
+                    placeholder={
+                      defaultTargetWorkspace
+                        ? `${defaultTargetWorkspace.replace(/\/+$/, "").replace(/\/[^/]+$/, "")}/my-project`
+                        : "~/Source/my-project"
+                    }
+                    className="mono min-w-0 flex-1 rounded border px-2 py-1 text-[11px]"
+                    style={{
+                      background: "var(--bg-input)",
+                      borderColor: "var(--border-default)",
+                      color: "var(--text-primary)",
+                    }}
+                  />
+                  {localDesktop && (
+                    <button
+                      type="button"
+                      onClick={() => void handleBrowseWorkspaceDir()}
+                      className="shrink-0 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                      style={{
+                        background: "var(--bg-input)",
+                        borderColor: "var(--border-default)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      浏览…
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  className="flex cursor-pointer items-center gap-1.5 text-[11px]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={addWsGitInit}
+                    onChange={(e) => setAddWsGitInit(e.target.checked)}
+                    className="rounded"
+                  />
+                  <span>
+                    初始化 Git 仓库 (<code className="mono">git init</code>)
+                  </span>
+                </label>
+                <label
+                  className="flex cursor-pointer items-center gap-1.5 text-[11px]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={addWsStartSession}
+                    onChange={(e) => setAddWsStartSession(e.target.checked)}
+                    className="rounded"
+                  />
+                  <span>创建后立即新建会话</span>
+                </label>
+              </div>
+
+              <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setAddWsOpen(false)}
+                  className="rounded border px-2.5 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                  style={{
+                    borderColor: "var(--border-default)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={addWsSubmitting || !addWsPath.trim()}
+                  className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
+                  style={{
+                    background: "var(--accent)",
+                    color: "var(--text-inverse)",
+                  }}
+                >
+                  <FolderPlus size={11} />
+                  <span>{addWsSubmitting ? "处理中..." : "确定"}</span>
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+      {children}
+      <div className="library-actions">
+        <div className="flex items-center gap-1">
+          {/* Split New-Session Button + Worktree / ACP Popover */}
+          <div ref={newMenuRef} className="relative flex flex-1 items-center">
+            <div className="library-new">
               <button
                 type="button"
                 onClick={() => void createNewSession()}
                 disabled={creating}
                 className="inline-flex items-center gap-1 px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:px-2"
-                title="在本地目录快速新建会话"
+                title={defaultTargetWorkspace ? `在 ${defaultTargetWorkspace} 新建会话` : "新建会话"}
               >
                 <Plus size={13} />
                 <span>新会话</span>
@@ -1211,7 +1372,6 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
                 }}
                 disabled={creating}
                 className="inline-flex min-h-9 items-center justify-center border-l px-2.5 hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:min-h-0 sm:px-1.5"
-                style={{ borderColor: "var(--accent-border)" }}
                 title="更多新建选项（Git Worktree / ACP Agent）"
                 aria-label="展开新建会话选项"
                 aria-expanded={newMenuOpen}
@@ -1222,7 +1382,7 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
 
             {newMenuOpen && (
               <div
-                className="praxis-animate-in absolute -right-8 top-full z-40 mt-1.5 w-64 rounded-lg border p-1.5 text-xs md:left-0 md:right-auto md:w-72"
+                className="library-popup praxis-animate-in absolute left-0 top-full z-40 mt-1.5 w-64 rounded-lg border p-1.5 text-xs md:w-72"
                 style={{
                   background: "var(--bg-surface)",
                   borderColor: "var(--border-default)",
@@ -1445,209 +1605,23 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
         </div>
       </div>
 
-      {/* Workspace selector & filter */}
-      <div
-        className="space-y-2 border-b p-2.5"
-        style={{ borderColor: "var(--border-subtle)" }}
-      >
-        <div ref={addWsRef} className="relative flex items-center gap-1.5">
-          <select
-            value={selectedWorkspace ?? ""}
-            onChange={(e) => setSelectedWorkspace(e.target.value || null)}
-            className="min-w-0 flex-1 rounded-md border px-2 py-1.5 text-xs"
-            style={{
-              background: "var(--bg-input)",
-              borderColor: "var(--border-default)",
-            }}
-          >
-            <option value="">全部工作区 ({workspaces.length})</option>
-            {workspaces.map((ws) => (
-              <option key={ws} value={ws}>
-                {shortDir(ws)} — {ws}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            onClick={() => {
-              const next = !addWsOpen;
-              if (next) {
-                wsFormSessionRef.current += 1;
-                if (!addWsPath && defaultTargetWorkspace) {
-                  const normalized = defaultTargetWorkspace.replace(/\/+$/, "");
-                  const lastSlash = normalized.lastIndexOf("/");
-                  if (lastSlash > 0) {
-                    setAddWsPath(`${normalized.slice(0, lastSlash)}/`);
-                  }
-                }
-              }
-              setAddWsOpen(next);
-            }}
-            className="inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-md border hover:bg-[var(--bg-hover)]"
-            style={{
-              background: addWsOpen ? "var(--accent-soft)" : "var(--bg-input)",
-              borderColor: addWsOpen ? "var(--accent)" : "var(--border-default)",
-              color: addWsOpen ? "var(--accent)" : "var(--text-secondary)",
-            }}
-            title="新建 / 添加工作区"
-            aria-label="新建或添加工作区"
-            aria-expanded={addWsOpen}
-          >
-            <FolderPlus size={13} />
-          </button>
-          {localDesktop && (
-            <button
-              type="button"
-              onClick={() => void handlePickLocalDirectory()}
-              className="inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-md border hover:bg-[var(--bg-hover)]"
-              style={{
-                background: "var(--bg-input)",
-                borderColor: "var(--border-default)",
-                color: "var(--text-secondary)",
-              }}
-              title="选择本地文件夹作为工作区"
-              aria-label="选择本地文件夹作为工作区"
-            >
-              <FolderOpen size={13} />
-            </button>
-          )}
-
-          {addWsOpen && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void handleCreateOrAddWorkspace();
-              }}
-              className="praxis-animate-in absolute left-0 right-0 top-full z-40 mt-1.5 space-y-2 rounded-lg border p-2.5 text-xs md:right-auto md:w-80"
-              style={{
-                background: "var(--bg-surface)",
-                borderColor: "var(--border-default)",
-                boxShadow: "var(--shadow-popover)",
-              }}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                  新建 / 添加工作区
-                </span>
-                <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-                  不存在的目录将自动创建
-                </span>
-              </div>
-
-              <div className="space-y-1">
-                <label className="block text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                  工作区路径（绝对路径或 ~/...）
-                </label>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    ref={addWsInputRef}
-                    value={addWsPath}
-                    onChange={(e) => setAddWsPath(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) {
-                        if (e.key === "Enter") e.preventDefault();
-                        return;
-                      }
-                      if (e.key === "Escape") {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setAddWsOpen(false);
-                      }
-                    }}
-                    placeholder={
-                      defaultTargetWorkspace
-                        ? `${defaultTargetWorkspace.replace(/\/+$/, "").replace(/\/[^/]+$/, "")}/my-project`
-                        : "~/Source/my-project"
-                    }
-                    className="mono min-w-0 flex-1 rounded border px-2 py-1 text-[11px]"
-                    style={{
-                      background: "var(--bg-input)",
-                      borderColor: "var(--border-default)",
-                      color: "var(--text-primary)",
-                    }}
-                  />
-                  {localDesktop && (
-                    <button
-                      type="button"
-                      onClick={() => void handleBrowseWorkspaceDir()}
-                      className="shrink-0 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
-                      style={{
-                        background: "var(--bg-input)",
-                        borderColor: "var(--border-default)",
-                        color: "var(--text-secondary)",
-                      }}
-                    >
-                      浏览…
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  className="flex cursor-pointer items-center gap-1.5 text-[11px]"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={addWsGitInit}
-                    onChange={(e) => setAddWsGitInit(e.target.checked)}
-                    className="rounded"
-                  />
-                  <span>
-                    初始化 Git 仓库 (<code className="mono">git init</code>)
-                  </span>
-                </label>
-                <label
-                  className="flex cursor-pointer items-center gap-1.5 text-[11px]"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={addWsStartSession}
-                    onChange={(e) => setAddWsStartSession(e.target.checked)}
-                    className="rounded"
-                  />
-                  <span>创建后立即新建会话</span>
-                </label>
-              </div>
-
-              <div className="flex items-center justify-end gap-1.5 pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => setAddWsOpen(false)}
-                  className="rounded border px-2.5 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
-                  style={{
-                    borderColor: "var(--border-default)",
-                    color: "var(--text-secondary)",
-                  }}
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={addWsSubmitting || !addWsPath.trim()}
-                  className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
-                  style={{
-                    background: "var(--accent)",
-                    color: "var(--text-inverse)",
-                  }}
-                >
-                  <FolderPlus size={11} />
-                  <span>{addWsSubmitting ? "处理中..." : "确定"}</span>
-                </button>
-              </div>
-            </form>
-          )}
-        </div>
-
-        <fieldset disabled={busy} className="flex flex-wrap gap-2 text-xs [&_button]:rounded [&_button]:px-1 [&_button]:hover:bg-[var(--bg-hover)]">
-          <button onClick={() => {
+      <div className="library-filters">
+        <div className="library-search">
+          <Search size={15} />
+          <input type="search" value={filter} onChange={e => setFilter(e.target.value)} placeholder="筛选会话" aria-label="筛选会话" />
+          <button title="搜历史 (⌘ / Ctrl Shift F)" aria-label="搜历史" onClick={() => {
+            setActiveModal("search");
+            if (window.innerWidth < 768) setSidebarOpen(false);
+          }}><History size={16} /></button>
+          <button aria-label="多选会话" title="多选会话" aria-pressed={Boolean(selected)} disabled={busy} onClick={() => {
             clearHoverTimers();
             setHoverState(null);
             setRenamingId(null);
             setSelected(selected ? null : []);
-          }}>{selected ? `退出多选（${selected.length}）` : "多选"}</button>
+          }}><ListChecks size={16} /></button>
+        </div>
+        <fieldset disabled={busy} className="flex flex-wrap gap-2 text-xs [&_button]:rounded [&_button]:px-1 [&_button]:hover:bg-[var(--bg-hover)]">
+          {selected && <button onClick={() => setSelected(null)}>退出多选（{selected.length}）</button>}
           {Array.from(new Set(Object.values(groups))).map(name => (
             <button key={name} aria-pressed={group === name} className="max-w-full truncate aria-pressed:text-[var(--accent)]"
               onClick={() => setGroup(group === name ? "" : name)}>{name}</button>
@@ -1668,27 +1642,7 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
             <button onClick={() => void batch("group")}>移出分组</button>
           </>}
         </fieldset>
-        <div className="relative">
-          <Search
-            size={13}
-            className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
-            style={{ color: "var(--text-muted)" }}
-          />
-          <input
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            placeholder="过滤会话..."
-            className="w-full rounded-md border py-1.5 pl-8 pr-2 text-xs"
-            style={{
-              background: "var(--bg-input)",
-              borderColor: "var(--border-default)",
-            }}
-          />
-        </div>
-
-        <div
-          className="grid grid-cols-4 gap-0.5 rounded-md border p-0.5 text-[11px]"
-          style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+        <div className="library-tabs"
           role="tablist"
           aria-label="会话状态过滤"
         >
@@ -1708,62 +1662,19 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
                 role="tab"
                 aria-selected={selected}
                 onClick={() => setSidebarFilter(mode)}
-                className="flex min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded px-1 py-1 font-medium transition-colors"
-                style={{
-                  background: selected ? "var(--bg-active)" : "transparent",
-                  color: selected
-                    ? mode === "pinned"
-                      ? "var(--signal)"
-                      : "var(--text-primary)"
-                    : "var(--text-muted)",
-                }}
+                title={`${label} ${count}`}
               >
-                <span className="truncate">{label}</span>
-                {count > 0 && (
-                  <span
-                    className="tabular shrink-0 rounded px-1 text-[10px]"
-                    style={{
-                      background:
-                        mode === "active" && count > 0
-                          ? "var(--accent-soft)"
-                          : mode === "pinned" && count > 0
-                            ? "var(--signal-soft)"
-                            : "var(--bg-elevated)",
-                      color:
-                        mode === "active" && count > 0
-                          ? "var(--accent)"
-                          : mode === "pinned" && count > 0
-                            ? "var(--signal)"
-                            : "var(--text-muted)",
-                    }}
-                  >
-                    {count}
-                  </span>
-                )}
+                {label}{count > 0 && <span className="tabular">{count > 99 ? "99+" : count}</span>}
               </button>
             );
           })}
         </div>
 
-        <div className="flex">
-          <button
-            type="button"
-            onClick={() => {
-              setActiveModal("search");
-              if (window.innerWidth < 768) setSidebarOpen(false);
-            }}
-            className="flex min-w-0 items-center justify-center gap-1 rounded-md border px-1.5 py-1 text-xs hover:bg-[var(--bg-hover)]"
-            style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
-          >
-            <Search size={13} className="shrink-0" />
-            <span className="truncate">搜历史</span>
-          </button>
-        </div>
       </div>
 
       {/* Grouped sessions list */}
       <div
-        className="flex-1 overflow-y-auto p-2"
+        className="library-list flex-1 overflow-y-auto p-2"
         onScroll={() => {
           if (hoverState) {
             clearHoverTimers();
@@ -2315,6 +2226,7 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
           })(),
           document.body,
         )}
+      <div className="library-footer"><TaskCenter sessions={allSessions} waiting={waitingBySession} /></div>
     </aside>
   );
 };

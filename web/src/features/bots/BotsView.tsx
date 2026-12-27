@@ -3,10 +3,13 @@ import { BotTasks } from "./BotTasks";
 import { BotHistory } from "./BotHistory";
 import { BotSchedules } from "./BotSchedules";
 import { botName, needsAttention, roles, status } from "./botModel";
-import { useAppStore } from "../../stores/app";
+import { createPortal } from "react-dom";
+import { usePopoverAnchor } from "../../components/HeaderTools";
+import { useAppStore, useSuspendNativeBrowser } from "../../stores/app";
 import {
   ArrowLeftRight,
   CalendarClock,
+  Ellipsis,
   Copy,
   History,
   Network,
@@ -60,10 +63,16 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
   const [showArchived, setShowArchived] = useState(false);
   const [scope, setScope] = useState<BotScope>("global");
 
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const toolsButton = useRef<HTMLButtonElement>(null);
+  const toolsMenu = useRef<HTMLDivElement>(null);
+  const toolsStyle = usePopoverAnchor(toolsOpen, toolsButton, toolsMenu, 232, () => setToolsOpen(false));
+  useSuspendNativeBrowser(toolsOpen);
   const activeScope = active?.bot_scope;
 
   useEffect(() => {
     setPanel(null);
+    setToolsOpen(false);
     if (activeScope) setScope(activeScope);
   }, [active?.session_id, activeScope]);
 
@@ -245,11 +254,10 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
 
   return (
     <div
-      data-phone-chat={Boolean(active) || undefined}
       className="flex h-full min-h-0 w-full min-w-0 overflow-hidden bg-[var(--bg-shell)]"
     >
       <aside
-        className={`${active ? "hidden md:flex" : "flex"} min-h-0 w-full shrink-0 flex-col border-r bg-[var(--bg-surface)] md:w-64 lg:w-72`}
+        className={`${active ? "hidden md:flex" : "flex"} bot-library min-h-0 w-full shrink-0 flex-col border-r bg-[var(--bg-shell)] md:w-64 lg:w-[272px]`}
         style={{ borderColor: "var(--border-subtle)" }}
       >
         <div className="shrink-0 px-3 pb-3 pt-3">
@@ -261,8 +269,7 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
             <button
               type="button"
               onClick={() => createBot()}
-              className="inline-flex min-h-8 items-center gap-1 rounded-md px-2 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/5"
-              style={{ color: "var(--signal)" }}
+              className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-[var(--text-primary)] px-3 text-xs font-medium text-[var(--bg-shell)]"
             >
               <Plus size={15} />
               新建 Bot
@@ -419,94 +426,97 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
             >
               <Shield size={15} /> 权限
             </button>
-            <button
-              type="button"
-              title="修改名称和职责"
-              aria-label="修改名称和职责"
-              disabled={archive.isPending}
-              onClick={() => editBot(active)}
-              className="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center gap-1.5 rounded-md px-2 text-xs hover:bg-black/5 disabled:opacity-50 dark:hover:bg-white/5"
-            >
-              <Pencil size={15} />
-              <span className="hidden sm:inline">修改职责</span>
-            </button>
-
-            <button
-              type="button"
-              title={active.archived_at ? "恢复 Bot" : "归档 Bot"}
-              aria-label={active.archived_at ? "恢复 Bot" : "归档 Bot"}
-              disabled={archive.isPending}
-              onClick={() => {
-                if (
-                  !active.archived_at &&
-                  !window.confirm(
-                    `归档“${botName(active)}”？对话会保留，已安排的定时任务和在途工作不会因此停止。`,
-                  )
-                )
-                  return;
-                archive.mutate({
-                  sessionId: active.session_id,
-                  archived: !active.archived_at,
-                });
-              }}
-              className="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center gap-1.5 rounded-md px-2 text-xs hover:bg-black/5 disabled:opacity-50 dark:hover:bg-white/5"
-            >
-              {active.archived_at ? <ArchiveRestore size={16} /> : <Archive size={16} />}
-              <span className="hidden sm:inline">{active.archived_at ? "恢复" : "归档"}</span>
-            </button>
+            <button ref={toolsButton} type="button" className="panel-shortcut" title="Bot 工具" aria-label="Bot 工具"
+              aria-expanded={toolsOpen} onClick={() => setToolsOpen(v => !v)}><Ellipsis size={18} /></button>
           </header>
-
-          <nav
-            aria-label="Bot 工具"
-            className="flex shrink-0 flex-wrap items-center gap-0 whitespace-nowrap border-b border-[var(--border-subtle)] px-2 text-xs text-[var(--text-secondary)] md:px-4 [&>button]:flex [&>button]:min-h-10 [&>button]:items-center [&>button]:gap-1.5 [&>button]:px-2 [&>button:hover]:text-[var(--signal)]"
-          >
-            {!active.archived_at && (
-              <button onClick={() => setPanel("tasks")}>
-                <Network size={14} />
-                生成协调草稿
-              </button>
-            )}
-            {!active.archived_at && active.bot_scope === "global" && (
-              <button onClick={() => setPanel("deliver")}>
-                <ArrowLeftRight size={14} /> 直接派发与审阅
-              </button>
-            )}
-            <button onClick={() => setPanel("history")}>
-              <History size={14} />
-              历史
-            </button>
-            <button onClick={() => setPanel("schedules")}>
-              <CalendarClock size={14} />
-              定时任务
-            </button>
-            <button onClick={() => togglePin(active.session_id)}>
-              {pins.includes(active.session_id) ? (
-                <>
-                  <PinOff size={14} />
-                  取消置顶
-                </>
-              ) : (
-                <>
-                  <Pin size={14} />
-                  置顶
-                </>
+          {toolsOpen && toolsStyle && createPortal(
+            <div ref={toolsMenu} role="group" aria-label="Bot 操作" className="bot-actions"
+              style={toolsStyle} onClick={event => {
+                if ((event.target as Element).closest("button")) setToolsOpen(false);
+              }}>
+              {!active.archived_at && (
+                <button onClick={() => setPanel("tasks")}>
+                  <Network size={14} />
+                  生成协调草稿
+                </button>
               )}
-            </button>
-            <button
-              onClick={() =>
-                createBot(
-                  {
-                    name: `${botName(active)} 副本`,
-                    instructions: active.bot_instructions ?? "",
-                  },
-                  active,
-                )
-              }
-            >
-              <Copy size={14} />
-              复制职责
-            </button>
-          </nav>
+              {!active.archived_at && active.bot_scope === "global" && (
+                <button onClick={() => setPanel("deliver")}>
+                  <ArrowLeftRight size={14} /> 直接派发与审阅
+                </button>
+              )}
+              <button onClick={() => setPanel("history")}>
+                <History size={14} />
+                历史
+              </button>
+              <button onClick={() => setPanel("schedules")}>
+                <CalendarClock size={14} />
+                定时任务
+              </button>
+              <button onClick={() => togglePin(active.session_id)}>
+                {pins.includes(active.session_id) ? (
+                  <>
+                    <PinOff size={14} />
+                    取消置顶
+                  </>
+                ) : (
+                  <>
+                    <Pin size={14} />
+                    置顶
+                  </>
+                )}
+              </button>
+              <button
+                onClick={() =>
+                  createBot(
+                    {
+                      name: `${botName(active)} 副本`,
+                      instructions: active.bot_instructions ?? "",
+                    },
+                    active,
+                  )
+                }
+              >
+                <Copy size={14} />
+                复制职责
+              </button>
+              <button
+                type="button"
+                title="修改名称和职责"
+                aria-label="修改名称和职责"
+                disabled={archive.isPending}
+                onClick={() => editBot(active)}
+                className="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center gap-1.5 rounded-md px-2 text-xs hover:bg-black/5 disabled:opacity-50 dark:hover:bg-white/5"
+              >
+                <Pencil size={15} />
+                <span className="inline">修改职责</span>
+              </button>
+
+              <button
+                type="button"
+                title={active.archived_at ? "恢复 Bot" : "归档 Bot"}
+                aria-label={active.archived_at ? "恢复 Bot" : "归档 Bot"}
+                disabled={archive.isPending}
+                onClick={() => {
+                  if (
+                    !active.archived_at &&
+                    !window.confirm(
+                      `归档“${botName(active)}”？对话会保留，已安排的定时任务和在途工作不会因此停止。`,
+                    )
+                  )
+                    return;
+                  archive.mutate({
+                    sessionId: active.session_id,
+                    archived: !active.archived_at,
+                  });
+                }}
+                className="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center gap-1.5 rounded-md px-2 text-xs hover:bg-black/5 disabled:opacity-50 dark:hover:bg-white/5"
+              >
+                {active.archived_at ? <ArchiveRestore size={16} /> : <Archive size={16} />}
+                <span className="inline">{active.archived_at ? "恢复" : "归档"}</span>
+              </button>
+            </div>, document.body,
+          )}
           {archive.isError && archive.variables?.sessionId === active.session_id && (
             <div role="alert" className="shrink-0 px-4 py-2 text-xs text-red-500">
               {archive.error.message}
@@ -531,7 +541,7 @@ export function BotsView({ bots, chats, onJump, active, workspace, children }: B
         </main>
       ) : (
         <main className="hidden min-w-0 flex-1 overflow-y-auto bg-[var(--bg-canvas)] px-8 md:block">
-          <div className="mx-auto max-w-2xl py-12 lg:py-20">
+          <div className="bot-home mx-auto max-w-2xl py-12 lg:py-20">
             <h2 className="text-2xl font-semibold">{scope === "global" ? "全局助手" : "工作区助手"}</h2>
             <p className="mt-2 text-sm text-[var(--text-secondary)]">
               {available.length} 个活跃 Bot · {available.filter((s) => s.state === "running").length} 个运行中

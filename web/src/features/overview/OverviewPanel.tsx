@@ -500,7 +500,7 @@ export const OverviewPanel: React.FC<{
     ? Math.round((usage.cached_input_tokens / inputTokens) * 100) : null;
 
   return (
-    <div className="space-y-4 p-3 text-xs">
+    <div className="inspector-overview text-xs">
       {/* Blocked Goal Alert (M7) */}
       {blockedInfo && (
         <section
@@ -539,8 +539,7 @@ export const OverviewPanel: React.FC<{
       {/* Backend / Model / Effort (Native) or External ACP Config */}
       {isAcp ? (
         <section
-          className="space-y-2.5 rounded-md border p-2.5"
-          style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+          className="inspector-section space-y-2.5"
         >
           <div className="flex items-center justify-between">
             <span className="font-semibold">外部 ACP 配置</span>
@@ -640,8 +639,7 @@ export const OverviewPanel: React.FC<{
         </section>
       ) : (
         <section
-          className="space-y-2.5 rounded-md border p-2.5"
-          style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+          className="inspector-section space-y-2.5"
         >
           <div className="flex items-center justify-between">
             <span className="font-semibold">模型与运行参数</span>
@@ -724,8 +722,7 @@ export const OverviewPanel: React.FC<{
 
       {/* Context & Usage */}
       <section
-        className="space-y-2 rounded-md border p-2.5"
-        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+        className="inspector-section space-y-2"
       >
         <div className="font-semibold">当前会话上下文</div>
         {meter.limit > 0 && (
@@ -852,8 +849,7 @@ export const OverviewPanel: React.FC<{
       {/* Goal & Autonomous mode (Native only) */}
       {!isAcp && (
       <section
-        className="space-y-2 rounded-md border p-2.5"
-        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+        className="inspector-section space-y-2"
       >
         <div className="flex items-center justify-between">
           <span className="inline-flex items-center gap-1 font-semibold">
@@ -999,8 +995,7 @@ export const OverviewPanel: React.FC<{
 
       {/* Phased Todo List */}
       <section
-        className="space-y-2 rounded-md border p-2.5"
-        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+        className="inspector-section space-y-2"
       >
         <div className="flex items-center justify-between">
           <span className="inline-flex items-center gap-1 font-semibold">
@@ -1135,8 +1130,7 @@ export const OverviewPanel: React.FC<{
 
       {/* Workspace Trust & Worktree */}
       <section
-        className="space-y-2 rounded-md border p-2.5"
-        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+        className="inspector-section space-y-2"
       >
         <WorkspaceTrust workspace={workspace} />
 
@@ -1357,8 +1351,7 @@ export const OverviewPanel: React.FC<{
       {/* Active Persistent Watches */}
       {(watchesData?.watches?.length ?? 0) > 0 && (
         <section
-          className="space-y-2 rounded-md border p-2.5"
-          style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+          className="inspector-section space-y-2"
         >
           <div className="flex items-center justify-between">
             <span className="inline-flex items-center gap-1 font-semibold">

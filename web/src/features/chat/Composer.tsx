@@ -2120,7 +2120,7 @@ export const Composer: React.FC<ComposerProps> = ({
         }
       }}
     >
-      <div className={`relative mx-auto ${chatWide ? "max-w-7xl" : "max-w-4xl"}`}>
+      <div className={`relative mx-auto ${chatWide ? "max-w-7xl" : "conversation-column"}`}>
         {/* Inline Pending Approval & Question Dock */}
         <InlineDecisionDock sessionId={sessionId} onRefreshSession={onRefreshSession} />
 
@@ -2348,7 +2348,7 @@ export const Composer: React.FC<ComposerProps> = ({
           </div>
         )}
 
-        {/* Sculpted Floating Composer Dock (kimi-code & opencode-v2 inspired) */}
+
         <div
           className="praxis-composer-dock relative rounded-2xl border p-2 sm:p-2.5"
           style={{
@@ -2691,6 +2691,7 @@ export const Composer: React.FC<ComposerProps> = ({
             </button>
             <textarea
               ref={textareaRef}
+              aria-label={isEditingQueue ? "编辑待交付消息" : "输入消息"}
               rows={1}
               enterKeyHint={isCoarse ? "enter" : "send"}
               value={activeInputText}
@@ -2714,10 +2715,10 @@ export const Composer: React.FC<ComposerProps> = ({
                       ? "ACP 运行中仅支持排队，不插入当前回合…"
                       : isCoarse
                         ? "输入消息，点排队发送…"
-                        : "回合运行中 — Enter 排队，「更多」中可选下一步补充、打断并改做、旁白提问或定时发送…"
+                        : "输入补充内容，按 Enter 排队"
                     : isCoarse
                       ? "输入消息…"
-                      : "输入消息，/ 命令，@ 引用文件，$ 技能，!sh 或 !py 执行"
+                      : "描述任务，@ 引用文件，/ 查看命令"
               }
               className="praxis-composer-input min-w-0 flex-1 resize-none bg-transparent px-1.5 py-0.5 text-[var(--prose-size)] leading-relaxed focus:outline-none sm:py-1"
             />
@@ -2740,6 +2741,7 @@ export const Composer: React.FC<ComposerProps> = ({
           </div>
 
           <div
+            data-composer-actions
             data-phone-folded={!phoneOptions || undefined}
             className={
               live.busy
@@ -2768,7 +2770,6 @@ export const Composer: React.FC<ComposerProps> = ({
                 aria-label="添加文件或图片"
               >
                 <Paperclip size={14} />
-                <span className="hidden sm:inline">附件</span>
               </button>
 
               {/* Inline Model Picker (Native) */}
@@ -3509,9 +3510,6 @@ export const Composer: React.FC<ComposerProps> = ({
                 />
               </div>
 
-              <span className="hidden text-[11px] xl:inline" style={{ color: "var(--text-muted)" }}>
-                Shift+Enter 换行 · ↑ 历史
-              </span>
             </div>
 
             <div
@@ -3774,7 +3772,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   color: "var(--text-inverse)",
                 }}
               >
-                <Send size={12} />
+                <Send size={14} />
                 <span>{composerPrimaryLabel(live.busy, isEditingQueue)}</span>
               </button>
             </div>

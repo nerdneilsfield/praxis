@@ -1,4 +1,5 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
+import { usePopoverAnchor } from "./HeaderTools";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
@@ -74,7 +75,7 @@ export const NotificationCenter: React.FC<AttentionPopoverProps> = (props) => {
   }, open && tab === "pending");
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState<React.CSSProperties | null>(null);
+  const pos = usePopoverAnchor(open, triggerRef, panelRef, 380, () => setOpen(false));
 
   const unreadCount = useMemo(
     () => appNotifications.reduce((acc, item) => (item.read ? acc : acc + 1), 0),
@@ -85,64 +86,6 @@ export const NotificationCenter: React.FC<AttentionPopoverProps> = (props) => {
   const badge = pending.totalCount + appNotifications.filter(item =>
     !item.read && !pending.covered.has(`${item.kind}:${item.sessionId}`)
   ).length;
-
-  useLayoutEffect(() => {
-    if (!open) {
-      setPos(null);
-      return;
-    }
-    const update = () => {
-      const el = triggerRef.current;
-      if (!el || typeof window === "undefined") return;
-      const rect = el.getBoundingClientRect();
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
-      const width = vw < 640 ? Math.max(200, vw - 24) : Math.min(380, vw - 16);
-      const left = vw < 640 ? 12 : Math.max(8, Math.min(rect.right - width, vw - width - 8));
-      const top = Math.min(rect.bottom + 6, Math.max(8, vh - 160));
-      setPos({
-        position: "fixed",
-        top: `${top}px`,
-        left: `${left}px`,
-        width: `${width}px`,
-      });
-    };
-    update();
-    window.addEventListener("resize", update);
-    window.addEventListener("scroll", update, true);
-    return () => {
-      window.removeEventListener("resize", update);
-      window.removeEventListener("scroll", update, true);
-    };
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (
-        target &&
-        (triggerRef.current?.contains(target) || panelRef.current?.contains(target))
-      ) {
-        return;
-      }
-      setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        setOpen(false);
-      }
-    };
-    document.addEventListener("pointerdown", onDown);
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      document.removeEventListener("pointerdown", onDown);
-      window.removeEventListener("keydown", onKey, true);
-    };
-  }, [open]);
 
   const isSecure = typeof window === "undefined" ? true : window.isSecureContext;
   const supportsBrowserNotify = typeof window !== "undefined" && "Notification" in window;
@@ -243,7 +186,7 @@ export const NotificationCenter: React.FC<AttentionPopoverProps> = (props) => {
         )}
       </button>
 
-      {open &&
+      {open && pos &&
         typeof document !== "undefined" &&
         createPortal(
           <div
@@ -252,7 +195,8 @@ export const NotificationCenter: React.FC<AttentionPopoverProps> = (props) => {
             aria-label="通知中心"
             className="praxis-animate-in z-[110] flex max-h-[calc(100dvh-72px-env(safe-area-inset-top))] flex-col overflow-hidden rounded-lg border text-xs sm:max-h-[calc(100dvh-72px)]"
             style={{
-              ...(pos ?? { position: "fixed", top: "42px", right: "12px", width: "320px" }),
+              ...pos,
+              overflowY: "hidden",
               background: "var(--bg-surface)",
               borderColor: "var(--border-strong)",
               boxShadow: "var(--shadow-popover)",

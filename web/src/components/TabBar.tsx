@@ -259,6 +259,7 @@ interface RenameState {
 }
 
 export interface TabBarProps {
+  onActivate: () => void;
   sessionsById: Map<string, SessionSummary>;
   decisions: Record<string, PendingDecisionItem>;
   onCreateTerminal: () => void;
@@ -266,6 +267,7 @@ export interface TabBarProps {
 }
 
 export const TabBar: React.FC<TabBarProps> = ({
+  onActivate,
   sessionsById,
   decisions,
   onCreateTerminal,
@@ -443,13 +445,14 @@ export const TabBar: React.FC<TabBarProps> = ({
 
   const activateTab = useCallback(
     (tab: TabItem) => {
+      onActivate();
       if (tab.kind === "session") {
         selectSession(tab.id);
       } else {
         selectTerminalTab(tab.id);
       }
     },
-    [selectSession, selectTerminalTab],
+    [selectSession, selectTerminalTab, onActivate],
   );
 
   const closeSingleTab = useCallback(
@@ -917,7 +920,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       {/* Scrollable tab strip */}
       <div
         ref={scrollContainerRef}
-        className="praxis-no-scrollbar desktop-no-drag flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+        className="open-tabs praxis-no-scrollbar desktop-no-drag flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
       >
         {visible.map((tab) => {
           const dotColor = workspaceDotColor(tab.workspace);
@@ -1015,7 +1018,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         aria-label="新建独立终端标签页"
       >
         <Terminal size={12} />
-        <Plus size={10} />
+        <Plus size={10} /><span className="ml-1 lg:hidden">新终端</span>
       </button>
 
       {/* Tab navigation */}
@@ -1057,7 +1060,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               />
             )}
             <span className="tabular hidden sm:inline">{countLabel}</span>
-            <Search size={13} />
+            <Search size={13} /><span className="lg:hidden">搜索标签</span>
           </button>
         </div>
       )}

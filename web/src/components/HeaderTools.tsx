@@ -7,8 +7,6 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronsLeftRight,
-  Bot,
-  Command,
   Clock,
   Columns2,
   FileCode2,
@@ -93,7 +91,7 @@ export function usePopoverAnchor(
       const rawLeft = align === "right" ? rect.right - width : rect.left;
       const left = Math.max(8, Math.min(rawLeft, vw - width - 8));
       const top = Math.min(rect.bottom + 6, Math.max(8, vh - 120));
-      const above = align === "above";
+      const above = align === "above" || (rect.bottom > vh - 240 && rect.top > vh / 2);
       setPos({
         position: "fixed",
         ...(above ? { bottom: vh - rect.top + 6 } : { top }),
@@ -142,7 +140,6 @@ export function usePopoverAnchor(
 }
 
 export interface HeaderToolsMenuProps {
-  onCommand: () => void;
   pinnedAppsCount: number;
   onOpenPrompts: () => void;
   onOpenArena: () => void;
@@ -151,7 +148,6 @@ export interface HeaderToolsMenuProps {
 }
 
 export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
-  onCommand,
   pinnedAppsCount,
   onOpenPrompts,
   onOpenArena,
@@ -197,10 +193,6 @@ export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
               boxShadow: "var(--shadow-popover)",
             }}
           >
-            <button type="button" onClick={() => { setOpen(false); onCommand(); }}
-              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 hover:bg-[var(--bg-hover)]">
-              <Command size={13} />命令面板<span className="ml-auto text-[var(--text-muted)]">⌘ / Ctrl K</span>
-            </button>
             <button
               type="button"
               onClick={() => {
@@ -303,7 +295,7 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
   };
 
   return (
-    <nav aria-label="主工作台视图切换" className="stage-rail hidden shrink-0 flex-col items-center lg:flex" data-expanded={stageNavExpanded}>
+    <nav aria-label="主工作台视图切换" className="stage-rail hidden shrink-0 lg:flex" data-expanded={stageNavExpanded}>
       {STAGE_VIEWS.map(item => {
         const active = item.id === (hasActiveTerminalTab ? "terminal" : viewMode);
         const badge = getBadge(item.id);
@@ -312,12 +304,11 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
             title={getTooltip(item.id, item.label, item.shortcut, badge)} aria-label={item.label}
             aria-current={active ? "page" : undefined}>
             {renderStageIcon(item.id, 17)}
-            {stageNavExpanded && item.label}
-            {badge > 0 && <span className="tabular">{badge > 99 ? "99+" : badge}</span>}
+            {stageNavExpanded && <span>{item.label}</span>}
+            {badge > 0 && <span className="stage-count tabular">{badge > 99 ? "99+" : badge}</span>}
           </button>
         );
       })}
-      <a href="#/bots" aria-label="Bots" title="Bots" className="mt-2"><Bot size={18}/>{stageNavExpanded && "Bots"}</a>
       <button type="button" className="mt-auto" onClick={() => setStageNavExpanded(!stageNavExpanded)}
         title={stageNavExpanded ? "收起视图名称" : "显示视图名称"} aria-expanded={stageNavExpanded}>
         {stageNavExpanded ? <ChevronLeft size={15}/> : <ChevronsLeftRight size={15}/>}
