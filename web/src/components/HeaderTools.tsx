@@ -163,7 +163,7 @@ export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="relative inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md border px-2 text-xs hover:bg-[var(--bg-hover)] sm:h-6 sm:px-1.5"
+        className="relative inline-flex h-7 w-7 shrink-0 items-center justify-center gap-1 rounded-md border text-xs hover:bg-[var(--bg-hover)] sm:h-6 sm:w-auto sm:px-1.5"
         style={{
           borderColor: open ? "var(--accent-border)" : "var(--border-subtle)",
           background: open ? "var(--accent-soft)" : "transparent",
@@ -177,13 +177,13 @@ export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
         <span className="hidden sm:inline">工具</span>
         {pinnedAppsCount > 0 && (
           <span
-            className="mono tabular rounded-full px-1 text-[10px] font-semibold leading-4"
+            className="mono tabular hidden rounded-full px-1 text-[10px] font-semibold leading-4 sm:inline"
             style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
           >
             {pinnedAppsCount}
           </span>
         )}
-        <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
+        <ChevronDown size={11} className="hidden sm:block" style={{ color: "var(--text-muted)" }} />
       </button>
 
       {open &&

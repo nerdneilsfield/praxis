@@ -2632,8 +2632,8 @@ export const App: React.FC = () => {
       }}
     >
       {navigation}
-      <header className="glass-surface relative z-30 flex min-h-9 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] px-2 text-xs sm:gap-2 sm:px-2.5">
-        <div className="flex min-w-0 flex-1 items-center gap-1">
+      <header className="glass-surface relative z-30 flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-1 border-b border-[var(--border-subtle)] px-2 text-xs sm:gap-2 sm:px-2.5">
+        <div className="flex flex-1 items-center gap-1 sm:flex-none">
           <button
             type="button"
             onClick={() => setSidebarOpen(!sidebarOpen)}
@@ -2648,25 +2648,23 @@ export const App: React.FC = () => {
           {isChatStageActive && (
             <button
               type="button"
-              className={`flex h-9 min-w-0 items-center justify-center gap-1 text-sm font-medium sm:hidden ${phoneTools ? "w-8 shrink-0" : "flex-1"}`}
+              className="flex h-9 min-w-8 flex-1 items-center justify-center gap-1 text-sm font-medium sm:hidden"
               aria-label="会话与工作区工具"
               aria-expanded={phoneTools}
               onClick={() => setPhoneTools(!phoneTools)}
             >
-              {!phoneTools && (
-                <span className="truncate">{activeSummary?.name || activeSummary?.title || "对话"}</span>
-              )}
-              <ChevronDown size={16} className={phoneTools ? "rotate-180" : ""} />
+              <span className="truncate">{activeSummary?.name || activeSummary?.title || "对话"}</span>
+              <ChevronDown size={16} className={`shrink-0 ${phoneTools ? "rotate-180" : ""}`} />
             </button>
           )}
-          <div className="phone-tabs contents">
-            <TabBar
-              sessionsById={sessionsById}
-              decisions={decisions}
-              onCreateTerminal={() => void createStandaloneTerminal()}
-              onCloseTerminalTab={handleCloseTerminalTab}
-            />
-          </div>
+        </div>
+        <div className="phone-tabs order-last flex min-w-0 basis-full pb-1 sm:order-none sm:flex-1 sm:pb-0">
+          <TabBar
+            sessionsById={sessionsById}
+            decisions={decisions}
+            onCreateTerminal={() => void createStandaloneTerminal()}
+            onCloseTerminalTab={handleCloseTerminalTab}
+          />
         </div>
 
         {/* Right toolbar controls (compact stage switcher + high-frequency actions + overflow menu) */}
@@ -2983,20 +2981,17 @@ export const App: React.FC = () => {
               {/* Floating Session Identity Strip + Compact Git Pill & Orchestration Popover */}
               <div className="phone-session-strip relative z-10 shrink-0">
                 <div
-                  className="flex items-center justify-between gap-2 px-2.5 py-1 text-xs"
+                  className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1 text-xs"
                   style={{ background: "var(--bg-canvas)" }}
                 >
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="truncate font-semibold tracking-tight sm:hidden">
-                      {activeSummary?.name || activeSummary?.title || "新对话"}
-                    </span>
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                     {activeGitStatus?.is_repo && activeGitStatus.branch && (
                       <>
                         <button
                           ref={gitPillBtnRef}
                           type="button"
                           onClick={() => setGitMenuOpen((v) => !v)}
-                          className="mono inline-flex h-6 min-w-0 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] hover:bg-[var(--bg-hover)]"
+                          className="mono inline-flex h-6 min-w-0 max-w-full items-center gap-1 whitespace-nowrap rounded-full border px-2 text-[11px] hover:bg-[var(--bg-hover)]"
                           style={{
                             borderColor: gitMenuOpen
                               ? "var(--accent-border)"
@@ -3108,7 +3103,7 @@ export const App: React.FC = () => {
                       onToggle={() => setSubagentTrackOpen((v) => !v)}
                     />
                   </div>
-                  <div className="flex shrink-0 items-center gap-0.5">
+                  <div className="ml-auto flex flex-wrap items-center justify-end gap-0.5">
                     <button
                       ref={orchestrateBtnRef}
                       type="button"
