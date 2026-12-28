@@ -1,0 +1,30 @@
+name: Build embedded Web UI
+description: Reuse the production bundle across CI and release jobs with identical Web inputs.
+runs:
+  using: composite
+  steps:
+    - uses: oven-sh/setup-bun@v2
+    - uses: actions/cache@v5
+      with:
+        path: ~/.bun/install/cache
+        key: bun-web-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
+        restore-keys: |
+          bun-web-${{ runner.os }}-
+    - run: bun install --frozen-lockfile
+      shell: bash
+      working-directory: web
+    - uses: actions/cache@v5
+      id: bundle
+      with:
+        key: embedded-web-${{ hashFiles('web/src/**', 'web/public/**', 'web/*.json', 'web/*.html', 'web/vite.config.ts', 'web/bun.lock', '.github/actions/web-dist/action.yml') }}
+        path: web/dist
+    - if: steps.bundle.outputs.cache-hit != 'true'
+      run: bun run build
+      shell: bash
+      working-directory: web
+    - uses: actions/upload-artifact@v7
+      with:
+        name: web-dist
+        path: web/dist
+        if-no-files-found: error
+        retention-days: 3

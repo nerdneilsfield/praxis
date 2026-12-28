@@ -12,12 +12,49 @@ permissions:
   packages: write
 
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      matrix:
+        arch: ${{ fromJSON(inputs.component == 'relay' && '["amd64","arm64"]' || '["multi"]') }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/praxis-${{ inputs.component }}" >> "$GITHUB_ENV"
+      - uses: docker/setup-qemu-action@v4
+        if: matrix.arch == 'multi'
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        id: image
+        with:
+          context: ${{ inputs.component == 'web' && './web' || '.' }}
+          file: ./${{ inputs.component }}/Dockerfile
+          platforms: ${{ matrix.arch == 'multi' && 'linux/amd64,linux/arm64' || format('linux/{0}', matrix.arch) }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ inputs.component }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.component }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Record immutable image reference
+        run: echo "$IMAGE@${{ steps.image.outputs.digest }}" > "image-${{ matrix.arch }}.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image-${{ matrix.arch }}
+          path: image-*.txt
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
       - name: Select image tags
         id: image
         env:
@@ -36,20 +73,24 @@ jobs:
             fi
           fi
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-qemu-action@v4
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: image-*
+          merge-multiple: true
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v7
-        with:
-          context: ${{ inputs.component == 'web' && './web' || '.' }}
-          file: ./${{ inputs.component }}/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.image.outputs.tags }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Publish verified digests together
+        env:
+          TAGS: ${{ steps.image.outputs.tags }}
+        run: |
+          IFS=, read -ra tags <<< "$TAGS"
+          args=()
+          for tag in "${tags[@]}"; do args+=(-t "$tag"); done
+          mapfile -t images < <(cat image-*.txt)
+          docker buildx imagetools create "${args[@]}" "${images[@]}"
+          docker buildx imagetools inspect "${tags[0]}" --raw | jq -e '
+            [.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64","arm64"]'

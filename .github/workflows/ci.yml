@@ -18,9 +18,6 @@ env:
   # No debug info in test builds: faster linking and a smaller cache.
   CARGO_PROFILE_DEV_DEBUG: "0"
 
-  # CI checks optimized packaging. Tagged releases retain thin LTO.
-  CARGO_PROFILE_RELEASE_LTO: "off"
-
 jobs:
   web:
     runs-on: ubuntu-latest
@@ -31,23 +28,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/cache@v5
-        with:
-          path: ~/.bun/install/cache
-          key: bun-web-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
-          restore-keys: |
-            bun-web-${{ runner.os }}-
-      - name: Build Web UI
-        run: bun install --frozen-lockfile && bun run build
+      - uses: ./.github/actions/web-dist
       - name: Web UI tests
         run: bun test
-      - uses: actions/upload-artifact@v7
-        with:
-          name: web-dist
-          path: web/dist
-          if-no-files-found: error
-          retention-days: 1
 
   desktop:
     runs-on: ubuntu-latest
@@ -83,9 +66,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: ./.github/actions/rust-cache
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -99,9 +80,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: ./.github/actions/rust-cache
       - uses: oven-sh/setup-bun@v2
       - name: Install Linux dependencies
         run: sudo apt-get update && sudo apt-get install -y git pkg-config ripgrep sqlite3 fonts-noto-cjk
@@ -133,32 +112,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/package-cli
         with:
-          key: ${{ matrix.variant }}
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - uses: actions/download-artifact@v8
-        with:
-          name: web-dist
-          path: web/dist
-
-      - name: Build and package
-        run: |
-          if [ "${{ matrix.variant }}" = remote ]; then
-            cargo build --release --locked --no-default-features --features web
-            ./scripts/package-release.sh --remote
-          else
-            cargo build --release --locked
-            ./scripts/package-release.sh
-          fi
-
-      - uses: actions/upload-artifact@v7
-        with:
-          compression-level: 0
-          name: praxis-release-${{ matrix.variant }}
-          path: praxis-*.tar.gz
-          if-no-files-found: error
+          target: x86_64-unknown-linux-musl
+          variant: ${{ matrix.variant }}
 
   remote-windows:
     needs: web
@@ -170,23 +127,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/package-cli
         with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - uses: actions/download-artifact@v8
-        with:
-          name: web-dist
-          path: web/dist
-
+          target: x86_64-pc-windows-msvc
+          variant: remote
       - name: Clippy thin remote client
         run: cargo clippy --locked --no-default-features --features web -- -D warnings
-
-      - name: Build thin remote client
-        run: cargo build --release --locked --no-default-features --features web
-
-      - name: Package thin remote client
-        shell: bash
-        run: ./scripts/package-release.sh --remote
 
   macos-sandbox:
     runs-on: macos-latest
@@ -195,9 +141,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: ./.github/actions/rust-cache
 
       - name: Sandbox test
         run: cargo test --locked --test sandbox

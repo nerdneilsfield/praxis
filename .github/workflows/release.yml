@@ -2,10 +2,9 @@ name: Release
 
 on:
   push:
-    # master pushes only build, so tag runs can restore their caches (a tag run
-    # cannot read caches saved by another tag).
-    branches:
-      - master
+    # Prebuild the remaining release targets on version or packaging changes.
+    branches: [master]
+    paths: [Cargo.toml, .github/actions/package-cli/action.yml, .github/workflows/release.yml]
     tags:
       - "v*"
   workflow_dispatch:
@@ -26,31 +25,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-      - uses: actions/cache@v5
-        with:
-          path: ~/.bun/install/cache
-          key: bun-web-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
-          restore-keys: |
-            bun-web-${{ runner.os }}-
-      - name: Build Web UI
-        working-directory: web
-        run: bun install --frozen-lockfile && bun run build
-      - uses: actions/upload-artifact@v7
-        with:
-          name: web-dist
-          path: web/dist
-          if-no-files-found: error
+      - uses: ./.github/actions/web-dist
 
+  # CI produces both x86_64 Linux archives and the Windows archive on master.
   build:
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
     needs: web-dist
     strategy:
       matrix:
+        variant: [full, remote]
+        target: ${{ fromJSON(github.ref_type == 'branch' && '["aarch64-unknown-linux-musl","x86_64-apple-darwin","aarch64-apple-darwin"]' || '["x86_64-unknown-linux-musl","aarch64-unknown-linux-musl","x86_64-apple-darwin","aarch64-apple-darwin"]') }}
         include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            use_zig: true
+          - os: ubuntu-latest
             desktop_target: linux-x64
             builder_args: --linux --x64
             electron_cache: |
@@ -58,11 +44,9 @@ jobs:
               ~/.cache/electron-builder
               ~/.bun/install/cache
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-            use_zig: true
+            desktop_target: ''
           - target: x86_64-apple-darwin
             os: macos-latest
-            use_zig: false
             desktop_target: darwin-x64
             builder_args: --mac --x64
             electron_cache: |
@@ -71,7 +55,6 @@ jobs:
               ~/.bun/install/cache
           - target: aarch64-apple-darwin
             os: macos-latest
-            use_zig: false
             desktop_target: darwin-arm64
             builder_args: --mac --arm64
             electron_cache: |
@@ -86,70 +69,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check release tag
-        if: github.ref_type == 'tag'
-        run: |
-          pkgid="$(cargo pkgid)"
-          version="${GITHUB_REF_NAME#v}"
-          test "$version" = "${pkgid##*#}"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/package-cli
         with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}-full
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-
-      - uses: mlugg/setup-zig@v2
-        if: matrix.use_zig
-        with:
-          version: 0.17.1
-
-      - uses: taiki-e/install-action@v2
-        if: matrix.use_zig
-        with:
-          tool: cargo-zigbuild@0.25.0
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: web-dist
-          path: web/dist
-
-      - name: Build and package CLI (full + remote)
-        run: |
-          if [ "${{ matrix.use_zig }}" = "true" ]; then
-            build_cmd="cargo zigbuild"
-          else
-            build_cmd="cargo build"
-          fi
-
-          $build_cmd --release --locked --target ${{ matrix.target }}
-          cp "target/${{ matrix.target }}/release/praxis" "target/${{ matrix.target }}/release/praxis-full"
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            ./scripts/package-release.sh ${{ matrix.target }}
-          fi
-
-          $build_cmd --release --locked --no-default-features --features web --target ${{ matrix.target }}
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            ./scripts/package-release.sh --remote ${{ matrix.target }}
-          fi
-
-      - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag'
-        with:
-          compression-level: 0
-          name: praxis-${{ matrix.target }}
-          path: praxis-*${{ env.VERSION }}-*.tar.gz
-          if-no-files-found: error
+          target: ${{ matrix.target }}
+          variant: ${{ matrix.variant }}
 
       - uses: oven-sh/setup-bun@v2
-        if: github.ref_type == 'tag' && matrix.desktop_target != ''
+        if: github.ref_type == 'tag' && matrix.variant == 'full' && matrix.desktop_target != ''
 
       - uses: actions/cache@v5
-        if: github.ref_type == 'tag' && matrix.desktop_target != ''
+        if: github.ref_type == 'tag' && matrix.variant == 'full' && matrix.desktop_target != ''
         with:
           path: ${{ matrix.electron_cache }}
           key: desktop-cache-${{ matrix.desktop_target }}-${{ hashFiles('desktop/bun.lock') }}
@@ -157,16 +86,16 @@ jobs:
             desktop-cache-${{ matrix.desktop_target }}-
 
       - name: Package Praxis Desktop directly from built binary
-        if: github.ref_type == 'tag' && matrix.desktop_target != ''
+        if: github.ref_type == 'tag' && matrix.variant == 'full' && matrix.desktop_target != ''
         working-directory: desktop
         run: |
           bun install --frozen-lockfile || bun install
-          bun run stage:bin -- --target "${{ matrix.desktop_target }}" --from "../target/${{ matrix.target }}/release/praxis-full" --force
+          bun run stage:bin -- --target "${{ matrix.desktop_target }}" --from ../dist/cli/*.tar.gz --force
           bun run build
           bun run electron-builder ${{ matrix.builder_args }} "-c.extraMetadata.version=${{ env.VERSION }}" --publish never
 
       - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag' && matrix.desktop_target != ''
+        if: github.ref_type == 'tag' && matrix.variant == 'full' && matrix.desktop_target != ''
         with:
           compression-level: 0
           name: praxis-desktop-${{ matrix.desktop_target }}
@@ -177,49 +106,17 @@ jobs:
           if-no-files-found: error
 
   build-remote-windows:
-    if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
+    if: github.ref_type == 'tag'
     needs: web-dist
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Check release tag
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          pkgid="$(cargo pkgid)"
-          version="${GITHUB_REF_NAME#v}"
-          test "$version" = "${pkgid##*#}"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/package-cli
         with:
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: web-dist
-          path: web/dist
-
-      - name: Build and package CLI
-        shell: bash
-        run: |
-          cargo build --release --locked --no-default-features --features web --target x86_64-pc-windows-msvc
-          if [ "${{ github.ref_type }}" = "tag" ]; then
-            ./scripts/package-release.sh --remote x86_64-pc-windows-msvc
-          fi
-
-      - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag'
-        with:
-          compression-level: 0
-          name: praxis-remote-x86_64-pc-windows-msvc
-          path: praxis-remote-${{ env.VERSION }}-windows-x86_64.zip
-          if-no-files-found: error
+          target: x86_64-pc-windows-msvc
+          variant: remote
 
       - uses: oven-sh/setup-bun@v2
         if: github.ref_type == 'tag'
@@ -241,7 +138,7 @@ jobs:
         shell: bash
         run: |
           bun install --frozen-lockfile || bun install
-          bun run stage:bin -- --target win32-x64 --from "../target/x86_64-pc-windows-msvc/release/praxis.exe" --force
+          bun run stage:bin -- --target win32-x64 --from ../dist/cli/*.zip --force
           bun run build
           bun run electron-builder --win --x64 "-c.extraMetadata.version=${{ env.VERSION }}" --publish never
 
@@ -274,7 +171,7 @@ jobs:
         run: |
           shopt -s nullglob
           assets=(praxis-*.tar.gz praxis-remote-*.zip *.dmg *.AppImage *.deb *.exe)
-          test ${#assets[@]} -gt 0
+          test ${#assets[@]} -eq 14
           sha256sum "${assets[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
