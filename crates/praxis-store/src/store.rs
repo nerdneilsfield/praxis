@@ -4198,6 +4198,7 @@ pub fn turn_outcome(state: &Path, session: &str) -> Result<Option<Event>> {
 
 /// What the session picker shows of a session besides its id.
 pub struct Brief {
+    pub last_activity_at: Option<i64>,
     pub interrupted_seq: Option<i64>,
     pub own_cost_usd: Option<f64>,
     pub unread: (Option<i64>, usize),
@@ -4233,17 +4234,18 @@ pub fn mark_read(state: &Path, session: &str, through: i64) -> Result<(Option<i6
 }
 
 fn brief_on(db: &Connection, session: &str, include_archived: bool) -> Result<Brief> {
-    let first = db
+    let (first, last_activity_at) = db
         .prepare_cached(
             "SELECT coalesce(
                 (SELECT payload->>'text' FROM events WHERE session_id=?1 AND kind='session_subtitle' ORDER BY seq DESC LIMIT 1),
                 (SELECT payload->>'content' FROM events WHERE session_id=?1 AND kind='user_message'
-                 AND payload->>'content' NOT LIKE 'Refine the % memory of this session.%' ORDER BY seq LIMIT 1))",
+                 AND payload->>'content' NOT LIKE 'Refine the % memory of this session.%' ORDER BY seq LIMIT 1)),
+             coalesce(
+                (SELECT unixepoch(at) FROM events WHERE session_id=?1 AND kind='turn_finished'
+                 AND turn_id NOT LIKE 'compact-%' AND trim(payload->>'text') <> '' ORDER BY seq DESC LIMIT 1),
+                (SELECT unixepoch(at) FROM events WHERE session_id=?1 AND kind='user_message' ORDER BY seq DESC LIMIT 1))",
         )?
-        .query_row([session], |row| row.get::<_, Option<String>>(0))
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+        .query_row([session], |row| Ok((row.get::<_, Option<String>>(0)?, row.get(1)?)))?;
     let last: Option<(String, Option<i64>)> = db
         .prepare_cached(
             "SELECT kind, CASE WHEN kind='turn_failed' AND payload->>'can_continue'=1
@@ -4271,9 +4273,11 @@ fn brief_on(db: &Connection, session: &str, include_archived: bool) -> Result<Br
         )?
         .query_row([session], |row| row.get(0))?;
     Ok(Brief {
+        last_activity_at,
         own_cost_usd,
         unread: unread(db, session)?,
         title: first
+            .unwrap_or_default()
             .lines()
             .next()
             .unwrap_or_default()
@@ -5484,6 +5488,45 @@ mod tests {
             history,
             _root: root,
         }
+    }
+
+    #[test]
+    fn activity_prefers_the_last_reply_over_newer_events() {
+        let fx = fixture();
+        let id = &fx.history.session;
+        let activity = || brief(&fx.state, id).unwrap().last_activity_at;
+        assert_eq!(activity(), None);
+        let db = connect(&fx.state).unwrap();
+        let insert = |turn: &str, kind: &str, payload: Value, at: &str| {
+            db.execute(
+                "INSERT INTO events(session_id,seq,turn_id,kind,payload,at)
+                 SELECT ?1,coalesce(max(seq),0)+1,?2,?3,?4,?5 FROM events WHERE session_id=?1",
+                params![id, turn, kind, payload.to_string(), at],
+            )
+            .unwrap();
+        };
+        insert(
+            "t1",
+            "user_message",
+            json!({"content":"first"}),
+            "2026-01-01T00:00:00Z",
+        );
+        assert_eq!(activity(), Some(1767225600));
+        insert(
+            "t1",
+            "turn_finished",
+            json!({"text":"reply"}),
+            "2026-01-01T01:00:01+01:00",
+        );
+        for (turn, kind, payload) in [
+            ("compact-1", "turn_finished", json!({"text":"summary"})),
+            ("t2", "user_message", json!({"content":"next"})),
+            ("t2", "turn_finished", json!({"text":""})),
+            ("t2", "session_subtitle", json!({"text":"title"})),
+        ] {
+            insert(turn, kind, payload, "2026-01-01T00:00:02Z");
+        }
+        assert_eq!(activity(), Some(1767225601));
     }
 
     #[test]

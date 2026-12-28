@@ -1654,6 +1654,10 @@ export interface SessionSummary {
    */
   project: string;
   last_seq: number;
+  /**
+   * Unix seconds of the last nonempty reply, or latest user message before any reply.
+   */
+  last_activity_at?: number | null;
   state: SessionRunState;
   turn_id?: string | null;
   pending: number;

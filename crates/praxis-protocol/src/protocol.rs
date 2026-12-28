@@ -391,6 +391,9 @@ pub struct SessionSummary {
     /// The project this session belongs to. A git worktree shares the main checkout.
     pub project: String,
     pub last_seq: i64,
+    /// Unix seconds of the last nonempty reply, or latest user message before any reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<i64>,
     pub state: SessionRunState,
     pub turn_id: Option<String>,
     pub pending: usize,

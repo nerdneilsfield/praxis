@@ -2310,6 +2310,7 @@ fn at_mention_completes_files_and_history_sessions() {
         workspace: "/tmp/work".into(),
         project: "/tmp/work".into(),
         last_seq: 1,
+        last_activity_at: None,
         state: crate::rpc::types::SessionRunState::Idle,
         turn_id: None,
         pending: 0,

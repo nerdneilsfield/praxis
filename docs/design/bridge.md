@@ -53,6 +53,10 @@ Daemon 同时核对渠道身份、操作权限和项目信任。请求的工作�
 
 下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/stop`、`daemon/logs`、`workspace/trustDefault`、`workspace/trust`（带 `set` 变更信任状态时）、`workspace/fileWrite`、`workspace/gitAction`、`session/markRead`、`session/askUser`、`memory/settings`、`memory/setSettings`、`session/export`、`session/importPreview`、`session/import`、`jobs/start`、`terminal/*`（`create`、`list`、`write`、`resize`、`close`、`subscribe`）、`decision/answer` 的 `remember = true`，以及 `workspace/complete` 中传入绝对路径；此外 `Principal::Bridge` 在 RPC 入口直接拒绝`bot/delivery`、`agent/*`、`relay/manage` 与宿主内部协作方法。`schedule/{add,update,list,runs,remove}`、`jobs/{list,get,read,stop}`、`artifacts/{list,get,read}`、`session/webSearches` 与 `ui/panels` 同时拒绝远程 `origin` 传入 `caller`。`daemon/status` 带 `origin` 时返回的会话、计数与用量只覆盖该来源已放行的项目。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件（含 `group/send` 投递）、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
 
+## 从渠道选择会话
+
+在飞书和 Telegram 中，选择工作区后直接显示会话列表。重选当前工作区、浏览列表和翻页都保留发送目标。选择其他工作区会解除原会话绑定。`/sessions` 默认查看当前项目，`/sessions --all` 跨项目查看。Bridge 按 `sessions/list` 返回的 `last_activity_at` 降序排列，同秒按会话 ID 排序，缺失时间的条目排在最后。Telegram 回复运行卡时，`inbox/steer` 使用原卡对应的会话和回合，普通消息仍发往当前会话。
+
 ## 从渠道选择 Bot
 
 `praxis-feishu` 和 `praxis-telegram` 通过带 `origin` 的 `sessions/list` 读取可见会话。`/bots` 选取 `bot_instructions` 非空值的行（包括空字符串），`/sessions` 只列普通 Chat。`/bots archived` 同时列出归档条目。选择后沿用该 Bot 的会话 ID 和工作目录，普通消息走现有的 `turn/start` 或 `inbox/queue`。

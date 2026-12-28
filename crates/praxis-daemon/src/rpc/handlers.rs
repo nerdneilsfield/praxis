@@ -1579,6 +1579,7 @@ pub(super) fn sessions_list(
             workspace: summary.workspace,
             project: summary.project,
             last_seq: summary.last_seq,
+            last_activity_at: brief.last_activity_at,
             state: if busy {
                 SessionRunState::Running
             } else {
