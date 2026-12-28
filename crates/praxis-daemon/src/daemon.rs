@@ -12030,7 +12030,9 @@ fn close(
     }
     // Once the entry is unlocked, an inbox request must not mistake our
     // outgoing writer for a foreground process. Drop the runtimes outside the locks.
-    session.as_mut().unwrap().history.release_writer();
+    if let Some(writer) = session {
+        writer.history.release_writer();
+    }
     send_idle(&mut guard);
     drop(guard);
     drop(_events);
