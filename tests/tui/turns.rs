@@ -67,15 +67,25 @@ fn history_search_opens_persisted_messages_without_another_model_request() {
         let title = format!("历史 · {query}");
         ui.enter(command);
         ui.wait(&title);
-        ui.send("\r");
-        let screen = ui.wait("q/Esc 关闭");
-        assert!(screen.contains(original), "{screen}");
+        // Ctrl+P previews the persisted hit and keeps the picker underneath.
+        ui.send("\x10");
+        ui.wait_for(
+            |s| s.contains("q/Esc 关闭") && s.contains(original),
+            "persisted search result preview",
+        );
         ui.send("q");
         ui.wait(&title);
-        ui.send("\x1b");
+
+        // Enter consumes the picker and jumps to the hit in the transcript.
+        ui.send("\r");
         ui.wait_for(
-            |s| !s.contains(&title) && s.contains("● 空闲"),
-            "picker closed",
+            |s| s.contains("完整记录") && s.contains(original) && s.contains("q/Esc 关闭"),
+            "search result in transcript",
+        );
+        ui.send("q");
+        ui.wait_for(
+            |s| s.contains("● 空闲") && s.contains("F1 / ? 帮助") && !s.contains(&title),
+            "composer after jump",
         );
     }
     ui.enter("/jump #1");
