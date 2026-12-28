@@ -30,6 +30,8 @@ Bash 解释器里通过 `praxis host agent spawn` 与 `wait` 组合调用子会�
 
 `await praxis.tasks.list(assignee="self")` 返回分给当前会话的任务。Bot 和 Chat 可创建、认领、分配、更新任务。会话分叉不会复制任务。操作示例见[内置 Python 技能](../../src/skills/builtin/praxis-python/SKILL.md)。
 
+运行时正常启动宿主的 `python3`，用户脚本可以导入这个解释器已安装的第三方包，也可以调用项目的虚拟环境。可通过 `sys.executable` 核对运行环境。CI 为 SDK 测试单独指定的 `-IS` 只用于检查内置功能是否依赖额外安装的包。
+
 `praxis.documents` 同步调用完整版 Praxis 内置的 [`praxis-documents`](../../crates/praxis-documents) 引擎。解释器由 Daemon 注入当前可执行文件路径。SDK 以标准输入输出传递 JSON，在调用者原有的沙箱内完成读写，无需安装任何 Python 包、Node.js 或 Office。独立使用 SDK 时让 `PRAXIS_BIN` 指向完整版二进制。远程客户端上的工作由主机执行。
 
 `pdf_read`、`pdf_search`、`pdf_render` 按 1 起始的页号工作。命中位置按字形估算。扫描件可渲染为 PNG，识别图片中的文字仍需要额外的 OCR 能力。`pdf_write` 和 `markdown_pdf` 使用系统字体，缺字时可指定覆盖所需字符的 TTF 或 OTF 文件。Linux 生成中文 PDF 可安装 `fonts-noto-cjk`。Markdown 转 PDF 支持标题、段落、列表、表格文本和代码，不加载外部图片。

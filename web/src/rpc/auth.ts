@@ -182,7 +182,7 @@ export async function queryUploadStatus(
     upload_id: uploadId,
     name: name || "upload.bin",
   });
-  const res = await fetch(`/api/uploads/status?${q.toString()}`, {
+  const res = await fetch(workspaceUrl(`/api/uploads/status?${q.toString()}`), {
     method: "GET",
     credentials: "same-origin",
     signal,
@@ -245,7 +245,7 @@ export async function uploadSessionFileResumable(
       name: fileName,
       offset: String(chunkOffset),
     });
-    const res = await fetch(`/api/uploads?${q.toString()}`, {
+    const res = await fetch(workspaceUrl(`/api/uploads?${q.toString()}`), {
       method: "POST",
       credentials: "same-origin",
       signal: opts?.signal,

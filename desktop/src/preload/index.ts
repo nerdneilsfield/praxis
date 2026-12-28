@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, webUtils } from "electron";
+import { contextBridge, ipcRenderer } from "electron";
 import { desktopBridgeCapabilities } from "../shared/capabilities";
 import type {
   DesktopBusyState,
@@ -97,13 +97,6 @@ const bridge: PraxisDesktopBridge = {
     ipcRenderer.invoke("desktop:openInEditor", targetPath, opts),
   openInTerminal: (targetPath: string) =>
     ipcRenderer.invoke("desktop:openInTerminal", targetPath),
-  getPathForFile: (file: File): string | null => {
-    try {
-      return webUtils.getPathForFile(file) || null;
-    } catch {
-      return null;
-    }
-  },
   readClipboard: () => ipcRenderer.invoke("desktop:readClipboard"),
   writeClipboardText: (text: string) =>
     ipcRenderer.invoke("desktop:writeClipboardText", text),

@@ -1,11 +1,40 @@
 ---
 name: praxis-charts
-description: Read before writing complex display formulas, Mermaid diagrams, or Vega-Lite charts in a final answer (not needed for simple inline math).
+description: Read before writing inline interactive replies in Praxis Web and Desktop, complex display formulas, Mermaid diagrams, or Vega-Lite charts in a final answer (not needed for simple inline math).
 ---
 
 # Formulas, charts, and diagrams in answers
 
 Keep formulas and diagrams at the top level (outside lists and blockquotes) when you want block display.
+
+## Interactive replies in Web and Desktop
+
+When the user benefits from exploring a comparison, changing inputs or picking a follow-up, write a short takeaway and one fenced `praxis` JSON object. Use the user's language for labels, meaningful units and real data or clearly marked illustrative inputs. No extra tool call is required. Keep code examples in regular language fences. A simple answer needs no card.
+
+```praxis
+{"type":"chart","title":"Latency (ms)","mark":"bar","columns":["Case","Before","After"],"rows":[["Cold",120,90],["Warm",60,40]]}
+```
+
+- `chart` uses a label column followed by finite numbers. `mark` is `bar` or `line`. Users can change the chart, toggle series and inspect a searchable table. For a sortable table alone use `type: "table"` with the same columns and rows, allowing text, numbers, booleans and null. Keep to 500 rows and 12 columns at most.
+- `calculator` takes 1–8 sliders and arithmetic on their IDs. Only parentheses, numbers, unary +/- and + - * / ** % are supported. Put assumptions in `description`. No scripts, functions or external data.
+
+```praxis
+{"type":"calculator","title":"Daily cost","unit":"USD","inputs":[{"id":"hours","label":"Hours","min":0,"max":24,"step":0.5,"value":6},{"id":"rate","label":"USD/hour","min":1,"max":100,"value":8}],"formula":"hours * rate"}
+```
+
+```praxis
+{"type":"choice","title":"What should we compare?","multiple":true,"options":["Latency","Memory","Cost"]}
+```
+
+```praxis
+{"type":"quiz","title":"Which is a prime?","options":["9","11","15"],"answer":1,"explanation":"11 is divisible only by 1 and itself."}
+```
+
+```praxis
+{"type":"checklist","title":"Review steps","items":["Read the diff","Check the tests","Check the docs"]}
+```
+
+The quiz answer is a zero-based index. All cards accept `title` and an optional `description`. Keep them self-contained. Card state is local. Users can copy results or append them to their draft. A card cannot grant approval, invoke a tool, update shared tasks or send a response. Use the existing question or approval mechanism for decisions you must wait for. For bespoke interactions use self-contained HTML in an `html` fence with a note to open Preview.
 
 ## LaTeX formulas
 

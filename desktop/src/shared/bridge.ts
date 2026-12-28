@@ -149,7 +149,6 @@ export interface PraxisDesktopBridge extends DesktopBridgeCapabilities {
     opts?: DesktopOpenOptions,
   ): Promise<{ ok: boolean; error?: string }>;
   openInTerminal(path: string): Promise<{ ok: boolean; error?: string }>;
-  getPathForFile(file: File): string | null;
   readClipboard(): Promise<DesktopClipboardData>;
   writeClipboardText(text: string): Promise<void>;
   listProfiles(): Promise<DesktopProfileSummary[]>;

@@ -9,6 +9,8 @@ Loaded in the python interpreter. Use top-level `await` for host operations. `pr
 
 A Python subprocess does not inherit the host channel unless you pass `pass_fds=[99]`, for example `subprocess.run(["praxis", "host", "skills", "list"], pass_fds=[99])`. Bash children inherit it.
 
+Praxis itself requires only the Python standard library. Your programs can import third-party packages installed in this interpreter or run a project's own Python environment. Check `sys.executable` and `importlib.util.find_spec` when environments differ. The native document engine needs no pip packages.
+
 ## Choose the next operation
 
 Use `await praxis.capabilities("history")` or another topic to filter by name, usage or description. Check `available` and `reason` and use the returned Python signature where present. To resume a task, read `await praxis.goal.get()` and `await praxis.todo.get()`. For prior evidence, search the original session. For a recurring issue, check project memory and shared forum replies before repeating an investigation.

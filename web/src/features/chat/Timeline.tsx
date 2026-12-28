@@ -47,7 +47,7 @@ import {
   type TimelineDetailConfig,
 } from "../../stores/app";
 import { downloadChat, extractAssistantFromModelOutput, parseUserAttachments, readChatMessages, type ChatMessage } from "./chatMarkdown";
-import { RichMarkdown, hasChatMath } from "../../components/RichMarkdown";
+import { InteractiveReply, RichMarkdown, hasChatMath } from "../../components/RichMarkdown";
 import { DiffViewer } from "../../components/DiffViewer";
 import { HankoMark } from "../../components/HankoMark";
 import { ZoomLightbox } from "../../components/ZoomLightbox";
@@ -306,7 +306,7 @@ type TimelineItem =
       files: ChangedFileEntry[];
       diff?: string;
     }
-  | { kind: "ui_table"; seq: number; at?: string; title: string; markdown: string }
+  | { kind: "ui_table"; seq: number; at?: string; title: string; code: string; markdown: string }
   | { kind: "ui_panel"; seq: number; at?: string; panel: UiPanelInfo }
   | { kind: "result_published"; seq: number; at?: string; title: string; body: string; artifacts: string[] }
   | {
@@ -749,7 +749,7 @@ export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailCo
         const header = `| ${cols.join(" | ")} |`;
         const sep = `| ${cols.map(() => "---").join(" | ")} |`;
         const body = rows.map((r) => `| ${r.map((c) => String(c ?? "")).join(" | ")} |`).join("\n");
-        raw.push({ kind: "ui_table", seq: ev.seq, at: ev.at, title, markdown: `${header}\n${sep}\n${body}` });
+        raw.push({ kind: "ui_table", seq: ev.seq, at: ev.at, title, code: JSON.stringify({type:"table",title:title || "表格",columns:cols,rows}), markdown: `${header}\n${sep}\n${body}` });
         break;
       }
       case "ui_panel": {
@@ -2055,6 +2055,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
             <div data-commentable-message={item.seq} data-message-seq={item.seq}>
               <RichMarkdown
                 content={item.text}
+                onAppendReply={onReuseUserText}
                 workspace={workspace}
                 onOpenWorkspaceLink={onOpenFile}
               />
@@ -2216,18 +2217,12 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     }
 
     if (item.kind === "ui_table") {
+      const fallback = <RichMarkdown content={item.markdown} workspace={workspace} onOpenWorkspaceLink={onOpenFile} />;
       return (
-        <div
-          id={`seq-${sessionId}-${item.seq}`}
-          className="rounded-md border p-3"
-          style={{
-            ...ringStyle,
-            borderColor: "var(--border-default)",
-            background: "var(--bg-surface)",
-          }}
-        >
-          <div className="mb-1.5 text-xs font-semibold">{item.title}</div>
-          <RichMarkdown content={item.markdown} workspace={workspace} onOpenWorkspaceLink={onOpenFile} />
+        <div id={`seq-${sessionId}-${item.seq}`} style={ringStyle}>
+          <React.Suspense fallback={fallback}>
+            <InteractiveReply code={item.code} onAppend={onReuseUserText} fallback={fallback} />
+          </React.Suspense>
         </div>
       );
     }

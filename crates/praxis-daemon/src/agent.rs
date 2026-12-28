@@ -1215,6 +1215,7 @@ impl Session {
             .as_ref()
             .is_some_and(|s| s.kind == "web")
         {
+            instructions.push_str("\n\nFor answers that benefit from hands-on exploration, use inline `praxis` JSON fences for interactive charts, tables, calculators, quizzes, checklists or choices. Read `praxis-charts` for the exact format. Selections are local until the user sends a message. Use the ordinary answer for simple questions.");
             instructions.push_str(if self.web_url().is_some() {
                 "\n\nFor UI changes, verify against the running server in `PRAXIS_WEB_URL` unless the user requests another target."
             } else {
@@ -6021,6 +6022,7 @@ mod tests {
         let mut m1 = script([vec![text("ok1")]]);
         session.turn(&mut m1, "hello1").unwrap();
         let web = m1.requests[0]["instructions"].as_str().unwrap();
+        assert!(web.contains("praxis-charts"));
         assert!(web.contains("PRAXIS_WEB_URL"));
         assert!(!web.contains("127.0.0.1"));
         assert_eq!(
@@ -6035,6 +6037,7 @@ mod tests {
         let mut m2 = script([vec![text("ok2")]]);
         session.turn(&mut m2, "hello2").unwrap();
         let remote = m2.requests[0]["instructions"].as_str().unwrap();
+        assert!(remote.contains("praxis-charts"));
         assert!(remote.contains("remote Praxis Web UI"));
         assert!(!remote.contains("PRAXIS_WEB_URL"));
         assert_eq!(
@@ -6047,6 +6050,7 @@ mod tests {
         let mut m3 = script([vec![text("ok3")]]);
         session.turn(&mut m3, "hello3").unwrap();
         let req3 = m3.requests[0].to_string();
+        assert!(!req3.contains("inline `praxis` JSON fences"));
         assert!(!req3.contains("PRAXIS_WEB_URL"));
         assert!(!req3.contains("remote Praxis Web UI"));
     }

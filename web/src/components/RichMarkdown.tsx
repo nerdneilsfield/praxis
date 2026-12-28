@@ -483,6 +483,8 @@ const MermaidBlock: React.FC<{ code: string; streaming?: boolean }> = React.memo
 );
 MermaidBlock.displayName = "MermaidBlock";
 
+export const InteractiveReply = React.lazy(() => import("../features/replies/InteractiveReply"));
+
 const CODE_PREVIEW_MAX_LINES = 28;
 
 function buildPreviewSrcDoc(lang: string, code: string): string {
@@ -928,6 +930,7 @@ const MarkdownImage: React.FC<
 };
 
 export interface RichMarkdownProps {
+  onAppendReply?: (value:string) => void;
   content: string;
   workspace?: string;
   filePath?: string;
@@ -937,6 +940,7 @@ export interface RichMarkdownProps {
 }
 
 const SingleMarkdownBlock: React.FC<{
+  onAppendReply?: (value:string) => void;
   content: string;
   workspace?: string;
   baseDir: string;
@@ -944,7 +948,7 @@ const SingleMarkdownBlock: React.FC<{
   katexReady?: boolean;
   onOpenWorkspaceLink?: (relPath: string, line?: number | null) => void;
   onToggleCheckbox?: (checkboxIndex: number) => void;
-}> = React.memo(({ content, workspace, baseDir, streaming, katexReady, onOpenWorkspaceLink, onToggleCheckbox }) => {
+}> = React.memo(({ content, workspace, baseDir, streaming, onAppendReply, katexReady, onOpenWorkspaceLink, onToggleCheckbox }) => {
   let checkboxCounter = 0;
   const rehypePlugins =
     katexReady && katexRehypePlugins
@@ -1020,6 +1024,12 @@ const SingleMarkdownBlock: React.FC<{
           const lang = match?.[1]?.toLowerCase();
           if (lang === "mermaid") {
             return <MermaidBlock code={raw} streaming={streaming} />;
+          }
+          if (lang === "praxis" && onAppendReply) {
+            const fallback = <CodeBlock language="json" code={raw} />;
+            return <React.Suspense fallback={fallback}>
+              <InteractiveReply code={raw} fallback={fallback} onAppend={onAppendReply}/>
+            </React.Suspense>;
           }
           return <CodeBlock language={lang} code={raw} streaming={streaming} />;
         },
@@ -1112,7 +1122,7 @@ const SingleMarkdownBlock: React.FC<{
 SingleMarkdownBlock.displayName = "SingleMarkdownBlock";
 
 export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
-  ({ content, workspace, filePath, streaming, onOpenWorkspaceLink, onToggleCheckbox }) => {
+  ({ content, workspace, filePath, streaming, onAppendReply, onOpenWorkspaceLink, onToggleCheckbox }) => {
     const needsKatex = useMemo(() => hasChatMath(content), [content]);
     const markdown = useMemo(() => needsKatex ? normalizeChatMath(content) : content, [content, needsKatex]);
     const [katexReady, setKatexReady] = useState(() => katexRehypePlugins !== null);
@@ -1168,6 +1178,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
       <div className="praxis-prose">
         <SingleMarkdownBlock
           content={markdown}
+          onAppendReply={streaming ? undefined : onAppendReply}
           workspace={workspace}
           baseDir={baseDir}
           streaming={streaming}

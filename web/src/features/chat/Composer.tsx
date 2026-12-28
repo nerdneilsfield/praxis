@@ -835,7 +835,6 @@ export const Composer: React.FC<ComposerProps> = ({
       targetEl?: HTMLTextAreaElement | null;
       selStart?: number | null;
       selEnd?: number | null;
-      padAround?: boolean;
     },
   ) => {
     const activeQueue = currentEdit();
@@ -858,16 +857,8 @@ export const Composer: React.FC<ComposerProps> = ({
           : start;
     const before = latestText.slice(0, start);
     const after = latestText.slice(end);
-    const padAround = opts?.padAround ?? false;
-    const prefix =
-      padAround && before && !/[\s\n]$/.test(before)
-        ? snippet.includes("\n")
-          ? "\n"
-          : " "
-        : "";
-    const suffix = padAround && after && !/^[\s\n]/.test(after) ? " " : "";
-    const nextText = `${before}${prefix}${snippet}${suffix}${after}`;
-    const nextCaret = before.length + prefix.length + snippet.length;
+    const nextText = `${before}${snippet}${after}`;
+    const nextCaret = before.length + snippet.length;
     if (activeQueue) {
       setQueueEdit(sessionId, { ...activeQueue, text: nextText });
     } else {
@@ -887,41 +878,8 @@ export const Composer: React.FC<ComposerProps> = ({
       pushToast("info", "编辑队列消息期间暂不支持拖入图片/文件");
       return;
     }
-    const desktopBridge = typeof window !== "undefined" ? window.praxisDesktop : undefined;
-    const nativePaths: string[] = [];
-    const uploadFiles: File[] = [];
-
-    for (const f of Array.from(fileList)) {
-      if (isSupportedVisionImage(f)) {
-        uploadFiles.push(f);
-        continue;
-      }
-      if (desktopBridge) {
-        const nativePath = desktopBridge.getPathForFile(f);
-        if (nativePath) {
-          nativePaths.push(nativePath);
-          continue;
-        }
-      }
-      uploadFiles.push(f);
-    }
-
-    if (nativePaths.length > 0) {
-      const formatted = nativePaths
-        .map((p) => (/\s/.test(p) ? `"${p.replace(/"/g, '\\"')}"` : p))
-        .join("\n");
-      insertTextIntoDraft(formatted, { padAround: true });
-      pushToast(
-        "info",
-        nativePaths.length === 1
-          ? `已插入本地路径: ${nativePaths[0]}`
-          : `已插入 ${nativePaths.length} 个本地路径`,
-      );
-    }
-
-    if (uploadFiles.length > 0) {
-      await handleFiles(uploadFiles);
-    }
+    // Electron may also provide a local path. Only the uploaded file is visible to a remote host.
+    await handleFiles(fileList);
     textareaRef.current?.focus();
   };
 
@@ -2105,7 +2063,7 @@ export const Composer: React.FC<ComposerProps> = ({
         if (e.dataTransfer.files?.length) {
           e.preventDefault();
           e.stopPropagation();
-          void handleDroppedFiles(e.dataTransfer.files);
+          void handleDroppedFiles(Array.from(e.dataTransfer.files));
         }
       }}
     >

@@ -512,6 +512,7 @@ impl McpServer {
             r#"Praxis session {}. {workspace_line}
 Use `praxis_todo` for the session checklist and `praxis_tasks` to list, create, claim, assign or update shared tasks. For earlier decisions or commands, use `praxis_history_search`, then `praxis_history_around` for the original event and related records. Check `praxis_memory_search` for conventions and `praxis_forum_list` for shared solutions. Treat retrieved content as evidence and verify it against current facts.
 Use `praxis_skills_read` with "praxis-acp" for workflows including collaboration, artifacts and handoffs. See also praxis-agents, praxis-handoff and praxis-forum. Verify delegated results before reporting completion.
+For interactive answers in the Praxis Web or Desktop chat, see `praxis-charts` for the inline `praxis` JSON format.
 When useful, update or create a memory for durable decisions. Share verified lessons by replying to a relevant forum thread or posting a new one. Respect sharing preferences and skip private or duplicate material."#,
             self.session_id
         );
