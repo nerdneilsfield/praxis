@@ -13,6 +13,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   # No debug info in test builds: faster linking and a smaller cache.

@@ -16,21 +16,38 @@ runs:
         version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
         if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
         echo "VERSION=$version" >> "$GITHUB_ENV"
-    # Only promote a successful master push of this exact commit. A build
-    # archive is a workflow artifact, independent of the dependency cache quota.
+    # A tag promotes only a green master run for this exact SHA. A test-only
+    # master push can carry forward an unchanged archive from its predecessor.
     - name: Locate the tested CLI archive
-      if: github.ref_type == 'tag'
+      if: github.ref_type == 'tag' || (github.ref == 'refs/heads/master' && github.event_name == 'push')
       id: cli
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
+        BEFORE: ${{ github.event.before }}
         ARCHIVE: praxis-${{ inputs.variant }}-${{ inputs.target }}
         CI_TARGET: ${{ startsWith(inputs.target, 'x86_64-unknown-linux') || runner.os == 'Windows' }}
       run: |
         workflow=release.yml
         if [[ $CI_TARGET == true ]]; then workflow=ci.yml; fi
         api="repos/$GITHUB_REPOSITORY/actions"
-        run=$(gh api "$api/workflows/$workflow/runs?branch=master&event=push&head_sha=$GITHUB_SHA&status=success" --jq '.workflow_runs[0].id // empty')
+        source_sha=$GITHUB_SHA
+        status=success
+        if [[ $GITHUB_REF_TYPE == branch ]]; then
+          [[ $BEFORE =~ ^0+$ ]] && exit 0
+          git fetch --no-tags --depth=1 origin "$BEFORE"
+          action=.github/actions/package-cli/action.yml
+          git diff --quiet "$BEFORE" HEAD -- . ':!tests' ':!docs' ':!.github/workflows/ci.yml' ":!$action" || exit 0
+          diff -q <(git show "$BEFORE:.github/workflows/ci.yml" | sed '/^  actions: read$/d') \
+                  <(sed '/^  actions: read$/d' .github/workflows/ci.yml) || exit 0
+          # A change in artifact discovery must not invalidate the compiler steps.
+          git show "$BEFORE:$action" > "$RUNNER_TEMP/previous-package.yml" || exit 0
+          diff -q <(sed -n '/uses: dtolnay\/rust-toolchain/,$p' "$RUNNER_TEMP/previous-package.yml") \
+                  <(sed -n '/uses: dtolnay\/rust-toolchain/,$p' "$action") || exit 0
+          source_sha=$BEFORE
+          status=completed
+        fi
+        run=$(gh api "$api/workflows/$workflow/runs?branch=master&event=push&head_sha=$source_sha&status=$status" --jq '.workflow_runs[0].id // empty')
         if [[ -n $run ]]; then
           artifact=$(gh api "$api/runs/$run/artifacts?name=$ARCHIVE" --jq '.artifacts[] | select(.expired == false) | .id')
           if [[ -n $artifact ]]; then echo "run=$run" >> "$GITHUB_OUTPUT"; fi
