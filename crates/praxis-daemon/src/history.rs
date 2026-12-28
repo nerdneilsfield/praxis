@@ -113,6 +113,32 @@ pub(crate) struct History {
     writer_lock: Option<SessionLock>,
 }
 
+pub(crate) fn inbox_from_event(event: &Event, how: String) -> crate::agent::InboxMessage {
+    crate::agent::InboxMessage {
+        seq: event.seq,
+        text: event.payload["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        images: serde_json::from_value(event.payload["images"].clone()).unwrap_or_default(),
+        origin: event
+            .payload
+            .get("origin")
+            .cloned()
+            .filter(|v| !v.is_null()),
+        from: event.payload["from"].as_str().map(str::to_owned),
+        from_name: event.payload["from_name"].as_str().map(str::to_owned),
+        depth: event.payload["depth"]
+            .as_u64()
+            .and_then(|d| u32::try_from(d).ok())
+            .unwrap_or(0),
+        how,
+        todo: None,
+        mode: None,
+        sandbox: None,
+    }
+}
+
 /// Non-retained queued and redirected inbox messages in queue order, used to
 /// repopulate daemon memory after a restart.
 pub(crate) fn pending_inbox_messages(
@@ -141,29 +167,7 @@ pub(crate) fn pending_inbox_messages(
                 .copied()
                 .or_else(|| event.payload["order_seq"].as_i64())
                 .unwrap_or(event.seq);
-            let msg = crate::agent::InboxMessage {
-                seq: event.seq,
-                text: event.payload["text"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                images: serde_json::from_value(event.payload["images"].clone()).unwrap_or_default(),
-                origin: event
-                    .payload
-                    .get("origin")
-                    .cloned()
-                    .filter(|v| !v.is_null()),
-                from: event.payload["from"].as_str().map(str::to_owned),
-                from_name: event.payload["from_name"].as_str().map(str::to_owned),
-                depth: event.payload["depth"]
-                    .as_u64()
-                    .and_then(|d| u32::try_from(d).ok())
-                    .unwrap_or(0),
-                how,
-                todo: None,
-                mode: None,
-                sandbox: None,
-            };
+            let msg = inbox_from_event(&event, how);
             Some((order_seq, msg))
         })
         .collect::<Vec<_>>();

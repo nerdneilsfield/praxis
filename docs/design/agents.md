@@ -40,7 +40,7 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 
 `--foreground` 模式下没有 Daemon 跨会话调度，子会话向父会话发送的 `steer` 与 `queue` 仅写入父会话历史（`turn_id = "inbox"`，带 `from`），留待用户查看而不中断当前父回合，`redirect` 返回 `invalid`。
 
-消息的 `from`、`from_name` 与 `depth` 由 Daemon 根据调用方凭据自动填充，模型不能自行声明。历史中的 `user_message` 保存原始文本；送入模型输入时，带发送方的消息自动包装为 `<praxis-message from="ID 名字" depth="N">…</praxis-message>`（提问另带 `kind` 与 `question_id` 属性），并对属性双引号、`<` 及 `&` 做转义以防止消息体伪造来源。
+Daemon 根据调用方凭据填写 `from`、`from_name` 和 `depth`。历史中的 `user_message` 保留原文。原生模型和 ACP 收到的跨会话输入带有 `<praxis-message source="agent" from="ID 名字" depth="N">…</praxis-message>`，提问另带 `kind` 和 `question_id`。属性中的双引号、`<` 和 `&` 以及正文里的 `<` 和 `&` 会转义。定时任务、后台任务、订阅通知、自动继续和远程 Agent 分别标为 `schedule`、`job`、`watch`、`auto` 和 `remote-agent`。用户输入保留原文。
 
 ## 权限、工作区与继承
 
@@ -136,7 +136,7 @@ await praxis.self.unwatch(wid)  # 只取消该订阅，不停止原作业
 
 Python 库以 `praxis.session(ref)` 构造 `Session` 句柄（`Agent` 继承自 `Session` 并只多出 `wait()` 方法）；用户侧可通过 `/watches`、`praxis session <ID> watches`、`unwatch <WATCH_ID>` 管理回调。
 
-子会话的初始任务提示视为它自己的回合输入，不加 `from` 也不包 `<praxis-message>` 信封；另一会话唤醒开启的回合则在 `turn_started` 记录 `from` 与 `from_name`，TUI 状态行随之显示 `由 <来源> 唤醒`。无 Daemon 托管的 `--foreground` 进程只覆盖当前进程内直接派生的子会话（允许向 `parent` 发 `steer`/`queue` 写入收件箱，`redirect`、`watch`、`unwatch`、`watches`、`control`、`ask`、`reply` 与 `group.*` 均返回 `invalid`，不执行深度与无人值守计数）。
+子会话首次收到的委派任务也标明父会话来源。Daemon 在 `turn_started` 记录 `from` 与 `from_name`，TUI 状态行随之显示 `由 <来源> 唤醒`。无 Daemon 托管的 `--foreground` 进程只覆盖当前进程内直接派生的子会话（允许向 `parent` 发 `steer`/`queue` 写入收件箱，`redirect`、`watch`、`unwatch`、`watches`、`control`、`ask`、`reply` 与 `group.*` 均返回 `invalid`，不执行深度与无人值守计数）。
 
 ## 不做的事
 

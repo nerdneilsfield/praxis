@@ -217,7 +217,7 @@ for raw in sys.stdin:
         text = prompt_text(params)
         turn_count += 1
 
-        if text.startswith("WAIT_STEER"):
+        if text.startswith("WAIT_STEER") or text.endswith(">WAIT_STEER</praxis-message>"):
             # The original request cannot finish until another prompt reaches this process.
             incoming = json.loads(sys.stdin.readline())
             assert incoming["method"] == "session/prompt"
@@ -311,7 +311,7 @@ for raw in sys.stdin:
             notify(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "about to crash"}})
             sys.exit(2)
 
-        if text == "ACTIVE_BEYOND_IDLE":
+        if text == "ACTIVE_BEYOND_IDLE" or text.endswith(">ACTIVE_BEYOND_IDLE</praxis-message>"):
             for _ in range(8):
                 notify(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "progress"}})
                 time.sleep(0.08)

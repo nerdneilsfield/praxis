@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { messageSender } from "./chatMarkdown";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -268,6 +269,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const removeDraftComment = useAppStore((s) => s.removeDraftComment);
   const consumeSubmittedDraft = useAppStore((s) => s.consumeSubmittedDraft);
   const queued = live.pending.filter((item) => !item.retained);
+  const ordered = queued.filter(item => item.kind === "queue");
+  const queuePositions = new Map(ordered.map((item, index) => [item.seq, index]));
   const retained = live.pending.filter((item) => item.retained);
   const setBtwOpen = useAppStore((s) => s.setBtwOpen);
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile);
@@ -331,6 +334,7 @@ export const Composer: React.FC<ComposerProps> = ({
     text: string;
     signature: string;
     replaces?: number;
+    turnId?: string | null;
   } | null>(null);
   const [queueEditConflict, setQueueEditConflict] = useState<{
     seq: number;
@@ -1228,7 +1232,7 @@ export const Composer: React.FC<ComposerProps> = ({
     const rawText = submittedText.trim();
     const remotePrompt = acpCommands ? acpCommandPrompt(submittedText, acpCommands) : null;
     const acpSteer = isAcp && live.busy && mode === "auto" && remotePrompt === null
-      ? parseAcpSteer(rawText, queued)
+      ? parseAcpSteer(rawText, live.pending)
       : null;
     if (acpSteer && !acpSteer.text) {
       pushToast("warn", acpSteer.replaces === undefined
@@ -1687,33 +1691,71 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   };
 
-  const promoteQueueItem = async (item: InboxEntry, mode: "steer" | "redirect") => {
+  const routeItem = async (item: InboxEntry, mode: "steer" | "queue") => {
     try {
-      await sendComposerMessage(mode === "steer" ? "inbox/steer" : "inbox/redirect", {
-        session_id: sessionId,
-        text: item.text,
-        turn_id: live.turnId,
-        replaces: item.seq,
-      });
+      const params = { session_id: sessionId, text: item.text, replaces: item.seq };
+      if (mode === "queue") {
+        const result = await sendComposerMessage("inbox/queue", { ...params, workspace });
+        pushToast("ok", result.turn_id ? `已开始处理 #${item.seq}` : `已将 #${item.seq} 排队`);
+      } else {
+        const result = await sendComposerMessage("inbox/steer", { ...params, turn_id: live.turnId });
+        if (result.retained) pushToast("info", "回合已停止接收补充，消息已保留");
+        else pushToast("ok", `已将 #${item.seq} 转为下一步补充`);
+      }
       void conn.sync.refreshPending(sessionId).catch(() => pushToast("warn", "收件箱刷新失败"));
-      pushToast("ok", mode === "steer" ? `已将 #${item.seq} 提升为引导` : `已将 #${item.seq} 提升为改道`);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     }
   };
+
+  const deliveryActions = (item: InboxEntry) => {
+    if (item.from && !item.can_route) return null;
+    const style = "inline-flex min-h-7 items-center rounded px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] sm:min-h-6 sm:px-1";
+    return <>
+      {live.busy && !queueOnly && (item.retained || item.kind !== "steer" || item.target_turn !== live.turnId) && (
+        <button type="button" className={style} style={{ color: "var(--warn)" }} title="Steer · 补充到当前回合，不中断工具" onClick={() => void routeItem(item, "steer")}>
+          下一步补充
+        </button>
+      )}
+      {(item.retained || item.kind === "steer" || item.kind === "inject") && (
+        <button type="button" className={style} style={{ color: "var(--accent)" }} onClick={() => void routeItem(item, "queue")}>
+          {live.busy || live.paused ? "转为排队" : "开始处理"}
+        </button>
+      )}
+      {live.busy && !queueOnly && (item.retained || item.kind !== "redirect") && (
+        <button type="button" className={style} style={{ color: "var(--accent)" }} title="确认后停止当前回合并执行此消息"
+          onClick={() => setRedirectConfirm({ text: item.text, signature: "", replaces: item.seq, turnId: live.turnId })}>
+          打断并改做
+        </button>
+      )}
+    </>;
+  };
+
+  const inboxText = (item: InboxEntry, retained: boolean) => (
+    <>
+      <span className="max-w-[38%] shrink-0 truncate font-medium" title={item.from ?? undefined} style={{ color: item.from ? "var(--signal)" : "var(--text-muted)" }}>
+        {messageSender(item.from, item.from_name) ?? "你"}
+      </span>
+      <button type="button" disabled={!!item.from}
+        className={`min-w-0 flex-1 text-left enabled:hover:underline ${retained ? "whitespace-pre-wrap break-words" : "truncate"}`}
+        title={item.from ? item.text : "点击载入输入框编辑"} onClick={() => startEditQueueItem(item)}>
+        {item.text}
+      </button>
+    </>
+  );
 
   const promoteQueueItemToBtw = (item: InboxEntry) => {
     const copy = !!item.from || !!item.images?.length;
     onStartBtw(item.text, copy ? undefined : () => void dismissQueueItem(item.seq));
   };
 
-  const confirmQueueRedirect = async (text: string, replaces: number) => {
+  const confirmQueueRedirect = async (text: string, replaces: number, turnId?: string | null) => {
     setComposerSubmitting(sessionId, true);
     try {
       await sendComposerMessage("inbox/redirect", {
         session_id: sessionId,
         text,
-        turn_id: live.turnId,
+        turn_id: turnId,
         replaces,
       });
       void conn.sync.refreshPending(sessionId).catch(() => pushToast("warn", "收件箱刷新失败"));
@@ -1791,7 +1833,7 @@ export const Composer: React.FC<ComposerProps> = ({
     setDragSeq(null);
     setDropTarget(null);
     if (dragged === null || dragged === targetSeq) return;
-    const list = queued;
+    const list = ordered;
     const fromIdx = list.findIndex((x) => x.seq === dragged);
     const targetIdx = list.findIndex((x) => x.seq === targetSeq);
     if (fromIdx < 0 || targetIdx < 0) return;
@@ -2081,14 +2123,15 @@ export const Composer: React.FC<ComposerProps> = ({
             </summary>
             <div className="max-h-[min(9rem,18dvh)] space-y-1 overflow-y-auto overscroll-contain">
               {retained.map((item) => (
-                <div key={item.seq} className="flex items-start gap-2 rounded px-2 py-1" style={{ background: "var(--bg-elevated)" }}>
-                  <span className="mono shrink-0" style={{ color: "var(--text-muted)" }}>#{item.seq}</span>
-                  <button type="button" className="min-w-0 flex-1 whitespace-pre-wrap break-words text-left hover:underline" title="载入输入框编辑" onClick={() => startEditQueueItem(item)}>
-                    {item.text}
-                  </button>
-                  <button type="button" className="shrink-0" style={{ color: "var(--accent)" }} onClick={() => void dismissQueueItem(item.seq)}>
-                    移除
-                  </button>
+                <div key={item.seq} className="flex flex-col gap-1 rounded px-2 py-1 sm:flex-row sm:items-center" style={{ background: "var(--bg-elevated)" }}>
+                  <div className="flex min-w-0 flex-1 items-start gap-2">
+                    <span className="mono shrink-0" style={{ color: "var(--text-muted)" }}>#{item.seq}</span>
+                    {inboxText(item, true)}
+                  </div>
+                  <div className="flex flex-wrap items-center justify-end gap-1">
+                    {deliveryActions(item)}
+                    <button type="button" style={{ color: "var(--text-muted)" }} onClick={() => void dismissQueueItem(item.seq)}>移除</button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -2129,21 +2172,23 @@ export const Composer: React.FC<ComposerProps> = ({
               </button>
             </div>
             <div className="max-h-[min(9rem,18dvh)] space-y-1 overflow-y-auto overscroll-contain empty:hidden mb-2 md:mb-1">
-              {showQueueItems && queued.map((item, idx) => {
+              {showQueueItems && queued.map((item) => {
+                const idx = queuePositions.get(item.seq) ?? -1;
+                const movable = idx >= 0 && (!item.from || item.can_route);
                 const isDragging = dragSeq === item.seq;
                 const dropBefore = dropTarget?.seq === item.seq && dropTarget.pos === "before";
                 const dropAfter = dropTarget?.seq === item.seq && dropTarget.pos === "after";
                 return (
                   <div
                     key={item.seq}
-                    draggable={!isCoarse}
+                    draggable={movable && !isCoarse}
                     onDragStart={(e) => {
                       setDragSeq(item.seq);
                       e.dataTransfer.effectAllowed = "move";
                       e.dataTransfer.setData("application/x-praxis-queue-seq", String(item.seq));
                     }}
                     onDragOver={(e) => {
-                      if (dragSeq === null) return;
+                      if (dragSeq === null || idx < 0) return;
                       e.preventDefault();
                       e.stopPropagation();
                       const rect = e.currentTarget.getBoundingClientRect();
@@ -2156,7 +2201,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       setDropTarget((cur) => (cur?.seq === item.seq ? null : cur));
                     }}
                     onDrop={(e) => {
-                      if (dragSeq === null) return;
+                      if (dragSeq === null || idx < 0) return;
                       e.preventDefault();
                       e.stopPropagation();
                       const rect = e.currentTarget.getBoundingClientRect();
@@ -2179,13 +2224,13 @@ export const Composer: React.FC<ComposerProps> = ({
                     }}
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                      <span
+                      {movable && <span
                         className="shrink-0 cursor-grab opacity-50 hover:opacity-100 [@media(pointer:coarse)]:hidden"
                         style={{ color: "var(--text-muted)" }}
                         title="拖拽排序"
                       >
                         <GripVertical size={12} />
-                      </span>
+                      </span>}
                       <span className="mono tabular shrink-0" style={{ color: "var(--text-muted)" }}>
                         #{item.seq}
                       </span>
@@ -2198,54 +2243,22 @@ export const Composer: React.FC<ComposerProps> = ({
                       >
                         {item.kind}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => startEditQueueItem(item)}
-                        className="min-w-0 flex-1 truncate text-left hover:underline"
-                        title="点击载入输入框编辑"
-                      >
-                        {item.text}
-                      </button>
+                      {inboxText(item, false)}
                     </div>
                     <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 sm:justify-start sm:gap-0.5">
+                      {deliveryActions(item)}
                       {!queueOnly && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => void promoteQueueItem(item, "steer")}
-                            className="inline-flex min-h-7 items-center rounded px-2 py-0.5 text-[10px] font-medium hover:bg-[var(--bg-hover)] sm:min-h-0 sm:px-1"
-                            style={{ color: "var(--warn)" }}
-                            title="下一步补充：注入当前回合下一步，不中断工具"
-                          >
-                            下一步补充
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setRedirectConfirm({
-                                text: item.text,
-                                signature: "",
-                                replaces: item.seq,
-                              })
-                            }
-                            className="inline-flex min-h-7 items-center rounded px-2 py-0.5 text-[10px] font-medium hover:bg-[var(--bg-hover)] sm:min-h-0 sm:px-1"
-                            style={{ color: "var(--accent)" }}
-                            title="打断并改做：确认后停止当前回合并执行此消息"
-                          >
-                            打断并改做
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void promoteQueueItemToBtw(item)}
-                            className="inline-flex min-h-7 items-center rounded px-2 py-0.5 text-[10px] font-medium hover:bg-[var(--bg-hover)] sm:min-h-0 sm:px-1"
-                            style={{ color: "var(--signal)" }}
-                            title={item.from || item.images?.length ? "复制文字到旁白，保留原消息" : "旁白回答成功后从队列移除"}
-                          >
-                            {item.from || item.images?.length ? "复制文字到旁白" : "旁白"}
-                          </button>
-                        </>
+                        <button
+                          type="button"
+                          onClick={() => void promoteQueueItemToBtw(item)}
+                          className="inline-flex min-h-7 items-center rounded px-2 py-0.5 text-[10px] font-medium hover:bg-[var(--bg-hover)] sm:min-h-0 sm:px-1"
+                          style={{ color: "var(--signal)" }}
+                          title={item.from || item.images?.length ? "复制文字到旁白，保留原消息" : "旁白回答成功后从队列移除"}
+                        >
+                          {item.from || item.images?.length ? "复制文字到旁白" : "旁白"}
+                        </button>
                       )}
-                      <button
+                      {!item.from && <button
                         type="button"
                         onClick={() => startEditQueueItem(item)}
                         className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"
@@ -2253,24 +2266,24 @@ export const Composer: React.FC<ComposerProps> = ({
                         title="编辑"
                       >
                         <Pencil size={11} />
-                      </button>
-                      {idx > 0 && (
+                      </button>}
+                      {movable && idx > 0 && (
                         <button
                           type="button"
-                          onClick={() => void moveQueueItem(item.seq, queued[idx - 1].seq)}
+                          onClick={() => void moveQueueItem(item.seq, ordered[idx - 1].seq)}
                           className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"
                           title="上移"
                         >
                           <ArrowUp size={12} />
                         </button>
                       )}
-                      {idx < queued.length - 1 && (
+                      {movable && idx < ordered.length - 1 && (
                         <button
                           type="button"
                           onClick={() =>
                             void moveQueueItem(
                               item.seq,
-                              idx + 2 < queued.length ? queued[idx + 2].seq : null,
+                              ordered[idx + 2]?.seq ?? null,
                             )
                           }
                           className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"
@@ -2595,7 +2608,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     const pendingRedirect = redirectConfirm;
                     if (pendingRedirect.replaces !== undefined) {
                       setRedirectConfirm(null);
-                      void confirmQueueRedirect(pendingRedirect.text, pendingRedirect.replaces);
+                      void confirmQueueRedirect(pendingRedirect.text, pendingRedirect.replaces, pendingRedirect.turnId);
                       return;
                     }
                     const current = useAppStore.getState().drafts[sessionId] ?? EMPTY_DRAFT;

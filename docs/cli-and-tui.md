@@ -264,6 +264,8 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 ACP 会话可以补全外部 Agent 声明的命令。与内置命令重名时，输入 `/acp /help` 将 `/help` 原样交给外部 Agent。`/fork` 需要外部 Agent 支持从当前进度分叉，不能指定历史位置。
 
+在 `/queue` 中，`Agent · 名称` 表示其他会话发来的消息。选中尚未交付的普通 Agent 消息或已保留的汇报，按 `s` 补充到当前回合，按 `r` 打断并改做，按 `R` 将保留项重新排队。空闲且队列未暂停时，重新排队会直接开始处理。用 `K` 和 `J` 移动排队项。也可输入 `/steer #12`、`/redirect #12` 或 `/requeue 12`，其中 `12` 是收件箱序号。Agent 正文只读，定时任务、跨实例投递和等待答复的提问不能改投。
+
 会话有活动回合运行时，除 `/steer`、`/redirect`、`/interrupt`、`/cancel`、`/queue`、`/requeue`、`/dequeue`、`/drop`（`/delete`）、`/copy`、`/diff`、`/expand`、`/open`、`/preview`、`/edit`、`/files`、`/image`、`/images`、`/sidebar`、`/help`、`/palette`、`/doctor`、`/status`、`/version`、`/new`、`/close`、`/board`、`/sessions`（`/resume`）、`/archive`、`/unarchive`、`/agent`、`/name`、`/watches`、`/jobs`、`/artifacts`、`/worktree`、`/recap`、`/timeline`、`/source`、`/sources`、`/outline`、`/find`、`/search`、`/jump`、`/rewind`、`/handoff`、`/todo`、`/plan`（无参切换模式；`plan` 模式下 `/plan <任务>` 排队发送）、`/permissions`（`/permission`）、`/schedule`、`/btw`、`/auto`、`/overnight`、`/grill`、`/auth status`、`/quit`（`/exit`）以及不带修改参数的查询命令（`/effort`、`/goal`、`/context`、`/context history`、`/usage`、`/config`、`/skills`、`/mcp`）外，其余会改变会话或认证状态的命令（`/model`、`/effort <level>`、`/goal <text>|clear`、`/fold`、`/unfold`、`/pin`、`/unpin`、`/reload`、`/compact`、`/refine`、`/distill`、`!sh`、`!py`、`/revert`、`/fork`、`/login`、`/logout`、`/auth use`、`/models`、`/trust`）会被拒绝并提示 `等待当前回合结束`，保留草稿待回合空闲后再执行。
 
 | 类别 | 命令 |

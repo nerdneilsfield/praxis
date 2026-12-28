@@ -1143,6 +1143,11 @@ export interface InboxEntry {
   text: string;
   target_turn?: string | null;
   from?: string | null;
+  from_name?: string | null;
+  /**
+   * The user may change delivery of this agent message without editing its content.
+   */
+  can_route?: boolean;
   images?: ImageRef[];
 }
 /**

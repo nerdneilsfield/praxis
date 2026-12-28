@@ -66,17 +66,22 @@ pub fn turn_units(items: &[PromptItem]) -> Vec<PromptUnit> {
     units
 }
 
-pub fn pinned_item(seq: i64, text: &str) -> PromptItem {
-    PromptItem::event(
-        json!({
-            "role": "user",
-            "content": format!(
-                "Pinned user message (seq {seq}), summarized above but still in force:\n{text}"
-            ),
-        }),
-        seq,
-        "context-pin".into(),
-    )
+pub fn pinned_item(seq: i64, message: &Value) -> PromptItem {
+    let text = message["content"].as_str().unwrap_or_default();
+    let mut value = json!({"role":"user"});
+    if message["from"].is_string() {
+        value["content"] = json!(format!("Pinned message (seq {seq})\n{text}"));
+        for key in ["from", "from_name", "depth", "kind", "question_id"] {
+            if let Some(field) = message.get(key) {
+                value[key] = field.clone();
+            }
+        }
+    } else {
+        value["content"] = json!(format!(
+            "Pinned user message (seq {seq}), summarized above but still in force:\n{text}"
+        ));
+    }
+    PromptItem::event(value, seq, "context-pin".into())
 }
 
 pub fn recent_instruction(seq: i64, text: String) -> PromptItem {

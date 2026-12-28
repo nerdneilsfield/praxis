@@ -819,36 +819,28 @@ export async function executeSlashOrBang(
     case "/reload":
       await applyControl({ reload: {} });
       return true;
-    case "/steer": {
-      const hasImages = Boolean(ctx.images && ctx.images.length > 0);
-      if (!arg && !hasImages) return true;
-      const m = /^#(\d+)(?:\s+([\s\S]+))?$/.exec(arg);
-      await rpc.call("inbox/steer", {
-        session_id: ctx.sessionId,
-        replaces: m ? Number(m[1]) : undefined,
-        text: m ? (m[2]?.trim() || "") : arg,
-        turn_id: ctx.turnId,
-        images: hasImages ? ctx.images : undefined,
-        client_msg_id: newClientMsgId(),
-      });
-      if (hasImages) ctx.onConsumeImages?.();
-      store.pushToast("ok", "已提交补充指令 (steer)");
-      return true;
-    }
+    case "/steer":
     case "/redirect": {
-      const hasImages = Boolean(ctx.images && ctx.images.length > 0);
+      const hasImages = Boolean(ctx.images?.length);
       if (!arg && !hasImages) return true;
       const m = /^#(\d+)(?:\s+([\s\S]+))?$/.exec(arg);
-      await rpc.call("inbox/redirect", {
-        session_id: ctx.sessionId,
-        replaces: m ? Number(m[1]) : undefined,
-        text: m ? (m[2]?.trim() || "") : arg,
+      const replaces = m ? Number(m[1]) : undefined;
+      const text = m ? m[2]?.trim() || store.sessions[ctx.sessionId]?.pending.find(item => item.seq === replaces)?.text : arg;
+      if (text === undefined) {
+        store.pushToast("warn", `找不到待交付消息 #${replaces}`);
+        ctx.onKeepDraft?.();
+        return true;
+      }
+      const steering = cmd === "/steer";
+      const result = await rpc.call(steering ? "inbox/steer" : "inbox/redirect", {
+        session_id: ctx.sessionId, replaces, text,
         turn_id: ctx.turnId,
         images: hasImages ? ctx.images : undefined,
         client_msg_id: newClientMsgId(),
       });
       if (hasImages) ctx.onConsumeImages?.();
-      store.pushToast("ok", "已提交改向指令 (redirect)");
+      if ("retained" in result && result.retained) store.pushToast("info", "回合已停止接收补充，消息已保留");
+      else store.pushToast("ok", steering ? "已提交补充指令 (steer)" : "已提交改向指令 (redirect)");
       return true;
     }
     case "/cancel":

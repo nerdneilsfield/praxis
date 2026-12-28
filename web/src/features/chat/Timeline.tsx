@@ -46,7 +46,7 @@ import {
   useSuspendNativeBrowser,
   type TimelineDetailConfig,
 } from "../../stores/app";
-import { downloadChat, extractAssistantFromModelOutput, parseUserAttachments, readChatMessages, type ChatMessage } from "./chatMarkdown";
+import { downloadChat, messageSender, extractAssistantFromModelOutput, parseUserAttachments, readChatMessages, type ChatMessage } from "./chatMarkdown";
 import { InteractiveReply, RichMarkdown, hasChatMath } from "../../components/RichMarkdown";
 import { DiffViewer } from "../../components/DiffViewer";
 import { HankoMark } from "../../components/HankoMark";
@@ -292,6 +292,8 @@ type TimelineItem =
       text: string;
       images: Array<{ sha256: string; name?: string }>;
       origin?: string;
+      sender?: string;
+      from?: string;
       at?: string;
     }
   | { kind: "assistant"; seq: number; turnId: string; text: string; media?: AssistantMedia[]; reasoning?: string; at?: string }
@@ -415,7 +417,7 @@ function getItemSearchText(item: TimelineItem): string {
     case "day":
       return "";
     case "user":
-      return item.origin ? `${item.origin}\n${item.text}` : item.text;
+      return [item.sender, item.from, item.origin, item.text].filter(Boolean).join("\n");
     case "assistant":
       return item.reasoning ? `${item.text}\n${item.reasoning}` : item.text;
     case "exec":
@@ -570,6 +572,8 @@ export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailCo
           text,
           images: imgs,
           origin,
+          sender: messageSender(p.from, p.from_name),
+          from: typeof p.from === "string" ? p.from : undefined,
           at: ev.at,
         });
         break;
@@ -1760,8 +1764,8 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
         >
           <div className="praxis-answer-header mb-1 flex items-center justify-between gap-2 text-xs">
             <div className="flex min-w-0 flex-1 items-center gap-2">
-              <span className="truncate font-semibold">
-                你{item.origin ? ` · ${item.origin}` : ""}
+              <span className="truncate font-semibold" title={item.from} style={item.sender ? { color: "var(--signal)" } : undefined}>
+                {item.sender ?? (item.origin ? `你 · ${item.origin}` : "你")}
               </span>
               {shortTime && (
                 <time
@@ -2915,8 +2919,8 @@ export const Timeline: React.FC<TimelineProps> = ({
         turnNumber: out.length + 1,
         itemIndex: i,
         seq: it.seq,
-        snippet,
-        searchText: it.text,
+        snippet: it.sender ? `${it.sender} · ${snippet}` : snippet,
+        searchText: getItemSearchText(it),
         at: it.at,
       });
     }

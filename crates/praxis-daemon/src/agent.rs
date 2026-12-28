@@ -1626,8 +1626,8 @@ impl Session {
         self.context_report()
     }
 
-    /// The pinned user messages in seq order, with their text.
-    fn pinned(&self) -> Result<Vec<(i64, String)>> {
+    /// Keep sender metadata for projection after compaction.
+    fn pinned(&self) -> Result<Vec<(i64, Value)>> {
         let mut statement = self.history.db.prepare(
             "SELECT kind, json_extract(payload,'$.source_seq') FROM events
              WHERE session_id=?1 AND kind IN ('message_pinned','message_unpinned') ORDER BY seq",
@@ -1645,12 +1645,12 @@ impl Session {
         }
         seqs.into_iter()
             .map(|seq| {
-                let text = self.history.db.query_row(
-                    "SELECT json_extract(payload,'$.content') FROM events WHERE session_id=?1 AND seq=?2",
+                let raw: String = self.history.db.query_row(
+                    "SELECT payload FROM events WHERE session_id=?1 AND seq=?2",
                     rusqlite::params![self.id(), seq],
                     |row| row.get(0),
                 )?;
-                Ok((seq, text))
+                Ok((seq, serde_json::from_str(&raw)?))
             })
             .collect()
     }
@@ -1801,7 +1801,7 @@ impl Session {
         let pinned: Vec<Value> = self
             .pinned()?
             .into_iter()
-            .map(|(seq, text)| json!({"seq": seq, "text": text}))
+            .map(|(seq, message)| json!({"seq": seq, "text": message["content"]}))
             .collect();
         let mut obj = serde_json::Map::new();
         obj.insert("session_id".into(), json!(self.id()));
@@ -2192,7 +2192,7 @@ impl Session {
         let mut pinned_items: Vec<PromptItem> = pinned
             .iter()
             .filter(|(seq, _)| *seq < tail_start_seq)
-            .map(|(seq, text)| pinned_item(*seq, text))
+            .map(|(seq, message)| pinned_item(*seq, message))
             .collect();
         let mut compacted = context_budget::compacted_summary(
             &items,
@@ -4145,12 +4145,12 @@ impl Session {
                     .as_i64()
                     .ok_or("context_compact has no to_seq")?,
             ));
-            for (seq, text) in self
+            for (seq, message) in self
                 .pinned()?
                 .into_iter()
                 .filter(|(seq, _)| *seq < replay_from)
             {
-                input.push(pinned_item(seq, &text));
+                input.push(pinned_item(seq, &message));
             }
             if let Some(seqs) = event.payload["retained_user_seqs"].as_array() {
                 use rusqlite::OptionalExtension;
@@ -4597,9 +4597,10 @@ impl LocalAgents {
         });
         let parent_span = tracing::Span::current();
         let prompt = prompt.to_owned();
+        let sender = delegation.parent_session.clone();
         thread::spawn(move || {
             let _enter = parent_span.enter();
-            drive_local(session, prompt, None, inbox, slot);
+            drive_local(session, prompt, Some(sender), inbox, slot);
             running.store(false, Ordering::Release);
         });
         Ok(json!({"session_id": id}))
@@ -5746,6 +5747,41 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn compacted_pin_keeps_the_sending_agent() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut session = session(root.path());
+        let message = json!({"role":"user", "content":"status", "from":"peer", "from_name":"Builder", "depth":2});
+        session.history.event_in("t1", "user_message", &message)?;
+        let seq = session.history.last_seq();
+        session.history.pin_user_message(seq, true)?;
+        session.record_compact(
+            "t2",
+            &context_budget::CompactedSummary {
+                summary: "summary".into(),
+                source_from_seq: seq,
+                source_to_seq: seq,
+                tail_start_seq: seq + 1,
+                estimated_before: 100,
+                estimated_after: 40,
+            },
+            json!({}),
+            false,
+        )?;
+        let input = session.restore()?;
+        let pin = input
+            .iter()
+            .find(|item| item.turn == "context-pin")
+            .unwrap();
+        let text = crate::provider::prompt_text(&pin.value);
+        assert!(
+            text.starts_with(r#"<praxis-message source="agent" from="peer Builder" depth="2">"#),
+            "{text}"
+        );
+        assert!(text.ends_with("status</praxis-message>"));
+        Ok(())
     }
 
     #[test]

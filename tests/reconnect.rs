@@ -1595,9 +1595,16 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
     assert_eq!(request["input"].as_array().map(Vec::len), Some(1));
-    assert_eq!(
-        without_meter(request["input"][0]["content"].as_str().unwrap()),
-        "inspect from a child"
+    let delegated = without_meter(request["input"][0]["content"].as_str().unwrap());
+    assert!(
+        delegated.starts_with(&format!(
+            r#"<praxis-message source="agent" from="{session}"#
+        )),
+        "{delegated}"
+    );
+    assert!(
+        delegated.ends_with(r#"depth="1">inspect from a child</praxis-message>"#),
+        "{delegated}"
     );
     assert_meter_status(&request);
     gateway.respond(function_call(
@@ -1709,9 +1716,16 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
          praxis host agent wait \"$id\"",
     ))?;
     let request = gateway.request(Duration::from_secs(10))?;
-    assert_eq!(
-        without_meter(request["input"][0]["content"].as_str().unwrap()),
-        "wait in the child"
+    let delegated = without_meter(request["input"][0]["content"].as_str().unwrap());
+    assert!(
+        delegated.starts_with(&format!(
+            r#"<praxis-message source="agent" from="{second_session}"#
+        )),
+        "{delegated}"
+    );
+    assert!(
+        delegated.ends_with(r#"depth="1">wait in the child</praxis-message>"#),
+        "{delegated}"
     );
     assert_meter_status(&request);
 
@@ -1764,9 +1778,16 @@ fn agent_delegate_inherits_the_execute_deadline_without_listing_the_child() -> R
         "sleep 1; id=$(praxis host agent spawn 'sleep in the child' | python3 -c \"import json,sys; print(json.load(sys.stdin)['session_id'])\"); praxis host agent wait \"$id\"",
     ))?;
     let child_request = gateway.request(Duration::from_secs(10))?;
-    assert_eq!(
-        without_meter(child_request["input"][0]["content"].as_str().unwrap()),
-        "sleep in the child"
+    let delegated = without_meter(child_request["input"][0]["content"].as_str().unwrap());
+    assert!(
+        delegated.starts_with(&format!(
+            r#"<praxis-message source="agent" from="{session}"#
+        )),
+        "{delegated}"
+    );
+    assert!(
+        delegated.ends_with(r#"depth="1">sleep in the child</praxis-message>"#),
+        "{delegated}"
     );
     assert_meter_status(&child_request);
     gateway.respond(function_call("echo $$ > child.pid; exec sleep 30"))?;

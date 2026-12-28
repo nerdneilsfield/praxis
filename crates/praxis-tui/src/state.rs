@@ -132,7 +132,8 @@ pub enum InboxKind {
 pub struct InboxItem {
     pub seq: i64,
     pub order_seq: i64,
-    pub sender_managed: bool,
+    pub can_route: bool,
+    pub injected: bool,
     pub kind: InboxKind,
     pub text: String,
     pub images: Vec<ImageRef>,
@@ -147,6 +148,10 @@ pub struct InboxItem {
 }
 
 impl InboxItem {
+    pub fn routable(&self) -> bool {
+        self.is_editable() || (!self.delivered && self.can_route)
+    }
+
     pub fn is_editable(&self) -> bool {
         !self.delivered && self.from.is_none() && self.kind != InboxKind::Redirect
     }
@@ -1921,7 +1926,9 @@ impl Tab {
                         .next()
                         .map(|line| line.chars().take(40).collect());
                 }
-                self.editor.remember(text);
+                if !payload["from"].is_string() {
+                    self.editor.remember(text);
+                }
                 let images: Vec<ImageRef> = payload
                     .get("images")
                     .and_then(|images| serde_json::from_value(images.clone()).ok())
@@ -1943,6 +1950,7 @@ impl Tab {
                         text: text.to_owned(),
                         seq: Some(event.seq),
                         at: event.at.clone(),
+                        sender: sender_label(payload),
                         origin: origin(payload),
                         images,
                     },
@@ -2795,12 +2803,13 @@ impl Tab {
                 }
                 self.inbox.push(InboxItem {
                     seq: event.seq,
-                    sender_managed: payload["sender_managed"] == true,
+                    can_route: praxis_protocol::values::can_route_agent_message(payload),
+                    injected: payload["how"] == "inject",
                     order_seq: payload["order_seq"].as_i64().unwrap_or(event.seq),
                     kind,
                     text: payload["text"].as_str().unwrap_or_default().to_owned(),
                     images: serde_json::from_value(payload["images"].clone()).unwrap_or_default(),
-                    origin: origin(payload),
+                    origin: sender_label(payload).or_else(|| origin(payload)),
                     from: payload["from"].as_str().map(str::to_owned),
                     turn: payload["target_turn"].as_str().map(str::to_owned),
                     delivered: false,
@@ -2954,6 +2963,7 @@ impl Tab {
 
     pub fn inbox_state(&self, item: &InboxItem) -> &'static str {
         match item.kind {
+            InboxKind::Queue if item.injected && !item.paused => "待注入",
             InboxKind::Queue if self.queue_paused && !item.paused => "整队暂停",
             InboxKind::Queue if item.paused => "已暂停",
             InboxKind::Queue => "排队",
@@ -4113,7 +4123,7 @@ impl Tab {
         let items = self
             .pending_inbox()
             .into_iter()
-            .filter(|m| m.kind == InboxKind::Queue)
+            .filter(|m| m.kind == InboxKind::Queue && !m.injected)
             .collect::<Vec<_>>();
         let selected = match self.popups.last() {
             Some(Popup::Inbox(view)) => view.selected_seq,
@@ -4125,7 +4135,7 @@ impl Tab {
         };
         let Some(i) = items
             .iter()
-            .position(|m| Some(m.seq) == selected && m.is_editable())
+            .position(|m| Some(m.seq) == selected && m.routable())
         else {
             return vec![];
         };
@@ -4301,8 +4311,8 @@ impl Tab {
                 }]
             }
             KeyCode::Char('s') => {
-                if !item.is_editable() {
-                    self.hint = Some("跨会话/定时消息不支持直接转补充".into());
+                if !item.routable() || (item.can_route && self.queue_only()) {
+                    self.hint = Some("当前消息或后端不支持转补充".into());
                     return Vec::new();
                 }
                 let seq = item.seq;
@@ -4329,8 +4339,8 @@ impl Tab {
                 }
             }
             KeyCode::Char('r') => {
-                if !item.is_editable() {
-                    self.hint = Some("跨会话/定时消息不支持直接改向".into());
+                if !item.routable() {
+                    self.hint = Some("当前消息不支持直接改向".into());
                     return Vec::new();
                 }
                 let seq = item.seq;
@@ -4357,8 +4367,10 @@ impl Tab {
                 }
             }
             KeyCode::Char('R') => {
-                if !item.is_editable() || !item.paused {
-                    self.hint = Some("只有已暂停的用户排队消息可恢复".into());
+                if !item.routable()
+                    || (!item.paused && item.kind == InboxKind::Queue && !item.injected)
+                {
+                    self.hint = Some("当前消息不能重新排队".into());
                     return Vec::new();
                 }
                 let seq = item.seq;
@@ -6012,6 +6024,9 @@ impl Tab {
                     .iter()
                     .find(|item| item.seq == seq && !item.delivered)
                     .ok_or_else(|| format!("没有待交付消息 #{seq}"))?;
+                if item.can_route && text.is_none() {
+                    return self.queue(item.text.clone(), Some(seq), Vec::new());
+                }
                 if !item.is_editable() {
                     return Err("跨会话/定时消息不支持直接修改或重新排队".into());
                 }
@@ -6609,8 +6624,8 @@ impl Tab {
                     .iter()
                     .find(|item| item.seq == seq && !item.delivered)
                     .ok_or_else(|| format!("没有待交付消息 #{seq}"))?;
-                if !item.is_editable() {
-                    return Err("跨会话/定时消息不支持直接修改或改向".into());
+                if !item.routable() || (steer && item.can_route && self.queue_only()) {
+                    return Err("当前消息或后端不支持此操作".into());
                 }
                 let text = item.text.clone();
                 let reply = if steer {
@@ -6793,6 +6808,26 @@ impl Tab {
 
 fn todo_inputs(items: &[TodoItem]) -> Vec<TodoInput> {
     items.iter().map(TodoInput::from).collect()
+}
+
+fn sender_label(payload: &Value) -> Option<String> {
+    let id = payload["from"].as_str()?;
+    let label = match id.split_once(':') {
+        Some(("schedule", _)) => "定时任务",
+        Some(("job", _)) => "后台任务",
+        Some(("watch", _)) => "订阅通知",
+        Some(("remote", _)) => "远程 Agent",
+        _ if id == "auto" => return Some("自动继续".into()),
+        _ => "Agent",
+    };
+    let name = payload["from_name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id);
+    Some(format!(
+        "{label} · {}",
+        name.chars().take(20).collect::<String>()
+    ))
 }
 
 /// The channel a message came from, when it did not come from a terminal.

@@ -10,7 +10,9 @@ impl Tab {
             .rev()
             .filter_map(|(index, cell)| {
                 let (role, text) = match cell {
-                    Cell::User { text, .. } => ("用户", text.clone()),
+                    Cell::User { text, sender, .. } => {
+                        (sender.as_deref().unwrap_or("用户"), text.clone())
+                    }
                     Cell::Assistant { head: true, .. } => {
                         ("助手", self.assistant_block_at(index)?.2)
                     }
@@ -47,7 +49,7 @@ impl Tab {
             index -= 1;
         }
         let role = match self.cells.get(index) {
-            Some(Cell::User { .. }) => "用户",
+            Some(Cell::User { sender, .. }) => sender.as_deref().unwrap_or("用户"),
             Some(Cell::Assistant { .. }) => "助手",
             _ => return,
         };

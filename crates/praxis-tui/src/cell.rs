@@ -68,6 +68,7 @@ pub enum Cell {
         seq: Option<i64>,
         /// When the message was written, as RFC 3339; empty when unknown.
         at: String,
+        sender: Option<String>,
         /// The channel the message came from, when not from a terminal.
         origin: Option<String>,
         /// The images of the message. The full-screen layout draws them below
@@ -667,6 +668,7 @@ impl Cell {
                 text,
                 seq,
                 at,
+                sender,
                 origin,
                 images,
             } => {
@@ -676,7 +678,7 @@ impl Cell {
                     .enumerate()
                     .map(|(index, line)| {
                         let prefix = if index == 0 {
-                            Span::styled("你 › ", label)
+                            Span::styled(format!("{} › ", sender.as_deref().unwrap_or("你")), label)
                         } else {
                             Span::raw("     ")
                         };
@@ -684,7 +686,10 @@ impl Cell {
                     })
                     .collect();
                 if lines.is_empty() {
-                    lines.push(Line::styled("你 ›", label));
+                    lines.push(Line::styled(
+                        format!("{} ›", sender.as_deref().unwrap_or("你")),
+                        label,
+                    ));
                 }
                 if let (Some(seq), Some(last)) = (seq, lines.last_mut()) {
                     last.push_span(Span::styled(format!("  #{seq}"), theme::muted()));

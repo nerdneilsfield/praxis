@@ -1481,19 +1481,23 @@ fn inline_popup(
             let items = app.pending_inbox();
             let mut lines = vec![Line::styled(
                 format!(
-                        "[{}]{} 待交付队列 · 人工 {} · Agent {} · 通知 {}",
-                        if app.queue_paused { "恢复" } else { "暂停" },
-                        if items.get(view.selected).is_some_and(
-                            |m| m.is_editable() && m.kind == super::state::InboxKind::Queue
-                        ) {
-                            " [上移] [下移]"
-                        } else {
-                            ""
-                        },
-                        items.iter().filter(|m| m.from.is_none()).count(),
-                        items.iter().filter(|m|m.sender_managed).count(),
-                        items.iter().filter(|m| m.from.is_some() && !m.sender_managed).count()
-                    ),
+                    "[{}]{} 待交付队列 · 人工 {} · Agent {} · 通知 {}",
+                    if app.queue_paused { "恢复" } else { "暂停" },
+                    if items.get(view.selected).is_some_and(|m| m.routable()
+                        && !m.injected
+                        && m.kind == super::state::InboxKind::Queue)
+                    {
+                        " [上移] [下移]"
+                    } else {
+                        ""
+                    },
+                    items.iter().filter(|m| m.from.is_none()).count(),
+                    items.iter().filter(|m| m.can_route).count(),
+                    items
+                        .iter()
+                        .filter(|m| m.from.is_some() && !m.can_route)
+                        .count()
+                ),
                 theme::fg(theme::palette().violet).add_modifier(Modifier::BOLD),
             )];
             let body = room.saturating_sub(2).max(1);
@@ -1534,15 +1538,6 @@ fn inline_popup(
                     ));
                 }
                 spans.push(Span::raw(preview));
-                if !item.is_editable() {
-                    spans.push(Span::styled(
-                        format!(
-                            "  {} · 跨会话/定时只读",
-                            item.from.as_deref().unwrap_or_default()
-                        ),
-                        theme::muted(),
-                    ));
-                }
                 let line = cut(Line::from(spans), width);
                 rows.push(if index == selected {
                     line.style(theme::selected())
@@ -1554,7 +1549,9 @@ fn inline_popup(
             lines.extend(rows.into_iter().skip(start).take(body));
             lines.push(Line::styled(
                 if items.get(selected).is_some_and(|m| m.is_editable()) {
-                    "p 暂停/恢复 · K/J 移动 · e 编辑 · d 删除 · w 取回 · R 重投"
+                    "s 补充 · r 改向 · K/J 移动 · e 编辑 · d 删除 · w 取回 · R 重投 · p 暂停/恢复"
+                } else if items.get(selected).is_some_and(|m| m.can_route) {
+                    "s 补充 · r 改向 · R 排队 · K/J 移动 · 正文只读"
                 } else {
                     "p 暂停/恢复 · Esc 关闭"
                 },

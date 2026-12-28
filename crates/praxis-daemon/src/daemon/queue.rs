@@ -181,7 +181,12 @@ pub(crate) fn queue_control(
                 .iter()
                 .position(|m| m.seq == seq)
                 .ok_or("message already delivered or removed")?;
-            if !owned(&pending[pos]) {
+            let item = &pending[pos];
+            let user_move = sender.is_none()
+                && matches!(action, QueueAction::Move(..))
+                && item.kind == "queue"
+                && item.can_route;
+            if !owned(item) && !user_move {
                 return Err("you may not modify another sender's message".into());
             }
             match action {

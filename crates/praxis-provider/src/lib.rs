@@ -2,6 +2,7 @@
 pub mod chat;
 pub(crate) mod cooldown;
 pub(crate) mod projection;
+pub use projection::content_text as prompt_text;
 pub mod quota;
 use praxis_schedule as schedule;
 

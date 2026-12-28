@@ -983,9 +983,15 @@ pub fn replace_inbox(
     let _order = (watched("inbox_dismissed") || watched(kind)).then(|| ORDER.lock().unwrap());
     let mut db = connect(&state.canonicalize()?)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Queue edits keep completion subscriptions. Move them before dismissal deletes the old ones.
-    if kind == "inbox_queued" && payload.get("order_seq").is_some() {
-        tx.execute("UPDATE notifies SET source_seq=(SELECT MAX(seq)+2 FROM events WHERE session_id=?1) WHERE target=?1 AND source_seq=?2", params![session, source_seq])?;
+    // Transfer subscriptions before dismissal removes them. Only a steer joins the current turn.
+    if payload["from"].is_string() || (kind == "inbox_queued" && payload.get("order_seq").is_some())
+    {
+        let target_turn = (kind == "inbox_steered" && payload["paused"] != true).then_some(turn);
+        tx.execute(
+            "UPDATE notifies SET source_seq=(SELECT MAX(seq)+2 FROM events WHERE session_id=?1), turn_id=?3
+             WHERE target=?1 AND source_seq=?2",
+            params![session, source_seq, target_turn],
+        )?;
     }
     let dismissed = insert_event_db(&tx, session, "inbox", "inbox_dismissed", dismiss_payload)?;
     let inserted = insert_event_db(&tx, session, turn, kind, payload)?;
@@ -1113,6 +1119,8 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
                     .to_owned(),
                 target_turn: event.payload["target_turn"].as_str().map(str::to_owned),
                 from: event.payload["from"].as_str().map(str::to_owned),
+                from_name: event.payload["from_name"].as_str().map(str::to_owned),
+                can_route: praxis_protocol::values::can_route_agent_message(&event.payload),
                 images,
             }
         })

@@ -10750,14 +10750,39 @@ env = {{ ACP_AGENT_NAME = "Antigravity" }}
     let rejected: Value = client
         .request("inbox/steer", steer(&first.turn_id, "REJECT_STEER"))
         .await?;
-    let receipt: Value = client
-        .request("inbox/steer", steer(&first.turn_id, "one"))
+    let peer: SessionCreateResult = client
+        .request("session/create", json!({"workspace":ws,"config":cfg}))
         .await?;
+    let sent: Value = client.request("session/send", json!({"session_id":peer.session_id,"target":sid,"how":"queue","text":"one < two","notify":false})).await?;
+    let moved: SessionPendingResult = client
+        .request(
+            "inbox/move",
+            json!({"session_id":sid,"seq":sent["seq"],"before":queued.seq}),
+        )
+        .await?;
+    assert_eq!(
+        moved.pending[0].from.as_deref(),
+        Some(peer.session_id.as_str())
+    );
+    assert!(moved.pending[0].can_route);
+    let route = |text: &str| json!({"session_id":sid,"turn_id":first.turn_id,"text":text,"replaces":sent["seq"]});
+    assert!(
+        client
+            .request::<_, Value>("inbox/steer", route("fabricated"))
+            .await
+            .is_err()
+    );
+    let receipt: Value = client.request("inbox/steer", route("one < two")).await?;
     assert_eq!(receipt["turn_id"], first.turn_id);
     assert_eq!(receipt["retained"], false);
-    assert_eq!(
-        wait_turn_finished(&mut sub, &first.turn_id).await?["text"],
-        "steered:one done"
+    let finished = wait_turn_finished(&mut sub, &first.turn_id).await?;
+    let reply = finished["text"].as_str().unwrap();
+    assert!(
+        reply.starts_with(&format!(
+            r#"steered:<praxis-message source="agent" from="{}"#,
+            peer.session_id
+        )) && reply.ends_with(r#"depth="1">one &lt; two</praxis-message> done"#),
+        "{reply}"
     );
     let second = wait_turn_started(&mut sub).await?;
     assert_ne!(first.turn_id, second);
@@ -10817,6 +10842,8 @@ env = {{ ACP_AGENT_NAME = "Antigravity" }}
     );
     assert!(events.iter().any(|e| e["kind"] == "user_message"
         && e["payload"]["source_seq"] == receipt["seq"]
+        && e["payload"]["from"] == peer.session_id
+        && e["payload"]["content"] == "one < two"
         && e["turn_id"] == first.turn_id));
     Ok(())
 }
@@ -12126,7 +12153,10 @@ args = [{fixture:?}]
         }
     }
     assert!(
-        turn1_text.contains("echo[1|build]: child task 1"),
+        turn1_text.starts_with(&format!(
+            r#"echo[1|build]: <praxis-message source="agent" from="{}"#,
+            parent.session_id
+        )) && turn1_text.ends_with(r#"depth="1">child task 1</praxis-message>"#),
         "{turn1_text}"
     );
 
@@ -12205,7 +12235,14 @@ args = [{fixture:?}]
                             "restart could replay the prompt without compaction"
                         );
                     } else {
-                        assert_eq!(payload["text"], "echo[5|build]: after compact");
+                        let reply = payload["text"].as_str().unwrap();
+                        assert!(
+                            reply.starts_with(&format!(
+                                r#"echo[5|build]: <praxis-message source="agent" from="{}"#,
+                                parent.session_id
+                            )) && reply.ends_with(r#"depth="1">after compact</praxis-message>"#),
+                            "{reply}"
+                        );
                     }
                     break;
                 }
@@ -12266,7 +12303,10 @@ args = [{fixture:?}]
         }
     }
     assert!(
-        plan_turn1_text.contains("echo[1|plan]: plan child task"),
+        plan_turn1_text.starts_with(&format!(
+            r#"echo[1|plan]: <praxis-message source="agent" from="{}"#,
+            parent.session_id
+        )) && plan_turn1_text.ends_with(r#"depth="1">plan child task</praxis-message>"#),
         "{plan_turn1_text}"
     );
     // An acknowledged prompt with no terminal compaction update must fail.

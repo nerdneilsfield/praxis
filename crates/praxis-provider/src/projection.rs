@@ -542,7 +542,7 @@ fn user_message(
     ChatMessage::user(MessageContent::from_parts(parts))
 }
 
-pub(crate) fn content_text(item: &Value) -> String {
+pub fn content_text(item: &Value) -> String {
     let text = if let Some(text) = item["content"].as_str() {
         text.to_owned()
     } else {
@@ -563,7 +563,15 @@ pub(crate) fn content_text(item: &Value) -> String {
     } else {
         format!("{} {}", escape_attr(id), escape_attr(name))
     };
-    let mut tag = format!("from=\"{from}\" depth=\"{depth}\"");
+    let source = match id.split_once(':') {
+        Some(("schedule", _)) => "schedule",
+        Some(("job", _)) => "job",
+        Some(("watch", _)) => "watch",
+        Some(("remote", _)) => "remote-agent",
+        _ if id == "auto" => "auto",
+        _ => "agent",
+    };
+    let mut tag = format!(r#"source="{source}" from="{from}" depth="{depth}""#);
     if let Some(kind) = item["kind"].as_str() {
         tag.push_str(&format!(" kind=\"{}\"", escape_attr(kind)));
     }

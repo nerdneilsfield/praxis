@@ -1,5 +1,16 @@
 import type { SessionEvent } from "../../rpc/types.generated";
 
+export function messageSender(from: unknown, name: unknown) {
+  if (typeof from !== "string" || !from) return undefined;
+  if (from === "auto") return "自动继续";
+  const label = from.startsWith("schedule:") ? "定时任务"
+    : from.startsWith("watch:") ? "订阅通知"
+    : from.startsWith("job:") ? "后台任务"
+    : from.startsWith("remote:") ? "远程 Agent" : "Agent";
+  const who = typeof name === "string" && name.trim() ? name.trim() : from.slice(from.indexOf(":") + 1).slice(0, 8);
+  return `${label} · ${who}`;
+}
+
 export function extractAssistantFromModelOutput(payload: unknown): {
   text: string;
   reasoning: string;
@@ -100,7 +111,7 @@ export function parseUserAttachments(text: string): {
 }
 
 export type ChatMessage =
-  | { kind: "user"; seq: number; text: string; images: { name?: string }[] }
+  | { kind: "user"; seq: number; text: string; sender?: string; images: { name?: string }[] }
   | { kind: "assistant"; seq: number; text: string };
 
 function messageBody(message: ChatMessage): string {
@@ -115,7 +126,7 @@ function messageBody(message: ChatMessage): string {
 export function chatMarkdown(messages: ChatMessage[], single = false): string {
   return messages.map(m => {
     const body = messageBody(m);
-    return single ? body : `## ${m.kind === "user" ? "用户" : "助手"}\n\n${body}`;
+    return single ? body : `## ${m.kind === "user" ? m.sender ?? "用户" : "助手"}\n\n${body}`;
   }).join("\n\n");
 }
 
@@ -134,7 +145,7 @@ export async function readChatMessages(
       const p = (ev.payload ?? {}) as Record<string, unknown>;
       if (ev.kind === "user_message") {
         const images = Array.isArray(p.images) ? p.images.map(img => ({ name: img?.name })) : [];
-        messages.push({ kind: "user", seq: ev.seq, text: String(p.content ?? p.text ?? ""), images });
+        messages.push({ kind: "user", seq: ev.seq, sender: messageSender(p.from, p.from_name), text: String(p.content ?? p.text ?? ""), images });
         assistantTurn = undefined;
       } else if (ev.kind === "model_output" || ev.kind === "turn_finished") {
         const text = ev.kind === "model_output"

@@ -288,8 +288,21 @@ pub struct InboxEntry {
     pub target_turn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
+    /// The user may change delivery of this agent message without editing its content.
+    #[serde(default)]
+    pub can_route: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageRef>,
+}
+
+/// Local sessions have plain IDs. System producers and remote deliveries have reserved IDs.
+pub fn can_route_agent_message(payload: &serde_json::Value) -> bool {
+    payload["from"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty() && id != "auto" && !id.contains(':'))
+        && payload["question_id"].is_null()
 }
 
 /// Source citation attached to a search result or model answer.

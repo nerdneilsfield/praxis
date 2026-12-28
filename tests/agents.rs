@@ -1160,7 +1160,19 @@ print(answer)
 "#,
     ))?;
     let output = tool_blob(&gateway.request(Duration::from_secs(10))?);
-    assert!(output.contains("steered:change course done"), "{output}");
+    let output: Value = serde_json::from_str(without_meter(&output))?;
+    let reply = output["output"].as_str().unwrap();
+    assert!(
+        reply.contains(&format!(
+            r#"steered:<praxis-message source="agent" from="{}"#,
+            parent_id(&layout.state)?
+        )),
+        "{reply}"
+    );
+    assert!(
+        reply.contains(r#"depth="1">change course</praxis-message> done"#),
+        "{reply}"
+    );
     gateway.respond(final_answer("done"))?;
     wait_idle(&layout.state, &parent_id(&layout.state)?)?;
     Ok(())
@@ -2276,7 +2288,7 @@ fn the_daemon_stamps_the_sender_envelope() -> Result<()> {
         "print('MARKED', await praxis.session({target:?}).send({body:?}, how='queue', notify=False))\n"
     )))?;
     let envelope = format!(
-        "<praxis-message from=\"{sender} builder\" depth=\"1\">a &lt; b &amp; c</praxis-message>"
+        "<praxis-message source=\"agent\" from=\"{sender} builder\" depth=\"1\">a &lt; b &amp; c</praxis-message>"
     );
     let mut raw = None;
     let mut marked = false;

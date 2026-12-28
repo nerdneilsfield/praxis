@@ -3396,7 +3396,10 @@ fn queue_edit_keeps_stored_and_new_images_and_recovers_draft_on_loss() {
         json!({"text": "from-agent", "from": "child-1"}),
     ));
 
-    // /steer #3 and /redirect #3 reject read-only cross-session messages.
+    app.editor.set("/steer #3");
+    assert!(matches!(app.key(key(KeyCode::Enter)).as_slice(),
+        [(_, Effect::Send(super::state::InboxAction::Steer { text, replaces: Some(3), .. }, _))] if text == "from-agent"));
+    // Routing a peer message does not permit rewriting its body.
     app.editor.set("/steer #3 hijack");
     assert!(app.key(key(KeyCode::Enter)).is_empty());
     assert!(
@@ -4489,6 +4492,7 @@ fn timeline_keys_jump_to_the_start_the_latest_reply_and_the_end() {
         text: text.into(),
         seq: None,
         at: String::new(),
+        sender: None,
         origin: None,
         images: Vec::new(),
     };
@@ -4809,6 +4813,7 @@ fn scrolling_away_keeps_the_view_and_counts_what_arrives_until_the_end() {
         text: text.into(),
         seq: None,
         at: String::new(),
+        sender: None,
         origin: None,
         images: Vec::new(),
     };

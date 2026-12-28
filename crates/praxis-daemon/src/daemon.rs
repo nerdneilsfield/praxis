@@ -2482,7 +2482,7 @@ fn run_acp_control(
     }
 }
 
-fn record_acp_input(active: &mut Session, turn: &str, msg: &InboxMessage) -> Result<()> {
+fn acp_input(msg: &InboxMessage) -> Value {
     let mut inject_user = json!({
         "role": "user",
         "content": msg.text,
@@ -2501,7 +2501,7 @@ fn record_acp_input(active: &mut Session, turn: &str, msg: &InboxMessage) -> Res
         }
         inject_user["depth"] = json!(msg.depth);
     }
-    active.record_event_in(turn, "user_message", &inject_user)
+    inject_user
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2609,9 +2609,10 @@ fn drive_acp_turn(
     let mut all_images = Vec::new();
     for msg in pending_injects {
         all_images.extend_from_slice(&msg.images);
-        record_acp_input(active, &turn.id, &msg)?;
+        let input = acp_input(&msg);
+        active.record_event_in(&turn.id, "user_message", &input)?;
         if !msg.text.trim().is_empty() {
-            inject_texts.push(msg.text);
+            inject_texts.push(crate::provider::prompt_text(&input));
         }
     }
     let mut user = json!({"role": "user", "content": text});
@@ -2638,12 +2639,8 @@ fn drive_acp_turn(
     active.record_event_in(&turn.id, "user_message", &user)?;
     all_images.extend_from_slice(images);
     let encoded_images = active.load_acp_images(&all_images)?;
-    let prompt_text = if inject_texts.is_empty() {
-        text
-    } else {
-        inject_texts.push(text);
-        inject_texts.join("\n\n")
-    };
+    inject_texts.push(crate::provider::prompt_text(&user));
+    let prompt_text = inject_texts.join("\n\n");
     let text = drive_acp_prompt(
         active,
         config,
@@ -3119,7 +3116,7 @@ fn drive_acp_prompt(
                     }
                     let request = crate::acp_client::AcpSteer {
                         seq: msg.seq,
-                        text: msg.text.clone(),
+                        text: crate::provider::prompt_text(&acp_input(&msg)),
                         images: active.load_acp_images(&msg.images)?,
                     };
                     pending_steers.insert(msg.seq, msg);
@@ -3131,7 +3128,7 @@ fn drive_acp_prompt(
             AcpEvent::SteerResult(seq, result) => {
                 let msg = pending_steers.remove(&seq).expect("steer from this turn");
                 match result {
-                    Ok(()) => record_acp_input(active, &turn.id, &msg)?,
+                    Ok(()) => active.record_event_in(&turn.id, "user_message", &acp_input(&msg))?,
                     Err(error) => {
                         history::mark_retained(&svc.state, active.id(), seq)?;
                         slot.entry.lock().unwrap().delivering.remove(&seq);
@@ -5180,16 +5177,18 @@ fn enqueue_queued_op(
     surface: Option<crate::agent::ClientSurface>,
 ) -> std::result::Result<i64, OpError> {
     let replace_idx = replaced.and_then(|seq| guard.queue.iter().position(|msg| msg.seq == seq));
-    let (images, orig_order_seq) =
-        replaced_info(svc, id, replaced, images, replace_images).map_err(OpError::classify)?;
     let keep_paused =
         preserve_paused && replaced.is_some() && (guard.user_paused || replace_idx.is_none());
-    let order_seq = if keep_paused {
-        orig_order_seq
-    } else {
-        replace_idx.and(orig_order_seq)
-    };
-    let mut payload = with_images_and_order(json!({"text": text}), &images, order_seq);
+    let mut payload = inbox_payload(
+        svc,
+        id,
+        replaced,
+        text,
+        &images,
+        replace_images,
+        keep_paused || replace_idx.is_some(),
+    )
+    .map_err(OpError::classify)?;
     if keep_paused {
         payload["paused"] = json!(true);
     }
@@ -5205,19 +5204,7 @@ fn enqueue_queued_op(
     )
     .map_err(OpError::classify)?;
     if !keep_paused {
-        let msg = InboxMessage {
-            seq: event.seq,
-            images,
-            text: text.to_owned(),
-            origin,
-            from: None,
-            from_name: None,
-            depth: 0,
-            how: "queue".into(),
-            todo: None,
-            mode: None,
-            sandbox: None,
-        };
+        let msg = history::inbox_from_event(&event, "queue".into());
         if let Some(idx) = replace_idx {
             let pos = idx.min(guard.queue.len());
             guard.queue.insert(pos, msg);
@@ -5350,9 +5337,8 @@ pub(crate) fn queue_op(
             );
         }
         if preserve_paused && replaced.is_some() {
-            let (images, order_seq) = replaced_info(svc, id, replaced, images, replace_images)
+            let mut payload = inbox_payload(svc, id, replaced, text, &images, replace_images, true)
                 .map_err(OpError::classify)?;
-            let mut payload = with_images_and_order(json!({"text": text}), &images, order_seq);
             payload["paused"] = json!(true);
             let event = append_inbox(
                 svc,
@@ -5511,8 +5497,8 @@ pub(crate) fn queue_op(
         answered(claim, &claim_val).map_err(OpError::classify)?;
         return Ok((new_seq, None));
     }
-    let (images, _) =
-        replaced_info(svc, id, replaced, images, replace_images).map_err(OpError::classify)?;
+    let payload = inbox_payload(svc, id, replaced, text, &images, replace_images, false)
+        .map_err(OpError::classify)?;
     let mut session = Session::resume(&config, id).map_err(OpError::classify)?;
     let event = append_inbox(
         svc,
@@ -5520,7 +5506,7 @@ pub(crate) fn queue_op(
         &mut guard,
         "inbox",
         "inbox_queued",
-        with_images(json!({"text": text}), &images),
+        payload,
         replaced,
         origin.as_ref(),
     )
@@ -5530,7 +5516,11 @@ pub(crate) fn queue_op(
     guard.user_paused = false;
     let _ = history::set_unattended(&svc.state, id, 0);
     let next_id = session.next_turn().map_err(OpError::classify)?;
-    let turn = Turn::new(next_id.clone(), message_steerable(svc, id), 0);
+    let msg = history::inbox_from_event(&event, "queue".into());
+    if msg.from.is_some() {
+        let _ = history::bind_notify(&svc.state, id, msg.seq, &next_id);
+    }
+    let turn = Turn::new(next_id.clone(), message_steerable(svc, id), msg.depth);
     guard.active = Some(Arc::clone(&turn));
     guard.working = true;
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
@@ -5540,12 +5530,12 @@ pub(crate) fn queue_op(
     drop(lifecycle);
     svc.notify_turn_change();
     let work = Work {
-        op: TurnOp::Message(text.to_owned()),
-        images,
+        op: TurnOp::Message(msg.text),
+        images: msg.images,
         source_seq: Some(event.seq),
-        origin,
-        from: None,
-        from_name: None,
+        origin: msg.origin,
+        from: msg.from,
+        from_name: msg.from_name,
         surface,
         injected,
         turn,
@@ -5565,49 +5555,61 @@ fn with_images(mut payload: Value, images: &[ImageRef]) -> Value {
     payload
 }
 
-fn with_images_and_order(mut payload: Value, images: &[ImageRef], order_seq: Option<i64>) -> Value {
-    payload = with_images(payload, images);
-    if let Some(order_seq) = order_seq {
-        payload["order_seq"] = json!(order_seq);
-    }
-    payload
-}
-
-fn replaced_info(
+/// Only delivery may change for a peer message. Never trust a client to supply its sender.
+fn inbox_payload(
     svc: &Service,
-    session_id: &str,
+    id: &str,
     replaced: Option<i64>,
-    images: Vec<ImageRef>,
+    text: &str,
+    images: &[ImageRef],
     replace_images: bool,
-) -> Result<(Vec<ImageRef>, Option<i64>)> {
+    keep_order: bool,
+) -> Result<Value> {
+    let mut payload = with_images(json!({"text": text}), images);
     let Some(seq) = replaced else {
-        return Ok((images, None));
+        return Ok(payload);
     };
-    let entry = history::pending_inbox(&svc.state, session_id)?
+    let (events, ranks) = history::pending_inbox_events(&svc.state, id)?;
+    let original = events
         .into_iter()
-        .find(|entry| entry.seq == seq);
-    if entry.as_ref().is_some_and(|e| e.from.is_some()) {
-        return Err("cannot modify a cross-session or scheduled message".into());
+        .find(|e| e.seq == seq)
+        .ok_or_else(|| format!("session {id} has no pending message seq {seq}"))?
+        .payload;
+    if original["from"].is_string() {
+        if !praxis_protocol::values::can_route_agent_message(&original)
+            || original["text"] != text
+            || replace_images
+            || !images.is_empty()
+        {
+            return Err("only unchanged local agent messages can be rerouted".into());
+        }
+        for key in [
+            "from",
+            "from_name",
+            "depth",
+            "sender_turn",
+            "sender_managed",
+            "reminder_turn",
+            "origin",
+        ] {
+            if let Some(value) = original.get(key) {
+                payload[key] = value.clone();
+            }
+        }
     }
-    let inherited = if replace_images || !images.is_empty() {
-        images
-    } else {
-        entry.as_ref().map(|e| e.images.clone()).unwrap_or_default()
-    };
-    let order_seq = entry.map(|e| e.order_seq);
-    Ok((inherited, order_seq))
-}
-
-/// Inherit image refs from the replaced pending message when the replacement
-/// carries no new images (e.g. `/requeue #seq`, `/steer #seq`, `/interrupt #seq`).
-fn inherit_replaced_images(
-    svc: &Service,
-    session_id: &str,
-    replaced: Option<i64>,
-    images: Vec<ImageRef>,
-    replace_images: bool,
-) -> Result<Vec<ImageRef>> {
-    replaced_info(svc, session_id, replaced, images, replace_images).map(|(images, _)| images)
+    if images.is_empty() && !replace_images && original["images"].is_array() {
+        payload["images"] = original["images"].clone();
+    }
+    if keep_order {
+        payload["order_seq"] = json!(
+            ranks
+                .get(&seq)
+                .copied()
+                .or_else(|| original["order_seq"].as_i64())
+                .unwrap_or(seq)
+        );
+    }
+    Ok(payload)
 }
 
 /// Write a new queued or steered message. When it replaces a pending one, that
@@ -5623,17 +5625,13 @@ fn append_inbox(
     replaced: Option<i64>,
     origin: Option<&Value>,
 ) -> Result<Event> {
-    if let Some(origin) = origin {
+    if let Some(origin) = origin
+        && !payload["from"].is_string()
+    {
         payload["origin"] = origin.clone();
     }
     let event = if let Some(seq) = replaced {
         guard.ensure_undelivered(&slot.id, seq)?;
-        if !history::pending_inbox(&svc.state, &slot.id)?
-            .iter()
-            .any(|entry| entry.seq == seq)
-        {
-            return Err(format!("session {} has no pending message seq {seq}", slot.id).into());
-        }
         payload["replaces"] = json!(seq);
         let mut dismiss_payload = json!({"source_seq": seq});
         if let Some(origin) = origin {
@@ -5712,40 +5710,36 @@ pub(crate) fn steer_op(
     }
     let target_turn = active.id.clone();
     let replace_idx = replaced.and_then(|seq| guard.steers.iter().position(|msg| msg.seq == seq));
-    let (images, orig_order_seq) =
-        replaced_info(svc, id, replaced, images, replace_images).map_err(OpError::classify)?;
-    let order_seq = replace_idx.and(orig_order_seq);
+    let mut payload = inbox_payload(
+        svc,
+        id,
+        replaced,
+        text,
+        &images,
+        replace_images,
+        replace_idx.is_some(),
+    )
+    .map_err(OpError::classify)?;
+    payload["target_turn"] = json!(target_turn);
+    let accepting = active.accepting_steer.load(Ordering::Acquire);
+    if !accepting {
+        payload["paused"] = json!(true);
+    }
     let event = append_inbox(
         svc,
         &session_slot,
         &mut guard,
         &target_turn,
         "inbox_steered",
-        with_images_and_order(
-            json!({"text": text, "target_turn": target_turn}),
-            &images,
-            order_seq,
-        ),
+        payload,
         replaced,
         origin.as_ref(),
     )
     .map_err(OpError::classify)?;
     guard.user_paused = false;
     let _ = history::set_unattended(&svc.state, id, 0);
-    let retained = if active.accepting_steer.load(Ordering::Acquire) {
-        let msg = InboxMessage {
-            seq: event.seq,
-            images,
-            text: text.to_owned(),
-            origin,
-            from: None,
-            from_name: None,
-            depth: 0,
-            how: "steer".into(),
-            todo: None,
-            mode: None,
-            sandbox: None,
-        };
+    let retained = if accepting {
+        let msg = history::inbox_from_event(&event, "steer".into());
         if let Some(idx) = replace_idx {
             let pos = idx.min(guard.steers.len());
             guard.steers.insert(pos, msg);
@@ -5792,15 +5786,16 @@ pub(crate) fn redirect_op(
         };
         check_target_turn(id, turn_id, Some(&active)).map_err(OpError::classify)?;
         let target_turn = active.id.clone();
-        let images = inherit_replaced_images(svc, id, replaced, images, replace_images)
+        let mut payload = inbox_payload(svc, id, replaced, text, &images, replace_images, false)
             .map_err(OpError::classify)?;
+        payload["target_turn"] = json!(target_turn);
         let event = append_inbox(
             svc,
             &session_slot,
             &mut guard,
             &target_turn,
             "inbox_redirected",
-            with_images(json!({"text": text, "target_turn": target_turn}), &images),
+            payload,
             replaced,
             origin.as_ref(),
         )
@@ -5812,19 +5807,7 @@ pub(crate) fn redirect_op(
         active.accepting_steer.store(false, Ordering::Release);
         guard.user_paused = false;
         let _ = history::set_unattended(&svc.state, id, 0);
-        let overridden = guard.set_redirect(InboxMessage {
-            seq: event.seq,
-            images,
-            text: text.to_owned(),
-            origin: origin.clone(),
-            from: None,
-            from_name: None,
-            depth: 0,
-            how: "redirect".into(),
-            todo: None,
-            mode: None,
-            sandbox: None,
-        });
+        let overridden = guard.set_redirect(history::inbox_from_event(&event, "redirect".into()));
         // The later redirect overrides the earlier one, which is never delivered.
         if let Some(overridden) = overridden {
             guard.surfaces.remove(&overridden.seq);
@@ -6955,14 +6938,13 @@ pub(crate) fn agent_spawn_op(
             },
         );
     }
-    // The opening prompt is the child's own task, not a message from another session.
     let work = Work {
         op: TurnOp::Message(prompt.to_owned()),
         images: Vec::new(),
         source_seq: None,
         origin: None,
-        from: None,
-        from_name: None,
+        from: Some(caller.to_owned()),
+        from_name: session_name(svc, caller),
         surface: None,
         injected: Vec::new(),
         turn,
