@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { CalendarRange, Columns3, List, Plus, RefreshCw } from "lucide-react";
-import { rpc, useConnection } from "../../rpc/connection";
+import { useConnection } from "../../rpc/connection";
 import { sendWithReceipt } from "../../rpc/send";
 import type { SharedTask, TaskChange, TaskStatus } from "../../rpc/types.generated";
 import "./tasks.css";
@@ -29,6 +29,7 @@ export default function Tasks() {
 }
 
 function TaskBoard({ host }: { host: string }) {
+  const rpc = useConnection().client;
   const [view, setView] = useState<string>("清单");
   const [filter, setFilter] = useState("*");
   const [query, setQuery] = useState("");

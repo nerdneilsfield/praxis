@@ -6,6 +6,7 @@ import "./documents.css";
 
 type Grid = (string | number | boolean | null)[][];
 type Content =
+  | {kind:"empty";message:string}
   | { kind: "word"; blocks: ({ style: string; text: string } | { table: Grid })[] }
   | {
       kind: "excel";
@@ -76,7 +77,7 @@ export function DocumentPreview({
     ? "Excel"
     : content?.kind === "word"
       ? "Word"
-      : content?.kind === "slides"
+      : content?.kind === "slides" || content?.kind === "empty"
         ? "PowerPoint"
         : "PDF";
   return (
@@ -140,6 +141,10 @@ export function DocumentPreview({
           <p role="alert">无法预览该文档。{error.message}</p>
         ) : !data && isFetching ? (
           <p>正在读取文档…</p>
+        ) : content?.kind === 'empty' ? (
+          <p>{content.message}</p>
+        ) : grid && !grid.total ? (
+          <p>当前工作表没有数据</p>
         ) : grid ? (
           <Table grid={grid.rows} firstRow={grid.row} firstColumn={grid.column} />
         ) : (

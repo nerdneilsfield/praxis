@@ -2245,7 +2245,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
               r{p.revision}
             </span>
           </div>
-          <RichMarkdown content={p.body} workspace={workspace} />
+          <RichMarkdown content={p.body} workspace={workspace} onAppendReply={onReuseUserText} onOpenWorkspaceLink={onOpenFile} />
           {p.actions && p.actions.length > 0 && (
             <div className="mt-2.5 flex flex-wrap gap-1.5">
               {p.actions.map((act) => (
@@ -2296,7 +2296,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
             <Sparkles size={13} />
             <span>{item.title}</span>
           </div>
-          <RichMarkdown content={item.body} workspace={workspace} />
+          <RichMarkdown content={item.body} workspace={workspace} onAppendReply={onReuseUserText} onOpenWorkspaceLink={onOpenFile} />
           {item.artifacts.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-1.5 text-xs">
               {item.artifacts.map((a) => (

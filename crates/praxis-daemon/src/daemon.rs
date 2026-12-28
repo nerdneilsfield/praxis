@@ -3999,7 +3999,8 @@ impl OpError {
     pub(crate) fn classify(error: impl std::fmt::Display) -> Self {
         use crate::rpc::types::RpcErrorCode;
         let message = error.to_string();
-        let code = if message.contains("unknown session")
+        let code = if message == "unknown task"
+            || message.contains("unknown session")
             || message.contains("unknown watch")
             || message.contains("no pending message")
             || message.contains("no assistant reply")
@@ -4016,12 +4017,29 @@ impl OpError {
             RpcErrorCode::Busy
         } else if message.contains("already_resolved") || message.contains("already delivered") {
             RpcErrorCode::AlreadyResolved
-        } else if message.contains("not a configured remote")
+        } else if matches!(
+            message.as_str(),
+            "task changed, refresh before editing"
+                | "task is closed or already assigned"
+                | "reopen the parent first"
+                | "finish or cancel open subtasks first"
+        ) {
+            RpcErrorCode::Conflict
+        } else if message == "claim this task before editing it"
+            || message.contains("not a configured remote")
             || message.contains("may not")
             || message.contains("not one of the workspaces")
         {
             RpcErrorCode::Denied
-        } else if message.contains("foreground")
+        } else if matches!(
+            message.as_str(),
+            "invalid task date"
+                | "task title required"
+                | "task assignee required"
+                | "task id required"
+                | "due date precedes start date"
+                | "parent is set at creation"
+        ) || message.contains("foreground")
             || message.contains("belongs to another workspace")
             || message.contains("worktree was removed")
             || message.contains("no active turn")

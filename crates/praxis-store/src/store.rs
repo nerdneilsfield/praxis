@@ -656,12 +656,16 @@ pub fn workspace(state: &Path, session: &str) -> Result<Option<String>> {
     session_column(state, session, "workspace")
 }
 
-/// Only a workspace bot is restricted to its exact directory, including within a project.
+/// A workspace Bot and its descendants are bound to the same exact directory.
 pub fn bot_workspace(state: &Path, caller: &str) -> Result<Option<String>> {
     let db = connect(&state.canonicalize()?)?;
     Ok(db
         .query_row(
-            "SELECT workspace FROM sessions WHERE id=?1 AND workspace_bot",
+            "WITH RECURSIVE ancestors(id,parent_session,workspace,workspace_bot) AS (
+                SELECT id,parent_session,workspace,workspace_bot FROM sessions WHERE id=?1
+                UNION
+                SELECT s.id,s.parent_session,s.workspace,s.workspace_bot FROM sessions s JOIN ancestors a ON s.id=a.parent_session
+            ) SELECT workspace FROM ancestors WHERE workspace_bot LIMIT 1",
             [caller],
             |row| row.get(0),
         )

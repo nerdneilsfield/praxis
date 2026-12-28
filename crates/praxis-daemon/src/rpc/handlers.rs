@@ -822,6 +822,16 @@ pub(super) fn bot_create(
         path
     } else {
         let dir = svc.state.join("bots").join("shared");
+        if params.origin.is_some() && !dir.exists() {
+            let policy = ProjectTrust::policy(&svc.state)
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+            if !policy.status(&dir).is_trusted() {
+                return Err(rpc_error(
+                    RpcErrorCode::Denied,
+                    "global Bot workspace is not admitted",
+                ));
+            }
+        }
         std::fs::create_dir_all(&dir).map_err(|e| map_op_err(OpError::classify(e)))?;
         dir
     };
@@ -8661,8 +8671,8 @@ pub(super) fn tasks_list(
     if p.assignee.as_deref() == Some("self") {
         p.assignee = Some(task_actor(principal).into());
     }
-    let tasks =
-        history::tasks::list(&svc.state, &p).map_err(|e| map_op_err(OpError::classify(e)))?;
+    let tasks = history::tasks::list(&svc.state, task_actor(principal), &p)
+        .map_err(|e| map_op_err(OpError::classify(e)))?;
     Ok(TaskListResult { tasks })
 }
 
@@ -8690,7 +8700,7 @@ pub(super) fn tasks_change(
         return decode_cached(cached);
     }
     let task = history::tasks::change(&svc.state, actor, p)
-        .map_err(|e| rpc_error(RpcErrorCode::Conflict, e.to_string()))?;
+        .map_err(|e| map_op_err(OpError::classify(e)))?;
     daemon::answered(claim, &json!(task))
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(task)

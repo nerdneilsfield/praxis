@@ -73,7 +73,7 @@ export async function mintArtifactDownloadUrl(
 }
 
 export function blobImageUrl(sessionId: string, sha256: string): string {
-  return `/api/blobs/${encodeURIComponent(sessionId)}/${encodeURIComponent(sha256)}`;
+  return workspaceUrl(`/api/blobs/${encodeURIComponent(sessionId)}/${encodeURIComponent(sha256)}`);
 }
 
 export function rawWorkspaceFileUrl(workspace: string, relPath: string, download = false): string {

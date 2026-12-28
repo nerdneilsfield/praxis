@@ -4,20 +4,24 @@ use praxis_protocol::protocol::{SharedTask, TaskAction, TaskChange, TaskListPara
 use rusqlite::{Connection, TransactionBehavior, params};
 use std::path::Path;
 
-pub fn list(state: &Path, filter: &TaskListParams) -> Result<Vec<SharedTask>> {
+pub fn list(state: &Path, actor: &str, filter: &TaskListParams) -> Result<Vec<SharedTask>> {
     let db = connect(state)?;
-    query(&db, filter)
+    let workspace = super::bot_workspace(state, actor)?;
+    query(&db, filter, workspace.as_deref())
 }
 
-fn query(db: &Connection, p: &TaskListParams) -> Result<Vec<SharedTask>> {
+fn query(db: &Connection, p: &TaskListParams, workspace: Option<&str>) -> Result<Vec<SharedTask>> {
     let mut stmt = db.prepare_cached("SELECT id,parent_id,title,notes,creator,assignee,status,start_date,due_date,version,updated_at FROM tasks
         WHERE (?1 IS NULL OR id=?1) AND (?2 IS NULL OR parent_id=?2)
-          AND (?3 IS NULL OR assignee=?3) AND (?4 IS NULL OR status=?4) ORDER BY id DESC")?;
+          AND (?3 IS NULL OR assignee=?3) AND (?4 IS NULL OR status=?4)
+          AND (?5 IS NULL OR EXISTS(SELECT 1 FROM sessions s WHERE s.workspace=?5 AND s.id IN(tasks.assignee,tasks.creator)))
+          ORDER BY id DESC")?;
     let mut rows = stmt.query(params![
         p.id,
         p.parent_id,
         p.assignee,
-        p.status.map(status_name)
+        p.status.map(status_name),
+        workspace
     ])?;
     let mut tasks = vec![];
     while let Some(r) = rows.next()? {
@@ -46,22 +50,42 @@ fn status_name(status: TaskStatus) -> String {
 }
 fn date(raw: Option<String>) -> Result<Option<String>> {
     raw.filter(|s| !s.is_empty())
-        .map(|s| Ok(chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d")?.to_string()))
+        .map(|s| {
+            Ok(chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d")
+                .map_err(|_| "invalid task date")?
+                .to_string())
+        })
         .transpose()
 }
 
 pub fn change(state: &Path, actor: &str, p: TaskChange) -> Result<SharedTask> {
+    let workspace = super::bot_workspace(state, actor)?;
     let mut db = connect(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = chrono::Utc::now().timestamp_millis();
     let creating = matches!(p.action, TaskAction::Create);
+    let get = |id| -> Result<SharedTask> {
+        query(
+            &tx,
+            &TaskListParams {
+                id: Some(id),
+                ..Default::default()
+            },
+            workspace.as_deref(),
+        )?
+        .pop()
+        .ok_or_else(|| "unknown task".into())
+    };
     let mut t = if creating {
         if let Some(parent) = p.parent_id {
-            let status: String =
-                tx.query_row("SELECT status FROM tasks WHERE id=?", [parent], |r| {
-                    r.get(0)
-                })?;
-            if matches!(status.as_str(), "done" | "cancelled") {
+            let parent = get(parent)?;
+            if actor != "owner"
+                && actor != parent.creator
+                && parent.assignee.as_deref() != Some(actor)
+            {
+                return Err("claim this task before editing it".into());
+            }
+            if matches!(parent.status, TaskStatus::Done | TaskStatus::Cancelled) {
                 return Err("reopen the parent first".into());
             }
         }
@@ -80,15 +104,7 @@ pub fn change(state: &Path, actor: &str, p: TaskChange) -> Result<SharedTask> {
         }
     } else {
         let id = p.id.ok_or("task id required")?;
-        let task = query(
-            &tx,
-            &TaskListParams {
-                id: Some(id),
-                ..Default::default()
-            },
-        )?
-        .pop()
-        .ok_or("unknown task")?;
+        let task = get(id)?;
         if p.version.is_some_and(|v| v != task.version) {
             return Err("task changed, refresh before editing".into());
         }
@@ -107,6 +123,9 @@ pub fn change(state: &Path, actor: &str, p: TaskChange) -> Result<SharedTask> {
             t.status = TaskStatus::InProgress;
         }
         TaskAction::Assign | TaskAction::Update | TaskAction::Create => {
+            if matches!(p.action, TaskAction::Assign) && p.assignee.is_none() {
+                return Err("task assignee required".into());
+            }
             if actor != "owner" && actor != t.creator && t.assignee.as_deref() != Some(actor) {
                 return Err("claim this task before editing it".into());
             }
@@ -170,8 +189,15 @@ mod tests {
         let state = root.path();
         let op = |a, p| change(state, a, serde_json::from_value(p).unwrap());
         let parent = op("owner", json!({"action":"create","title":"Review"}))?;
+        assert!(
+            op(
+                "stranger",
+                json!({"action":"create","title":"block","parent_id":parent.id})
+            )
+            .is_err()
+        );
         let sub = op(
-            "bot",
+            "owner",
             json!({"action":"create","title":"Evidence","parent_id":parent.id}),
         )?;
         let claim = || json!({"action":"claim","id":sub.id});
@@ -200,6 +226,7 @@ mod tests {
         assert_eq!(
             list(
                 state,
+                "owner",
                 &TaskListParams {
                     status: Some(TaskStatus::Done),
                     ..Default::default()

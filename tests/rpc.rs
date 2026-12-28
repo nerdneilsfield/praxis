@@ -841,6 +841,19 @@ async fn workspace_bot_only_coordinates_its_own_directory() -> Result<()> {
             json!({"workspace":workspace,"config":config}),
         )
         .await?;
+    let hidden: Value = client
+        .request(
+            "tasks/change",
+            json!({"action":"create","title":"outside","assignee":other["session_id"]}),
+        )
+        .await?;
+    let hidden_id = hidden["id"].as_i64().unwrap();
+    let _: Value = client
+        .request(
+            "tasks/change",
+            json!({"action":"create","title":"inside","assignee":id}),
+        )
+        .await?;
     let outside = other["session_id"].as_str().unwrap();
     let turn: TurnStartResult = client
         .request(
@@ -866,6 +879,15 @@ async fn workspace_bot_only_coordinates_its_own_directory() -> Result<()> {
     let code = format!(
         r#"import os
 assert os.getcwd() == {sub:?}
+assert [task.title for task in await praxis.tasks.list()] == ['inside']
+assert not await praxis.tasks.list(id={hidden_id})
+for attempt in [praxis.tasks.claim({hidden_id}), praxis.tasks.create('block',parent_id={hidden_id})]:
+    try:
+        await attempt
+    except Exception as exc:
+        assert 'unknown task' in str(exc), exc
+    else:
+        raise AssertionError('task escaped workspace')
 assert await praxis.workspaces() == [{sub:?}]
 peer = await praxis.create_chat({sub:?})
 rows = await praxis.sessions()

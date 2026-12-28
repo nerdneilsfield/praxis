@@ -342,7 +342,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
 
   const parts = useMemo(() => partsFor(activeRecipe, values), [activeRecipe, values]);
   const renderedPrompt = parts
-    .map((part) => (part.field && !part.text ? "（未填写）" : part.text))
+    .map((part) => (part.field?.required && !part.text ? "（未填写）" : part.text))
     .join("")
     .trim();
 
@@ -372,13 +372,14 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
       .map((line) => line.trim())
       .filter(Boolean)
       .map((line) => {
-        const [k, lbl, tp] = line.split(":").map((s) => s.trim());
-        const key = (k || "input").replace(/[^\p{L}\p{N}_-]+/gu, "_") || "input";
+        const [k, lbl, tp, rule] = line.split(":").map((s) => s.trim());
+        const key = k || "input";
         const type: PromptFieldType = tp === "textarea" || tp === "select" ? tp : "text";
         return {
           key,
           label: lbl || key,
           type,
+          required: rule !== "optional" && rule !== "可选",
         };
       });
 
@@ -386,7 +387,6 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     const linked = detected.map((f) => ({
       ...f,
       ...fields.find((other) => other.key === f.key),
-      required: true,
     }));
     const created: PromptAppRecipe = {
       id: `custom-${Date.now()}`,
@@ -672,7 +672,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                 <div>
                   <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
                     高级选项 · 自定义字段标签（留空自动识别，每行一个{" "}
-                    <code className="mono">key:显示名称:text|textarea</code>）
+                    <code className="mono">key:显示名称:text|textarea</code>，可选字段在末尾加 <code>:optional</code>）
                   </label>
                   <textarea
                     rows={3}

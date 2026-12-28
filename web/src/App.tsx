@@ -361,6 +361,16 @@ const SplitSecondarySessionPane: React.FC<{
 
   return (
     <div
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes("Files")) e.preventDefault();
+      }}
+      onDrop={(e) => {
+        if (e.defaultPrevented || !e.dataTransfer.files.length) return;
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent("praxis:drop-files", {
+          detail: { files: Array.from(e.dataTransfer.files), sessionId, isPrimary: false },
+        }));
+      }}
       data-drop-pane="secondary"
       data-drop-session-id={sessionId}
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
@@ -3190,13 +3200,9 @@ export const App: React.FC = () => {
             if (files.length === 0) return;
             e.preventDefault();
             e.stopPropagation();
-            const targetEl = e.target as HTMLElement | null;
-            const secondaryPane = targetEl?.closest<HTMLElement>('[data-drop-pane="secondary"]');
-            const targetSessionId = secondaryPane?.dataset.dropSessionId || activeSessionId;
-            const targetIsPrimary = !secondaryPane;
             window.dispatchEvent(
               new CustomEvent("praxis:drop-files", {
-                detail: { files, sessionId: targetSessionId, isPrimary: targetIsPrimary },
+                detail: { files, sessionId: activeSessionId, isPrimary: true },
               }),
             );
           }}

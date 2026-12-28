@@ -1620,6 +1620,32 @@ mod tests {
     }
 
     #[test]
+    fn workspace_bot_scope_follows_nested_agents() -> Result<()> {
+        let fx = fixture();
+        let h = &fx.history;
+        h.db.execute(
+            "UPDATE sessions SET workspace_bot=1,bot_instructions='test' WHERE id=?1",
+            [&h.session],
+        )?;
+        let child = |parent: &str| {
+            History::create(
+                &h.workspace,
+                &fx.state,
+                &SessionConfig::default(),
+                &json!({}),
+                Some(parent),
+            )
+        };
+        let a = child(&h.session)?;
+        let b = child(&a.session)?;
+        assert_eq!(
+            bot_workspace(&fx.state, &b.session)?,
+            Some(h.workspace.to_string_lossy().into_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
     fn startup_names_only_missing_chats_and_keeps_their_handles() -> Result<()> {
         let fx = fixture();
         let fork = fx.history.fork()?;

@@ -235,6 +235,7 @@ fn slide(zip: &mut Package, part: &str) -> Result<Value> {
     if let Some((_, _, path)) = relationships(zip, part)?
         .iter()
         .find(|r| r.1.ends_with("/notesSlide"))
+        && zip.index_for_name(path).is_some()
     {
         let src = xml(zip, path)?;
         let doc = Document::parse(&src)?;
@@ -265,6 +266,9 @@ pub fn slides(path: &Path, selection: &Value) -> Result<Value> {
 pub fn slide_preview(path: &Path, page: usize) -> Result<Value> {
     let mut zip = Package::new(File::open(path)?)?;
     let order = slide_order(&mut zip)?;
+    if order.is_empty() {
+        return Ok(json!({"kind":"empty","pages":1,"message":"演示文稿没有幻灯片"}));
+    }
     Ok(
         json!({"kind":"slides","pages":order.len(),"slide":slide(&mut zip,order.get(page-1).ok_or("invalid slide")?)?}),
     )
@@ -333,6 +337,16 @@ pub fn excel(path: &Path, input: &Value, preview: bool) -> Result<Value> {
     } else {
         Some(book.worksheet_formula(name)?)
     };
+    if data.is_empty() && formulas.as_ref().is_none_or(|r| r.is_empty()) {
+        if preview {
+            return Ok(
+                json!({"kind":"excel","sheet":name,"sheets":names,"rows":[],"pages":1,"row":0,"column":0,"columns":0,"total":0}),
+            );
+        }
+        if input["cells"].is_null() {
+            return Ok(json!([]));
+        }
+    }
     let (mut last_row, mut last_col) = data.end().unwrap_or_default();
     if let Some((r, c)) = formulas.as_ref().and_then(|f| f.end()) {
         last_row = last_row.max(r);

@@ -86,7 +86,9 @@ impl Session {
             .0;
         let generate = move || -> Result<()> {
             cancel.check()?;
-            let mut chat = Chat::new(prepare_runtime(catalog.runtime(&model)?, &id), None)?;
+            let runtime = prepare_runtime(catalog.runtime(&model)?, &id);
+            let effort = model.effort.as_ref().map(|_| "low".to_string());
+            let mut chat = Chat::new(runtime, effort)?;
             chat.set_cancellation(cancel);
             let data = json!({"previous":previous, "message":message});
             let response = chat.respond(json!({

@@ -64,7 +64,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `relay/manage` | `op`（`list` \| `pair` \| `poll` \| `confirm` \| `cancel` \| `revoke`）及相关字段 | 仅限 Owner：列出 Relay 站点与已配对设备、为发起连接签发一次性配对邀请并核对指纹，或跨全部站点撤销设备 |
 | `bot/delivery` | 管理操作 `identity`、`grant`、`grants`、`revoke`、`bind` 或[投递与查询](python.md#跨主机投递与查询)中的 `op` 及相关字段 | 仅限 Owner：跨主机 Bot 投递密钥查询、目标授权与级联撤销、绑定、任务投递与状态查询 |
 | `session/review` | `session_id`、`turn_id`、`version`、`note`、`origin?` | 需 `message`。向指定版本的差异追加非空意见，快照失效后需先重新查看差异 |
-| `tasks/list` | `id?`、`assignee?`、`parent_id?`、`status?`、`origin?` | 返回本机共享的 `tasks`，过滤条件取交集。`self` 表示调用者。远程需要 `read` |
+| `tasks/list` | `id?`、`assignee?`、`parent_id?`、`status?`、`origin?` | 返回本机共享的 `tasks`，过滤条件取交集。`self` 表示调用者。工作区 Bot 及其子代理只看创建者或负责人属于该精确工作区的任务。远程需要 `read` |
 | `tasks/change` | `action`、`id?`、`title?`、`notes?`、`assignee?`、`parent_id?`、`start_date?`、`due_date?`、`status?`、`version?`、`client_msg_id?`、`origin?` | `create`、`claim`、`assign` 或 `update`，返回最新 `SharedTask`。日期按 `YYYY-MM-DD`，空字符串清除。认领和版本检查在同一写事务内完成。远程需要 `control` |
 | `bot/templates` | `origin?` | 返回与 Web 共用的 26 个内置模板，远程需要 `read` |
 | `bot/create` | `name`、`instructions?`、`workspace?`、`origin?`、`client_msg_id?` | 省略目录创建全局 Bot，传入 `workspace/list` 中的目录创建工作区 Bot。返回 `SessionCreateResult`，含 `session_id` 和实际运行目录 `workspace`。名称须唯一、非空且为单行。省略职责时默认为空字符串。远程创建需 `control` 和已授权目录 |
