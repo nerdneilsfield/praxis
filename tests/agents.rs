@@ -2399,12 +2399,11 @@ fn a_worker_worktree_is_created_and_removed_without_deleting_the_branch() -> Res
         )?,
         "praxis/rev"
     );
-    let notice = payloads(&layout.state, &parent_id, "inbox_queued")?;
+    // Child completion wakes waiters before the daemon posts the parent's report.
+    let notice = wait_payload(&layout.state, &parent_id, "inbox_queued")?;
     assert!(
-        notice.iter().any(|item| {
-            item["text"].as_str().is_some_and(|text| {
-                text.contains("worktree praxis/rev") && text.contains("commits 0")
-            })
+        notice["text"].as_str().is_some_and(|text| {
+            text.contains("worktree praxis/rev") && text.contains("commits 0")
         }),
         "{notice:?}"
     );

@@ -47,8 +47,19 @@ runs:
           source_sha=$BEFORE
           status=completed
         fi
-        run=$(gh api "$api/workflows/$workflow/runs?branch=master&event=push&head_sha=$source_sha&status=$status" --jq '.workflow_runs[0].id // empty')
+        # Manual prebuilds on master produce the same archives as a push.
+        run=$(gh api "$api/workflows/$workflow/runs?branch=master&head_sha=$source_sha&status=$status" \
+          --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")][0].id // empty')
         if [[ -n $run ]]; then
+          # Only a successful packaging job can provide a previous build.
+          # An unrelated failing test must still pass on the new commit.
+          if [[ $GITHUB_REF_TYPE == branch ]]; then
+            job='build (${{ inputs.variant }}, ${{ inputs.target }})'
+            if [[ $CI_TARGET == true ]]; then job='release-build (${{ inputs.variant }})'; fi
+            if [[ $RUNNER_OS == Windows ]]; then job=remote-windows; fi
+            jobs=$(gh api "$api/runs/$run/jobs" --jq '.jobs[] | select(.conclusion == "success") | .name')
+            grep -Fxq "$job" <<< "$jobs" || exit 0
+          fi
           artifact=$(gh api "$api/runs/$run/artifacts?name=$ARCHIVE" --jq '.artifacts[] | select(.expired == false) | .id')
           if [[ -n $artifact ]]; then echo "run=$run" >> "$GITHUB_OUTPUT"; fi
         fi
