@@ -16,38 +16,58 @@ runs:
         version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
         if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
         echo "VERSION=$version" >> "$GITHUB_ENV"
-    # The build ID includes the Git commit. Never restore an archive by prefix.
-    - uses: actions/cache/restore@v5
+    # Only promote a successful master push of this exact commit. A build
+    # archive is a workflow artifact, independent of the dependency cache quota.
+    - name: Locate the tested CLI archive
+      if: github.ref_type == 'tag'
       id: cli
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ARCHIVE: praxis-${{ inputs.variant }}-${{ inputs.target }}
+        CI_TARGET: ${{ startsWith(inputs.target, 'x86_64-unknown-linux') || runner.os == 'Windows' }}
+      run: |
+        workflow=release.yml
+        if [[ $CI_TARGET == true ]]; then workflow=ci.yml; fi
+        api="repos/$GITHUB_REPOSITORY/actions"
+        run=$(gh api "$api/workflows/$workflow/runs?branch=master&event=push&head_sha=$GITHUB_SHA&status=success" --jq '.workflow_runs[0].id // empty')
+        if [[ -n $run ]]; then
+          artifact=$(gh api "$api/runs/$run/artifacts?name=$ARCHIVE" --jq '.artifacts[] | select(.expired == false) | .id')
+          if [[ -n $artifact ]]; then echo "run=$run" >> "$GITHUB_OUTPUT"; fi
+        fi
+    - name: Reuse the tested CLI archive
+      if: steps.cli.outputs.run != ''
+      uses: actions/download-artifact@v8
       with:
+        github-token: ${{ github.token }}
+        run-id: ${{ steps.cli.outputs.run }}
+        name: praxis-${{ inputs.variant }}-${{ inputs.target }}
         path: dist/cli
-        key: cli-${{ github.sha }}-${{ inputs.target }}-${{ inputs.variant }}
-    - if: steps.cli.outputs.cache-hit != 'true'
+    - if: steps.cli.outputs.run == ''
       uses: dtolnay/rust-toolchain@stable
       with:
         targets: ${{ inputs.target }}
-    - if: steps.cli.outputs.cache-hit != 'true'
+    - if: steps.cli.outputs.run == ''
       uses: ./.github/actions/rust-cache
       with:
         # Both variants restore the same third-party dependencies. Keep the
         # pre-existing release cache names so upgrades start with a warm cache.
-        shared-key: ${{ runner.os == 'Windows' && 'build-remote-windows' || 'build' }}
-        key: ${{ runner.os != 'Windows' && format('{0}-full', inputs.target) || '' }}
-    - if: steps.cli.outputs.cache-hit != 'true' && runner.os == 'Linux'
+        shared-key: ${{ runner.os == 'Windows' && 'build-remote-windows' || format('{0}-full-build', inputs.target) }}
+    - if: steps.cli.outputs.run == '' && runner.os == 'Linux'
       uses: mlugg/setup-zig@v2
       with:
         version: 0.17.1
-    - if: steps.cli.outputs.cache-hit != 'true' && runner.os == 'Linux'
+    - if: steps.cli.outputs.run == '' && runner.os == 'Linux'
       uses: taiki-e/install-action@v2
       with:
         tool: cargo-zigbuild@0.25.0
-    - if: steps.cli.outputs.cache-hit != 'true'
+    - if: steps.cli.outputs.run == ''
       uses: actions/download-artifact@v8
       with:
         name: web-dist
         path: web/dist
     - name: Compile and package
-      if: steps.cli.outputs.cache-hit != 'true'
+      if: steps.cli.outputs.run == ''
       shell: bash
       env:
         TARGET: ${{ inputs.target }}
@@ -65,11 +85,6 @@ runs:
         ./scripts/package-release.sh "${package[@]}" "$TARGET"
         mkdir -p dist/cli
         if [[ $RUNNER_OS == Windows ]]; then mv praxis-*.zip dist/cli/; else mv praxis-*.tar.gz dist/cli/; fi
-    - if: steps.cli.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
-      uses: actions/cache/save@v5
-      with:
-        path: dist/cli
-        key: ${{ steps.cli.outputs.cache-primary-key }}
     - uses: actions/upload-artifact@v7
       with:
         compression-level: 0
