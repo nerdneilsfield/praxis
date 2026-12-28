@@ -1,3 +1,5 @@
+import { TabAction, TabMenu, tabStripWheel, useTabStrip, type MenuAnchor } from "./TabInteractions";
+import { sortByTabOrder } from "../utils/tabOrder";
 import { fuzzyMatch } from "./fuzzyMatch";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -8,6 +10,7 @@ import {
   Check,
   MessageSquare,
   Copy,
+  Columns2,
   ExternalLink,
   Filter,
   FolderOpen,
@@ -16,7 +19,6 @@ import {
   PinOff,
   Search,
   Terminal,
-  Trash2,
   X,
 } from "lucide-react";
 import { rpc } from "../rpc/connection";
@@ -142,6 +144,7 @@ export interface ComputeTabsInput {
   activeView?: string | null;
   openTabs: string[];
   openTerminalTabs: StandaloneTerminalTab[];
+  tabOrder: TabKey[];
   pinnedTabs: string[];
   activeSessionId: string | null;
   activeTerminalTabId: string | null;
@@ -218,7 +221,7 @@ export function computeVisibleTabs(input: ComputeTabsInput): {
     });
   }
 
-  // Sort pinned tabs first while preserving relative order inside pinned / unpinned groups
+  sortByTabOrder(items, input.tabOrder, tab => tab.key);
   items.sort((a, b) => (a.pinned ? 0 : 1) - (b.pinned ? 0 : 1));
 
   if (!input.workspaceScopedTabs || !input.selectedWorkspace) {
@@ -247,12 +250,6 @@ interface HoverState {
   rect: DOMRect;
 }
 
-interface ContextMenuState {
-  tab: TabItem;
-  x: number;
-  y: number;
-}
-
 interface RenameState {
   sessionId: string;
   value: string;
@@ -261,7 +258,7 @@ interface RenameState {
 }
 
 export interface TabBarProps {
-  onNew: (kind: "chat" | "tty", workspace?: string) => void;
+  onNew: (kind: "chat" | "tty", workspace?: string, after?: TabKey) => void;
   onActivate: () => void;
   sessionsById: Map<string, SessionSummary>;
   decisions: Record<string, PendingDecisionItem>;
@@ -290,13 +287,15 @@ export const TabBar: React.FC<TabBarProps> = ({
 
   const selectSession = useAppStore((s) => s.selectSession);
   const selectTerminalTab = useAppStore((s) => s.selectTerminalTab);
-  const closeTab = useAppStore((s) => s.closeTab);
+  const removeSessionUiState = useAppStore(s => s.removeSessionUiState);
   const togglePinTab = useAppStore((s) => s.togglePinTab);
   const setWorkspaceScopedTabs = useAppStore((s) => s.setWorkspaceScopedTabs);
-  const closeOtherTabs = useAppStore((s) => s.closeOtherTabs);
-  const closeTabsToRight = useAppStore((s) => s.closeTabsToRight);
-  const closeIdleSessionTabs = useAppStore((s) => s.closeIdleSessionTabs);
-  const closeAllUnpinnedTabs = useAppStore((s) => s.closeAllUnpinnedTabs);
+  const tabOrder = useAppStore(s => s.tabOrder);
+  const moveTab = useAppStore(s => s.moveTab);
+  const closeUnpinned = useAppStore(s => s.closeUnpinnedTabs);
+  const closeIdleSessionTabs = useAppStore(s => s.closeIdleSessionTabs);
+  const setSplitSecondary = useAppStore(s => s.setSplitSecondary);
+  const setViewMode = useAppStore(s => s.setViewMode);
   const pushToast = useAppStore((s) => s.pushToast);
   const desktopBridge = typeof window !== "undefined" ? window.praxisDesktop : undefined;
   const isLocalDesktop = desktopBridge?.profileKind === "local";
@@ -318,21 +317,18 @@ export const TabBar: React.FC<TabBarProps> = ({
   );
 
   const [hoverState, setHoverState] = useState<HoverState | null>(null);
-  const [createAt, setCreateAt] = useState<{x:number;y:number}|null>(null);
-  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [createAt, setCreateAt] = useState<MenuAnchor | null>(null);
   const [renameState, setRenameState] = useState<RenameState | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [managerOpen, setManagerOpen] = useState(false);
   const [resultIndex, setResultIndex] = useState(0);
   const [managerQuery, setManagerQuery] = useState("");
   const [managerRect, setManagerRect] = useState<DOMRect | null>(null);
-  useSuspendNativeBrowser(Boolean(contextMenu || renameState || managerOpen));
+  useSuspendNativeBrowser(Boolean(renameState || managerOpen));
 
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const activeTabRef = useRef<HTMLDivElement | null>(null);
   const managerBtnRef = useRef<HTMLButtonElement | null>(null);
   const managerPanelRef = useRef<HTMLDivElement | null>(null);
-  const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const renamePanelRef = useRef<HTMLDivElement | null>(null);
   const hoverCardRef = useRef<HTMLDivElement | null>(null);
   const hoverOpenTimerRef = useRef<number | null>(null);
@@ -358,7 +354,7 @@ export const TabBar: React.FC<TabBarProps> = ({
   const { allSorted, visible } = useMemo(
     () =>
       computeVisibleTabs({
-        openTabs, activeView,
+        openTabs, activeView, tabOrder,
         openTerminalTabs,
         pinnedTabs,
         activeSessionId,
@@ -372,7 +368,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         terminalInfoById,
       }),
     [
-      openTabs, activeView,
+      openTabs, activeView, tabOrder,
       openTerminalTabs,
       pinnedTabs,
       activeSessionId,
@@ -406,7 +402,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       : null;
 
   useLayoutEffect(() => {
-    const strip = scrollContainerRef.current;
+    const strip = activeTabRef.current?.parentElement;
     if (!strip) return;
     const reveal = () => activeTabRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
     const observer = new ResizeObserver(reveal);
@@ -414,21 +410,6 @@ export const TabBar: React.FC<TabBarProps> = ({
     if (activeTabRef.current) observer.observe(activeTabRef.current);
     return () => observer.disconnect();
   }, [activeKey, visible.length]);
-
-  // Horizontal wheel scrolling on tab strip
-  useEffect(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    const onWheel = (e: WheelEvent) => {
-      if (el.scrollWidth <= el.clientWidth) return;
-      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-        el.scrollLeft += e.deltaY;
-        e.preventDefault();
-      }
-    };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
-  }, []);
 
   const clearHoverTimers = useCallback(() => {
     if (hoverOpenTimerRef.current !== null) {
@@ -442,6 +423,15 @@ export const TabBar: React.FC<TabBarProps> = ({
   }, []);
 
   useEffect(() => () => clearHoverTimers(), [clearHoverTimers]);
+
+  const visibleKeys = visible.map(t => t.key);
+  const strip = useTabStrip(visibleKeys, (from, to) => moveTab(visibleKeys, from, to), pinnedTabs, () => {
+    clearHoverTimers();
+    setHoverState(null);
+  });
+  const contextMenu = strip.menu;
+  const menuIndex = contextMenu ? visibleKeys.indexOf(contextMenu.key) : -1;
+  const target = visible[menuIndex];
 
   const closeTerminalsBatch = useCallback((terminalIds: string[]) => {
     for (const id of terminalIds) {
@@ -481,14 +471,13 @@ export const TabBar: React.FC<TabBarProps> = ({
       try {
         await rpc.call("session/archive", { session_id: sessionId, archived: true });
         await queryClient.invalidateQueries({ queryKey: ["sessions"] });
-        closeTab(sessionId);
-        useAppStore.getState().removeSessionUiState(sessionId, { purge: false });
+        removeSessionUiState(sessionId, { purge: false });
         pushToast("ok", "已归档并关闭标签");
       } catch (err) {
         pushToast("error", `归档失败: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [clearHoverTimers, closeTab, pushToast, queryClient],
+    [clearHoverTimers, removeSessionUiState, pushToast, queryClient],
   );
 
   const submitRename = useCallback(async () => {
@@ -511,35 +500,17 @@ export const TabBar: React.FC<TabBarProps> = ({
     }
   }, [pushToast, queryClient, renameBusy, renameState]);
 
-  const handleCloseIdle = useCallback(() => {
-    const busyOrWaiting = collectBusyOrWaitingSessionIds(sessionsById, liveMetaEncoded, decisions);
-    const before = useAppStore.getState().openTabs.length;
-    closeIdleSessionTabs(busyOrWaiting, true);
-    const closed = before - useAppStore.getState().openTabs.length;
-    pushToast("info", closed > 0 ? `已清理 ${closed} 个空闲标签` : "没有可清理的空闲标签");
-  }, [closeIdleSessionTabs, decisions, liveMetaEncoded, pushToast, sessionsById]);
-
-  const handleCloseOthers = useCallback(
-    (keepKey: TabKey) => {
-      const { closedTerminalIds } = closeOtherTabs(keepKey);
-      closeTerminalsBatch(closedTerminalIds);
-    },
-    [closeOtherTabs, closeTerminalsBatch],
-  );
-
-  const handleCloseToRight = useCallback(
-    (pivotKey: TabKey) => {
-      const orderedKeys = visible.map((t) => t.key);
-      const { closedTerminalIds } = closeTabsToRight(orderedKeys, pivotKey);
-      closeTerminalsBatch(closedTerminalIds);
-    },
-    [closeTabsToRight, closeTerminalsBatch, visible],
-  );
-
-  const handleCloseAllUnpinned = useCallback(() => {
-    const { closedTerminalIds } = closeAllUnpinnedTabs();
+  const closeGroup = (tabs: TabItem[], keep?: TabKey) => {
+    const { closedTerminalIds } = closeUnpinned(tabs.map(t => t.key), keep);
     closeTerminalsBatch(closedTerminalIds);
-  }, [closeAllUnpinnedTabs, closeTerminalsBatch]);
+  };
+  const handleCloseIdle = () => {
+    const busy = collectBusyOrWaitingSessionIds(sessionsById, liveMetaEncoded, decisions);
+    const before = useAppStore.getState().openTabs.length;
+    closeIdleSessionTabs(busy, new Set(visibleKeys));
+    const closed = before - useAppStore.getState().openTabs.length;
+    pushToast("info", closed ? `已清理 ${closed} 个空闲标签` : "没有可清理的空闲标签");
+  };
 
   const copySessionField = useCallback(
     async (text: string, label: string) => {
@@ -558,9 +529,6 @@ export const TabBar: React.FC<TabBarProps> = ({
     if (!contextMenu && !managerOpen && !renameState) return;
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node;
-      if (contextMenu && contextMenuRef.current && !contextMenuRef.current.contains(target)) {
-        setContextMenu(null);
-      }
       if (renameState && renamePanelRef.current && !renamePanelRef.current.contains(target)) {
         setRenameState(null);
       }
@@ -579,14 +547,13 @@ export const TabBar: React.FC<TabBarProps> = ({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        setContextMenu(null);
         setRenameState(null);
         setManagerOpen(false);
         return;
       }
       if (
         contextMenu &&
-        contextMenu.tab.kind === "session" &&
+        target?.kind === "session" &&
         !renameState &&
         !managerOpen &&
         !e.metaKey &&
@@ -600,9 +567,9 @@ export const TabBar: React.FC<TabBarProps> = ({
         }
         e.preventDefault();
         e.stopPropagation();
-        const { title, id } = contextMenu.tab;
+        const { title, id } = target;
         const text = title && title !== id ? `${title} (${id})` : id;
-        setContextMenu(null);
+        strip.dismiss();
         void copySessionField(text, "名称与 Session ID");
       }
     };
@@ -612,7 +579,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [contextMenu, copySessionField, managerOpen, renameState]);
+  }, [contextMenu, target, copySessionField, managerOpen, renameState]);
 
   // Close hover card if any modal/menu opens
   useEffect(() => {
@@ -631,7 +598,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       const rect = el.getBoundingClientRect();
       hoverOpenTimerRef.current = window.setTimeout(() => {
         hoverOpenTimerRef.current = null;
-        if (!el.isConnected) return;
+        if (!el.isConnected || el.parentElement?.querySelector("[data-moving]")) return;
         const st = useAppStore.getState();
         const stillOpen =
           tab.kind === "session"
@@ -670,19 +637,23 @@ export const TabBar: React.FC<TabBarProps> = ({
   useEffect(() => {
     const open = (e: MouseEvent) => {
       if (e.defaultPrevented || !(e.target instanceof Element) || !e.target.closest(".workbench-nav") || e.target.closest("input, textarea, a, button, [role=menu]")) return;
-      e.preventDefault(); clearHoverTimers(); setHoverState(null); setContextMenu(null);
-      setCreateAt({x:Math.max(8,Math.min(window.innerWidth-184,e.clientX)), y:Math.max(8,Math.min(window.innerHeight-110,e.clientY))});
+      e.preventDefault();
+      clearHoverTimers();
+      setHoverState(null);
+      setCreateAt({ x: e.clientX, y: e.clientY, trigger: e.target as HTMLElement });
     };
-    const dismiss = (e:Event) => { if (!(e.target instanceof Element && e.target.closest('[data-tab-create]'))) setCreateAt(null) };
-    const escape = (e: KeyboardEvent) => { if(e.key==='Escape') setCreateAt(null) };
-    document.addEventListener('contextmenu',open); document.addEventListener('pointerdown',dismiss); document.addEventListener('keydown',escape);
-    return ()=>{document.removeEventListener('contextmenu',open); document.removeEventListener('pointerdown',dismiss); document.removeEventListener('keydown',escape)};
-  },[clearHoverTimers]);
-  const createItems = (workspace?:string) => (['chat','tty'] as const).map(kind=><button key={kind} role="menuitem" type="button"
-    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
-    onClick={()=>{setContextMenu(null);setCreateAt(null);onActivate();onNew(kind,workspace)}}>
-    {kind==='chat'?<MessageSquare size={14}/>:<Terminal size={14}/>}{kind==='chat'?'新建 Chat':'新建 TTY 终端'}
-  </button>);
+    document.addEventListener("contextmenu", open);
+    return () => document.removeEventListener("contextmenu", open);
+  }, [clearHoverTimers]);
+  const createItems = (tab?: TabItem) => (["chat", "tty"] as const).map(kind => (
+    <TabAction key={kind} onClick={() => {
+      onActivate();
+      onNew(kind, tab?.workspace, tab?.key);
+    }}>
+      {kind === "chat" ? <MessageSquare size={14}/> : <Terminal size={14}/>}
+      {kind === "chat" ? "新建 Chat" : "新建 TTY 终端"}
+    </TabAction>
+  ));
 
   const anyRunningOrWaiting = useMemo(
     () => allSorted.some((t) => t.kind === "session" && (t.busy || t.waiting)),
@@ -825,34 +796,6 @@ export const TabBar: React.FC<TabBarProps> = ({
     };
   }, [hoverState]);
 
-  // Compute clamped context menu coordinates
-  const contextMenuStyle = useMemo<React.CSSProperties | null>(() => {
-    if (!contextMenu || typeof window === "undefined") return null;
-    const hasWorkspace = Boolean(contextMenu.tab.workspace);
-    const showReveal = Boolean(isLocalDesktop && hasWorkspace);
-    const showEditorAndTerminal = Boolean(canOpenRemoteEditor && hasWorkspace);
-    const desktopActionsCount = (showReveal ? 1 : 0) + (showEditorAndTerminal ? 2 : 0);
-    const width =
-      desktopBridge?.profileKind === "ssh" && showEditorAndTerminal
-        ? 256
-        : desktopActionsCount > 0
-          ? 216
-          : 188;
-    const baseHeight = contextMenu.tab.kind === "session" ? 468 : 266;
-    const height = baseHeight + desktopActionsCount * 34;
-    const left = Math.max(8, Math.min(contextMenu.x, window.innerWidth - width - 8));
-    const top = Math.max(8, Math.min(contextMenu.y, window.innerHeight - height - 8));
-    return {
-      position: "fixed",
-      left: `${left}px`,
-      top: `${top}px`,
-      width: `${width}px`,
-      background: "var(--bg-surface)",
-      borderColor: "var(--border-strong)",
-      boxShadow: "var(--shadow-popover)",
-    };
-  }, [contextMenu, isLocalDesktop, canOpenRemoteEditor, desktopBridge?.profileKind]);
-
   // Compute desktop clamped popover coordinates for Tab Manager
   const managerDesktopStyle = useMemo<React.CSSProperties>(() => {
     if (typeof window === "undefined" || !managerRect) {
@@ -944,7 +887,10 @@ export const TabBar: React.FC<TabBarProps> = ({
     <div className="flex min-w-0 flex-1 items-center gap-1">
       {/* Scrollable tab strip */}
       <div
-        ref={scrollContainerRef}
+        ref={tabStripWheel}
+        onDoubleClick={e => {
+          if (e.target === e.currentTarget) { onActivate(); onNew("chat"); }
+        }}
         className="open-tabs praxis-no-scrollbar desktop-no-drag flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
       >
         {visible.map((tab) => {
@@ -963,13 +909,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                   closeSingleTab(tab);
                 }
               }}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                clearHoverTimers();
-                setHoverState(null);
-                setContextMenu({ tab, x: e.clientX, y: e.clientY });
-              }}
+              {...strip.rowProps(tab.key)}
               onMouseEnter={(e) => scheduleHoverOpen(tab, e.currentTarget)}
               onMouseLeave={scheduleHoverClose}
               className={`desktop-no-drag group flex h-7 max-w-[132px] shrink-0 items-center gap-1 px-2 py-0 sm:h-8 sm:max-w-[196px] ${
@@ -1019,8 +959,9 @@ export const TabBar: React.FC<TabBarProps> = ({
                   </span>
                 )}
               </button>
+              {strip.more(tab.key, tab.title)}
               <button
-                type="button"
+                type="button" data-tab-action
                 onClick={(e) => {
                   e.stopPropagation();
                   closeSingleTab(tab);
@@ -1263,127 +1204,57 @@ export const TabBar: React.FC<TabBarProps> = ({
           document.body,
         )}
 
-      {createAt && createPortal(<div data-tab-create role="menu" aria-label="新建标签" className="fixed z-[120] w-44 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-1 text-xs text-[var(--text-primary)] shadow-lg" style={{left:createAt.x,top:createAt.y}}>{createItems()}</div>,document.body)}
-      {/* Right-click Context Menu */}
-      {contextMenu &&
-        contextMenuStyle &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <div
-            ref={contextMenuRef}
-            role="menu"
-            className="praxis-animate-in z-[110] rounded-lg border p-1 text-xs"
-            style={{...contextMenuStyle,maxHeight:"calc(100dvh - 16px)",overflowY:"auto"}}
-          >
-          {createItems(contextMenu.tab.workspace)}
-          {contextMenu.tab.kind === 'session' && <button type="button" role="menuitem" title="同一会话，共享草稿，独立浏览位置" className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]" onClick={()=>{duplicateTab(contextMenu.tab.id);setContextMenu(null);onActivate()}}><Copy size={14}/>复制标签</button>}
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              togglePinTab(contextMenu.tab.key);
-              setContextMenu(null);
-            }}
-            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-          >
-            {contextMenu.tab.pinned ? (
-              <PinOff size={12} style={{ color: "var(--signal)" }} />
-            ) : (
-              <Pin size={12} style={{ color: "var(--signal)" }} />
-            )}
-            <span>{contextMenu.tab.pinned ? "取消置顶" : "置顶标签"}</span>
-          </button>
+      {createAt && <TabMenu anchor={createAt} label="新建标签" dismiss={() => setCreateAt(null)}>
+        {createItems()}
+      </TabMenu>}
 
-          {contextMenu.tab.kind === "session" && (
-            <>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  const { title, id } = contextMenu.tab;
-                  const text = title && title !== id ? `${title} (${id})` : id;
-                  setContextMenu(null);
-                  void copySessionField(text, "名称与 Session ID");
-                }}
-                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-              >
-                <Copy size={12} style={{ color: "var(--accent)" }} />
-                <span className="flex-1">复制名称与 ID</span>
-                <kbd
-                  className="mono rounded border px-1 text-[10px]"
-                  style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
-                >
-                  C
-                </kbd>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  const { title } = contextMenu.tab;
-                  setContextMenu(null);
-                  void copySessionField(title, "会话名称");
-                }}
-                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-              >
-                <Copy size={12} style={{ color: "var(--text-secondary)" }} />
-                <span>复制名称</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  const { id } = contextMenu.tab;
-                  setContextMenu(null);
-                  void copySessionField(id, "Session ID");
-                }}
-                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-              >
-                <Copy size={12} style={{ color: "var(--text-secondary)" }} />
-                <span>复制 Session ID</span>
-              </button>
-              <div className="my-1 border-t" style={{ borderColor: "var(--border-subtle)" }} />
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  const target = contextMenu.tab;
-                  setContextMenu(null);
-                  setRenameState({
-                    sessionId: target.id,
-                    value: target.title,
-                    x: contextMenu.x,
-                    y: contextMenu.y,
-                  });
-                }}
-                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-              >
-                <Pencil size={12} style={{ color: "var(--accent)" }} />
-                <span>重命名</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  const sid = contextMenu.tab.id;
-                  setContextMenu(null);
-                  void archiveAndCloseSession(sid);
-                }}
-                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-              >
-                <Archive size={12} style={{ color: "var(--text-secondary)" }} />
-                <span>归档并关闭</span>
-              </button>
-            </>
+      {contextMenu && target && (
+        <TabMenu anchor={contextMenu} label={target.title} dismiss={strip.dismiss}>
+          {strip.movement}
+          {createItems(target)}
+          {target.kind === "session" && <>
+            <TabAction title="同一会话，共享草稿，独立浏览位置" onClick={() => {
+              duplicateTab(target.view);
+              onActivate();
+            }}><Copy size={14}/>复制标签</TabAction>
+            {!target.archived && activeSessionId && <TabAction onClick={() => {
+              setViewMode("chat");
+              setSplitSecondary({ kind: "session", targetId: target.id });
+              onActivate();
+            }}><Columns2 size={14}/>在分屏中打开</TabAction>}
+          </>}
+          <TabAction onClick={() => togglePinTab(target.key)}>
+            {target.pinned ? <PinOff size={14}/> : <Pin size={14}/>}
+            {target.pinned ? "取消置顶" : "置顶标签"}
+          </TabAction>
+          <div className="my-1 border-t border-[var(--border-subtle)]" />
+          {target.kind === "session" ? <>
+            <TabAction onClick={() => void copySessionField(target.title && target.title !== target.id
+              ? `${target.title} (${target.id})` : target.id, "名称与 Session ID")}>
+              <Copy size={12}/><span className="flex-1">复制名称与 ID</span><kbd className="mono">C</kbd>
+            </TabAction>
+            <TabAction onClick={() => void copySessionField(target.title, "会话名称")}><Copy size={12}/>复制名称</TabAction>
+            <TabAction onClick={() => void copySessionField(target.id, "Session ID")}><Copy size={12}/>复制 Session ID</TabAction>
+            <TabAction onClick={() => setRenameState({ sessionId: target.id, value: target.title, x: contextMenu.x, y: contextMenu.y })}>
+              <Pencil size={12}/>重命名
+            </TabAction>
+            {!target.archived && <TabAction onClick={() => void archiveAndCloseSession(target.id)}>
+              <Archive size={12}/>归档并关闭
+            </TabAction>}
+          </> : (
+            <TabAction onClick={() => void copySessionField(target.id, "终端 ID")}><Copy size={12}/>复制终端 ID</TabAction>
           )}
+          {target.workspace && <TabAction onClick={() => void copySessionField(target.workspace, "工作区路径")}>
+            <FolderOpen size={12}/>复制工作区路径
+          </TabAction>}
 
-          {isLocalDesktop && desktopBridge && contextMenu.tab.workspace && (
+          {isLocalDesktop && desktopBridge && target.workspace && (
             <button
               type="button"
               role="menuitem"
               onClick={() => {
-                const ws = contextMenu.tab.workspace;
-                setContextMenu(null);
+                const ws = target.workspace;
+
                 void desktopBridge
                   .revealInFolder(ws)
                   .then((res) => {
@@ -1400,14 +1271,14 @@ export const TabBar: React.FC<TabBarProps> = ({
             </button>
           )}
 
-          {canOpenRemoteEditor && desktopBridge && contextMenu.tab.workspace && (
+          {canOpenRemoteEditor && desktopBridge && target.workspace && (
             <>
               <button
                 type="button"
                 role="menuitem"
                 onClick={() => {
-                  const ws = contextMenu.tab.workspace;
-                  setContextMenu(null);
+                  const ws = target.workspace;
+
                   void desktopBridge
                     .openInEditor(ws)
                     .then((res) => {
@@ -1430,8 +1301,8 @@ export const TabBar: React.FC<TabBarProps> = ({
                 type="button"
                 role="menuitem"
                 onClick={() => {
-                  const ws = contextMenu.tab.workspace;
-                  setContextMenu(null);
+                  const ws = target.workspace;
+
                   void desktopBridge
                     .openInTerminal(ws)
                     .then((res) => {
@@ -1451,57 +1322,23 @@ export const TabBar: React.FC<TabBarProps> = ({
 
           <div className="my-1 border-t" style={{ borderColor: "var(--border-subtle)" }} />
 
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              const key = contextMenu.tab.key;
-              setContextMenu(null);
-              handleCloseOthers(key);
-            }}
-            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-          >
-            <Trash2 size={12} style={{ color: "var(--text-muted)" }} />
-            <span>关闭其他标签</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              const key = contextMenu.tab.key;
-              setContextMenu(null);
-              handleCloseToRight(key);
-            }}
-            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-          >
-            <Trash2 size={12} style={{ color: "var(--text-muted)" }} />
-            <span>关闭右侧标签</span>
-          </button>
-          <button type="button" role="menuitem"
-            onClick={() => { setContextMenu(null); handleCloseAllUnpinned(); }}
-            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]">
-            <Trash2 size={12} style={{ color: "var(--text-muted)" }} />
-            <span>关闭所有未置顶标签</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              const target = contextMenu.tab;
-              setContextMenu(null);
-              closeSingleTab(target);
-            }}
-            className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-            style={{ color: "var(--danger)" }}
-          >
-            <X size={12} />
-            <span>关闭标签</span>
-          </button>
-          </div>,
-          document.body,
-        )}
+          {[
+            { label: "关闭其他标签", tabs: visible.filter(t => t !== target) },
+            { label: contextMenu.vertical ? "关闭上方标签" : "关闭左侧标签", tabs: visible.slice(0, menuIndex) },
+            { label: contextMenu.vertical ? "关闭下方标签" : "关闭右侧标签", tabs: visible.slice(menuIndex + 1) },
+            { label: "关闭所有未置顶标签", tabs: visible, all: true },
+          ].map(({ label, tabs, all }) => {
+            const closing = tabs.filter(t => !t.pinned);
+            const terminals = closing.filter(t => t.kind === "terminal").length;
+            return <TabAction key={label} disabled={!closing.length}
+              onClick={() => closeGroup(tabs, all ? undefined : target.key)}>
+              <span className="flex-1">{label}</span>
+              {terminals > 0 && <span className="text-[10px] text-[var(--warn)]">含 {terminals} 个终端</span>}
+            </TabAction>;
+          })}
+          <TabAction onClick={() => closeSingleTab(target)}><X size={12}/>{target.kind === "terminal" ? "关闭终端" : "关闭标签"}</TabAction>
+        </TabMenu>
+      )}
 
       {/* Lightweight inline rename popover */}
       {renameState &&
@@ -1646,7 +1483,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                   type="button"
                   disabled={!activeKey}
                   onClick={() => {
-                    if (activeKey) handleCloseOthers(activeKey);
+                    if (activeKey) closeGroup(visible, activeKey);
                   }}
                   className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)] disabled:opacity-40"
                   style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
@@ -1656,7 +1493,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={handleCloseAllUnpinned}
+                  onClick={() => closeGroup(visible)}
                   className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
                   style={{ borderColor: "var(--border-subtle)", color: "var(--danger)" }}
                   title="关闭全部未置顶标签"

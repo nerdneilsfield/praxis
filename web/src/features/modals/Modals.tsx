@@ -63,13 +63,11 @@ import {
   JAPANESE_PALETTES,
   activeChatTab, tabSession,
   parseTabKey,
-  sessionTabKey,
-  terminalTabKey,
   useAppStore,
   type StatusModalTab,
-  type TabKey,
 } from "../../stores/app";
-import { collectBusyOrWaitingSessionIds, workspaceDotColor } from "../../components/TabBar";
+import { sortByTabOrder } from "../../utils/tabOrder";
+import { collectBusyOrWaitingSessionIds, computeVisibleTabs, workspaceDotColor } from "../../components/TabBar";
 import { SLASH_COMMANDS } from "../chat/slashCommands";
 import { copyText } from "@/utils/clipboard";
 import { ConfigSettings, DaemonStatusView, TimeoutSettings } from "./DaemonStatusView";
@@ -336,7 +334,7 @@ export const Modals: React.FC<{
   const activeView = useAppStore(activeChatTab);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const activeTerminalTabId = useAppStore((s) => s.activeTerminalTabId);
-  const openTabs = useAppStore((s) => s.openTabs);
+  const tabOrder = useAppStore(s => s.tabOrder);
   const openTerminalTabs = useAppStore((s) => s.openTerminalTabs);
   const tabMru = useAppStore((s) => s.tabMru);
   const pinnedTabs = useAppStore((s) => s.pinnedTabs);
@@ -613,36 +611,8 @@ export const Modals: React.FC<{
       sessionMap.set(s.session_id, s);
     }
     const terminalMap = new Map(openTerminalTabs.map((t) => [t.id, t]));
-    const openSessionSet = new Set(openTabs);
-    const openTerminalSet = new Set(openTerminalTabs.map((t) => t.id));
     const pinnedSet = new Set(pinnedTabs);
-    const mruOrderedKeys: TabKey[] = [];
-    const seenMru = new Set<string>();
-    for (const key of tabMru) {
-      const parsed = parseTabKey(key);
-      if (!parsed || seenMru.has(key)) continue;
-      if (
-        (parsed.kind === "session" && openSessionSet.has(parsed.id)) ||
-        (parsed.kind === "terminal" && openTerminalSet.has(parsed.id))
-      ) {
-        seenMru.add(key);
-        mruOrderedKeys.push(key as TabKey);
-      }
-    }
-    for (const sid of openTabs) {
-      const key = sessionTabKey(sid);
-      if (!seenMru.has(key)) {
-        seenMru.add(key);
-        mruOrderedKeys.push(key);
-      }
-    }
-    for (const term of openTerminalTabs) {
-      const key = terminalTabKey(term.id);
-      if (!seenMru.has(key)) {
-        seenMru.add(key);
-        mruOrderedKeys.push(key);
-      }
-    }
+    const mruOrderedKeys = sortByTabOrder(tabOrder.slice(), tabMru, key => key);
 
     const activeSessionSummary = activeSessionId ? sessionMap.get(activeSessionId) : undefined;
     const isActiveArchived = activeSessionSummary?.archived_at != null;
@@ -775,7 +745,8 @@ export const Modals: React.FC<{
                       st.decisions,
                     );
                     const before = st.openTabs.length;
-                    closeIdleSessionTabs(busyOrWaiting, true);
+                    const { visible } = computeVisibleTabs({ ...st, activeView: activeChatTab(st), sessionsById: sessionMap });
+                    closeIdleSessionTabs(busyOrWaiting, new Set(visible.map(tab => tab.key)));
                     const closed = before - useAppStore.getState().openTabs.length;
                     pushToast("info", closed > 0 ? `已清理 ${closed} 个空闲标签` : "没有可清理的空闲标签");
                     close();

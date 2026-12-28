@@ -42,6 +42,8 @@ const SHORTCUT_SECTIONS: ShortcutSection[] = [
       { keys: "Alt + 7..9", desc: "快速切换顶部第 7–9 个已打开标签页" },
       { keys: "Cmd/Ctrl + Shift + L", desc: "搜索已打开的标签，↑ / ↓ 选择，Enter 切换" },
       { keys: "Ctrl + Shift + [ / ]", desc: "按标签栏顺序向左 / 右循环切换" },
+      { keys: "Alt + Shift + 方向键", desc: "移动聚焦的标签，用 Home / End 代替方向键移到组首或组尾" },
+      { keys: "Shift + F10", desc: "打开聚焦标签的菜单，方向键选择，Enter 执行" },
       { keys: "Alt + /", desc: "按最近使用顺序 (MRU) 切换标签页" },
       { keys: "↑ / ↓ (空输入框)", desc: "翻阅历史发送记录" },
     ],

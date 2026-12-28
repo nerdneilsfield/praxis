@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { UploadTable } from "../rpc/auth";
 import {
   activeChatTab,
+  createAppStore,
+  memoryStorage,
   computeCommittedBytesForTurn,
   decisionKey,
   JAPANESE_PALETTES,
@@ -575,7 +578,7 @@ describe("app store session synchronization invariants", () => {
       "keep-global",
     ]);
 
-    store.closeTabsToRight(["session:tab-a", "session:tab-c"], "session:tab-a");
+    store.closeUnpinnedTabs(["session:tab-c"], "session:tab-a");
     expect(useAppStore.getState().pendingComposerAttaches.map((x) => x.text)).toEqual([
       "keep-a",
       "keep-global",
@@ -1170,7 +1173,7 @@ describe("app store session synchronization invariants", () => {
     store.openTerminalTab({ id: "pinned", title: "sh", workspace: "/repo" });
     store.togglePinTab(pinned);
     store.selectSession("right");
-    store.closeTabsToRight([pinned, pivot, sessionTabKey("right")], pivot);
+    store.closeUnpinnedTabs([pinned, pivot, sessionTabKey("right")], pivot);
     expect(useAppStore.getState().tabMru[0]).toBe(pivot);
     store.closeTerminalTab("pinned");
     store.closeTab("pivot");
@@ -1265,4 +1268,41 @@ test("duplicate Chat views share the session, not their tab identity",()=>{
  expect(get().drafts.source.text).toBe("keep");
  store.selectSession("other");store.selectSession("source");expect(activeChatTab(get())).toBe(view);
  store.duplicateTab("source");store.closeTab("source");expect(get().openTabs.some(id=>id.startsWith("source"))).toBe(false);
+});
+
+test("mixed tab order survives reload without moving hidden tabs, focus or another host", () => {
+  const storage = memoryStorage();
+  const create = (source = storage) => createAppStore({ storage: source, uploads: new UploadTable() });
+  const host = create();
+  const other = create(memoryStorage());
+  const a = sessionTabKey("a"), b = sessionTabKey("b"), hidden = sessionTabKey("hidden");
+  const term = terminalTabKey("sh");
+  const state = host.getState();
+  for (const store of [host, other]) {
+    const actions = store.getState();
+    actions.selectSession("a");
+    actions.selectSession("hidden");
+    actions.openTerminalTab({ id: "sh", title: "sh", workspace: "/a" });
+    actions.selectSession("b");
+  }
+  state.duplicateTab("a");
+  const view = activeChatTab(host.getState())!;
+  const copy = sessionTabKey(view);
+  expect(host.getState().tabOrder).toEqual([a, copy, hidden, term, b]);
+  const mru = host.getState().tabMru;
+  state.togglePinTab(a);
+  state.moveTab([a, copy, term, b], term, a);
+  expect(host.getState().tabOrder[0]).toBe(a);
+  state.moveTab([a, copy, term, b], copy, b);
+  expect(host.getState().tabOrder).toEqual([a, term, hidden, b, copy]);
+  expect(host.getState().tabMru).toBe(mru);
+  expect(other.getState().tabOrder).toEqual([a, hidden, term, b]);
+  expect(activeChatTab(create().getState())).toBe(view);
+  state.replaceTerminalTab("sh", { id: "new", title: "new", workspace: "/a" });
+  expect(create().getState().tabOrder).toEqual([a, terminalTabKey("new"), hidden, b, copy]);
+  expect(state.closeUnpinnedTabs([a, terminalTabKey("new"), b], copy).closedTerminalIds).toEqual(["new"]);
+  expect(create().getState().tabOrder).toEqual([a, hidden, copy]);
+  state.closeChatView(view);
+  state.pruneDeletedSessions(new Set(["a"]));
+  expect(create().getState().tabOrder).toEqual([a]);
 });

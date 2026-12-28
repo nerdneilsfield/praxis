@@ -40,7 +40,9 @@ import {
 import { rpc, useConnection } from "../../rpc/connection";
 import { RpcError, newClientMsgId } from "../../rpc/client";
 import { rawWorkspaceFileUrl } from "../../rpc/auth";
-import { useAppStore } from "../../stores/app";
+import { useAppStore, loadStringArray, saveStringArrayPref } from "../../stores/app";
+import { TabAction, TabMenu, tabStripWheel, useTabStrip } from "../../components/TabInteractions";
+import { moveInGroup, sortByTabOrder } from "../../utils/tabOrder";
 import { RichMarkdown } from "../../components/RichMarkdown";
 import { DiffViewer } from "../../components/DiffViewer";
 import { ZoomLightbox, useZoomPan } from "../../components/ZoomLightbox";
@@ -674,7 +676,7 @@ function resolveDesktopFilePath(workspace: string, filePath: string): string {
     return filePath;
   }
   const cleanWs = workspace.replace(/\/+$/, "");
-  return cleanWs ? `${cleanWs}/${filePath}` : filePath;
+  return workspace ? `${cleanWs}/${filePath}` : filePath;
 }
 
 const InlineImagePreview: React.FC<{
@@ -854,7 +856,9 @@ export const FileWorkbenchPanel: React.FC<{
   fullScreen?: boolean;
   onToggleFullScreen?: () => void;
 }> = ({ sessionId, workspace, fullScreen = false, onToggleFullScreen }) => {
-  const cacheKey = fileWorkspaceKey(useConnection().key, workspace);
+  const connection = useConnection();
+  const cacheKey = fileWorkspaceKey(connection.key, workspace);
+  const orderKey = `praxis-file-tab-order:${workspace}`;
   const openFileTarget = useAppStore((s) => s.openFileTarget);
   const clearOpenFileTarget = useAppStore((s) => s.clearOpenFileTarget);
   const appendToDraft = useAppStore((s) => s.appendToDraft);
@@ -880,8 +884,22 @@ export const FileWorkbenchPanel: React.FC<{
   const [lineWrap, setLineWrap] = useState(
     () => typeof window !== "undefined" && window.innerWidth < 768,
   );
-  const [tabs, setTabs] = useState<OpenFileTab[]>(() => cached?.tabs ?? []);
+  const ordered = (items: OpenFileTab[]) =>
+    sortByTabOrder(items, loadStringArray(connection.storage, orderKey), t => t.path);
+  const [tabs, setTabs] = useState<OpenFileTab[]>(() => ordered(cached?.tabs.slice() ?? []));
   const [activePath, setActivePath] = useState<string | null>(() => cached?.activePath ?? null);
+  const paths = tabs.map(t => t.path);
+  const strip = useTabStrip(paths, (from, to) => {
+    const order = moveInGroup(paths, paths, from, to);
+    saveStringArrayPref(connection.storage, orderKey, order);
+    setTabs(prev => sortByTabOrder(prev.slice(), order, t => t.path));
+  });
+  const menuIndex = strip.menu ? paths.indexOf(strip.menu.key) : -1;
+  const menuTab = tabs[menuIndex];
+  const activeFileRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    activeFileRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activePath, showBrowser]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [showToc, setShowToc] = useState(false);
@@ -1085,9 +1103,8 @@ export const FileWorkbenchPanel: React.FC<{
     });
   }, [cacheKey]);
 
-  const patchActiveTab = (patch: Partial<OpenFileTab>) => {
-    if (!activePath) return;
-    setTabs((prev) => prev.map((t) => (t.path === activePath ? { ...t, ...patch } : t)));
+  const patchTab = (patch: Partial<OpenFileTab>, path = activePath) => {
+    setTabs((prev) => prev.map((t) => (t.path === path ? { ...t, ...patch } : t)));
   };
 
   const updateActiveTabContent = (val: string) => {
@@ -1207,7 +1224,7 @@ export const FileWorkbenchPanel: React.FC<{
         const exists = prev.some((t) => t.path === versionedTab.path);
         return exists
           ? prev.map((t) => (t.path === versionedTab.path ? versionedTab : t))
-          : [...prev, versionedTab];
+          : ordered([...prev, versionedTab]);
       });
       setActivePath(versionedTab.path);
       setShowBrowser(false);
@@ -1492,7 +1509,7 @@ export const FileWorkbenchPanel: React.FC<{
           : sharedDirty;
       setTabs((prev) => {
         const exists = prev.some((t) => t.path === relPath);
-        return exists ? prev.map((t) => (t.path === relPath ? nextTab : t)) : [...prev, nextTab];
+        return exists ? prev.map((t) => (t.path === relPath ? nextTab : t)) : ordered([...prev, nextTab]);
       });
       setActivePath(relPath);
       setShowBrowser(false);
@@ -1555,36 +1572,36 @@ export const FileWorkbenchPanel: React.FC<{
     return () => clearInterval(timer);
   }, [activeTab?.path, activeTab?.logFollow, activeTab?.truncatedInfo, workspace]);
 
-  const saveFile = async (forceOverwrite = false) => {
-    if (!activeTab || isTabReadOnly(activeTab)) return;
+  const saveFile = async (forceOverwrite = false, file = activeTab) => {
+    if (!file || isTabReadOnly(file)) return;
     setSaving(true);
     try {
-      const expected = forceOverwrite ? activeTab.conflictDiskRev : activeTab.revision;
+      const expected = forceOverwrite ? file.conflictDiskRev : file.revision;
       const res = await rpc.call("workspace/fileWrite", {
         workspace,
-        path: activeTab.path,
+        path: file.path,
         expected_revision: expected,
         bytes_base64: encodeUtf8Base64(
-          activeTab.content,
-          activeTab.lineEnding,
-          activeTab.hasBom,
-          activeTab.mixedLineMeta,
+          file.content,
+          file.lineEnding,
+          file.hasBom,
+          file.mixedLineMeta,
         ),
       });
       const nextLineState =
-        activeTab.lineEnding === "mixed"
+        file.lineEnding === "mixed"
           ? normalizeLineEndings(
-              restoreLineEndings(activeTab.content, activeTab.lineEnding, activeTab.mixedLineMeta),
+              restoreLineEndings(file.content, file.lineEnding, file.mixedLineMeta),
             )
-          : { lineEnding: activeTab.lineEnding, mixedLineMeta: undefined };
-      const savedVersion = activeTab.editVersion ?? 0;
-      clearWorkspaceDirtyTab(cacheKey, activeTab.path, savedVersion, {
+          : { lineEnding: file.lineEnding, mixedLineMeta: undefined };
+      const savedVersion = file.editVersion ?? 0;
+      clearWorkspaceDirtyTab(cacheKey, file.path, savedVersion, {
         sourcePanelId: instanceIdRef.current ?? undefined,
         skipSyncNotify: true,
       });
-      patchActiveTab({
+      patchTab({
         revision: res.revision,
-        savedContent: activeTab.content,
+        savedContent: file.content,
         lineEnding: nextLineState.lineEnding,
         mixedLineMeta: nextLineState.mixedLineMeta,
         editVersion: nextFileEditVersion(),
@@ -1592,23 +1609,25 @@ export const FileWorkbenchPanel: React.FC<{
         conflictDiskRev: null,
         externalChangedRev: null,
         dismissedExternalRev: null,
-      });
-      setConfirmRefreshPath(null);
-      setConfirmClosePath((cur) => (cur === activeTab.path ? null : cur));
+      }, file.path);
+      setConfirmRefreshPath(cur => cur === file.path ? null : cur);
+      setConfirmClosePath((cur) => (cur === file.path ? null : cur));
       void queryClient.invalidateQueries({ queryKey: ["workspace-git-status", workspace] });
-      pushToast("ok", `已保存 ${activeTab.path}`);
+      pushToast("ok", `已保存 ${file.path}`);
     } catch (err) {
       if (err instanceof RpcError && err.dataCode === "conflict") {
+        setActivePath(file.path);
+        setShowBrowser(false);
         // Fetch disk copy so user can inspect real diff before overwriting
         try {
-          const latest = await rpc.call("workspace/fileRead", { workspace, path: activeTab.path });
-          const decoded = decodeBase64ForTab(latest.bytes_base64 ?? "", activeTab.path);
-          patchActiveTab({
+          const latest = await rpc.call("workspace/fileRead", { workspace, path: file.path });
+          const decoded = decodeBase64ForTab(latest.bytes_base64 ?? "", file.path);
+          patchTab({
             conflictDiskContent: decoded.kind !== "binary" ? decoded.text : "(二进制内容)",
             conflictDiskRev: latest.revision,
-          });
+          }, file.path);
         } catch {
-          patchActiveTab({ conflictDiskContent: "(无法读取磁盘版本)", conflictDiskRev: null });
+          patchTab({ conflictDiskContent: "(无法读取磁盘版本)", conflictDiskRev: null }, file.path);
         }
         pushToast("warn", "文件已在磁盘上变更，请查看下方对比后选择覆盖、重载或另存为");
       } else {
@@ -1673,7 +1692,7 @@ export const FileWorkbenchPanel: React.FC<{
         externalChangedRev: null,
         dismissedExternalRev: null,
       };
-      setTabs((prev) => [...prev.filter((t) => t.path !== nextPath), newTab]);
+      setTabs((prev) => ordered([...prev.filter((t) => t.path !== nextPath), newTab]));
       setActivePath(nextPath);
       void queryClient.invalidateQueries({ queryKey: ["workspace-files", workspace] });
       void queryClient.invalidateQueries({ queryKey: ["workspace-git-status", workspace] });
@@ -1684,6 +1703,25 @@ export const FileWorkbenchPanel: React.FC<{
     }
   };
 
+  const removeFileTabs = (closing: OpenFileTab[]) => {
+    const removed = new Set(closing.map(t => t.path));
+    const next = tabs.filter(t => !removed.has(t.path));
+    setTabs(next);
+    if (confirmClosePath && removed.has(confirmClosePath)) setConfirmClosePath(null);
+    if (confirmRefreshPath && removed.has(confirmRefreshPath)) setConfirmRefreshPath(null);
+    if (activePath && removed.has(activePath)) {
+      const index = tabs.findIndex(t => t.path === activePath);
+      const neighbour = tabs.slice(index + 1).find(t => !removed.has(t.path)) ?? next.at(-1);
+      setActivePath(neighbour?.path ?? null);
+      if (!neighbour) setShowBrowser(true);
+    }
+  };
+
+  const copyFilePath = async (path: string) => {
+    const ok = await copyText(path);
+    pushToast(ok ? "ok" : "error", ok ? "已复制路径" : "复制路径失败");
+  };
+
   const performCloseTab = (path: string) => {
     const target = tabs.find((t) => t.path === path);
     if (target && isTabDirty(target)) {
@@ -1691,19 +1729,12 @@ export const FileWorkbenchPanel: React.FC<{
         sourcePanelId: instanceIdRef.current ?? undefined,
       });
     }
-    const next = tabs.filter((t) => t.path !== path);
-    setTabs(next);
-    setConfirmClosePath((cur) => (cur === path ? null : cur));
-    setConfirmRefreshPath((cur) => (cur === path ? null : cur));
-    if (activePath === path) {
-      setActivePath(next[next.length - 1]?.path ?? null);
-      if (next.length === 0) setShowBrowser(true);
-    }
+    if (target) removeFileTabs([target]);
   };
 
   const closeFileTab = (path: string) => {
     const target = tabs.find((t) => t.path === path);
-    if (target && !isTabReadOnly(target) && target.content !== target.savedContent) {
+    if (target && isTabDirty(target)) {
       if (confirmClosePath === path) {
         performCloseTab(path);
       } else {
@@ -1873,7 +1904,7 @@ export const FileWorkbenchPanel: React.FC<{
         readOnly={Boolean(filteredLogInfo) || isTabReadOnly(activeTab)}
         wrap={lineWrap}
         pendingLine={activeTab.pendingLine}
-        onJump={() => patchActiveTab({ pendingLine: null })}
+        onJump={() => patchTab({ pendingLine: null })}
         onChange={updateActiveTabContent}
         matches={findMatches}
         matchIndex={findIndex}
@@ -2096,14 +2127,20 @@ export const FileWorkbenchPanel: React.FC<{
           <span>目录</span>
         </button>
 
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+        <div ref={tabStripWheel} className="file-tabs flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
           {tabs.map((t) => {
             const isAct = t.path === activePath && (fullScreen || !showBrowser);
-            const isDirty = !isTabReadOnly(t) && t.content !== t.savedContent;
+            const isDirty = isTabDirty(t);
             const shortName = t.path.split("/").pop() || t.path;
             return (
               <div
                 key={t.path}
+                ref={isAct ? activeFileRef : undefined}
+                {...strip.rowProps(t.path)}
+                onMouseDown={e => { if (e.button === 1) e.preventDefault(); }}
+                onAuxClick={e => {
+                  if (e.button === 1) { e.preventDefault(); closeFileTab(t.path); }
+                }}
                 className={`flex max-w-[180px] shrink-0 items-center gap-1 rounded border px-2 py-0.5 ${isAct ? "praxis-tab-active" : ""}`}
                 style={{
                   borderColor: isAct ? "var(--border-strong)" : "transparent",
@@ -2129,6 +2166,7 @@ export const FileWorkbenchPanel: React.FC<{
                   }}
                   className="mono flex min-w-0 items-center gap-1 truncate text-[11px]"
                   title={t.path}
+                  aria-current={isAct ? "page" : undefined}
                 >
                   {isDirty && (
                     <span
@@ -2138,8 +2176,9 @@ export const FileWorkbenchPanel: React.FC<{
                   )}
                   <span className="truncate">{shortName}</span>
                 </button>
+                {strip.more(t.path, shortName)}
                 <button
-                  type="button"
+                  type="button" data-tab-action
                   onClick={() => closeFileTab(t.path)}
                   className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1.5 opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100 [@media(hover:none)]:opacity-85 sm:min-h-0 sm:min-w-0 sm:p-0.5"
                   aria-label={`关闭 ${shortName}`}
@@ -2169,6 +2208,33 @@ export const FileWorkbenchPanel: React.FC<{
           </button>
         )}
       </div>
+
+      {strip.menu && menuTab && (
+        <TabMenu anchor={strip.menu} label={menuTab.path} dismiss={strip.dismiss}>
+          {strip.movement}
+          {!isTabReadOnly(menuTab) && <TabAction disabled={saving || !isTabDirty(menuTab)}
+            onClick={() => void saveFile(false, menuTab)}><Save size={13}/>保存文件</TabAction>}
+          {!isExternalWorkspacePath(menuTab.path) && <>
+            <TabAction onClick={() => openFolderFromBreadcrumb(menuTab.path.split("/").slice(0, -1).join("/"))}>
+              <FolderOpen size={13}/>在文件树中显示目录
+            </TabAction>
+            <TabAction onClick={() => void copyFilePath(menuTab.path)}>复制相对路径</TabAction>
+          </>}
+          <TabAction onClick={() => void copyFilePath(resolveDesktopFilePath(workspace, menuTab.path))}>复制完整路径</TabAction>
+          <div className="my-1 border-t border-[var(--border-subtle)]"/>
+          {hasAnyDirty && <div className="px-2.5 py-1 text-[11px] text-[var(--text-muted)]">批量关闭时保留未保存文件</div>}
+          {[
+            { label: "关闭其他文件", items: tabs.filter(t => t !== menuTab) },
+            { label: "关闭左侧文件", items: tabs.slice(0, menuIndex) },
+            { label: "关闭右侧文件", items: tabs.slice(menuIndex + 1) },
+            { label: "关闭所有已保存文件", items: tabs },
+          ].map(({ label, items }) => {
+            const clean = items.filter(t => !isTabDirty(t));
+            return <TabAction key={label} disabled={!clean.length} onClick={() => removeFileTabs(clean)}>{label}</TabAction>;
+          })}
+          <TabAction onClick={() => closeFileTab(menuTab.path)}><X size={13}/>关闭文件</TabAction>
+        </TabMenu>
+      )}
 
       {/* Inline close-dirty-tab confirmation banner */}
       {confirmClosePath && (
@@ -2341,7 +2407,7 @@ export const FileWorkbenchPanel: React.FC<{
                     <button
                       key={m}
                       type="button"
-                      onClick={() => patchActiveTab({ mode: m })}
+                      onClick={() => patchTab({ mode: m })}
                       className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5"
                       style={{
                         borderColor: activeTab.mode === m ? "var(--accent)" : "var(--border-subtle)",
@@ -2375,7 +2441,7 @@ export const FileWorkbenchPanel: React.FC<{
                 <button
                   type="button"
                   onClick={() =>
-                    patchActiveTab({ mode: activeTab.mode === "table" ? "source" : "table" })
+                    patchTab({ mode: activeTab.mode === "table" ? "source" : "table" })
                   }
                   className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
                   style={{ borderColor: "var(--border-subtle)" }}
@@ -2389,7 +2455,7 @@ export const FileWorkbenchPanel: React.FC<{
                 <button
                   type="button"
                   onClick={() =>
-                    patchActiveTab({ mode: activeTab.mode === "tree" ? "source" : "tree" })
+                    patchTab({ mode: activeTab.mode === "tree" ? "source" : "tree" })
                   }
                   className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
                   style={{ borderColor: "var(--border-subtle)" }}
@@ -2403,7 +2469,7 @@ export const FileWorkbenchPanel: React.FC<{
                 <button
                   type="button"
                   onClick={() =>
-                    patchActiveTab({ mode: activeTab.mode === "preview" ? "source" : "preview" })
+                    patchTab({ mode: activeTab.mode === "preview" ? "source" : "preview" })
                   }
                   className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
                   style={{ borderColor: "var(--border-subtle)" }}
@@ -2424,7 +2490,7 @@ export const FileWorkbenchPanel: React.FC<{
                     <button
                       key={m}
                       type="button"
-                      onClick={() => patchActiveTab({ mode: m })}
+                      onClick={() => patchTab({ mode: m })}
                       className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5"
                       style={{
                         borderColor: activeTab.mode === m ? "var(--accent)" : "var(--border-subtle)",
@@ -2757,7 +2823,7 @@ export const FileWorkbenchPanel: React.FC<{
                 <button
                   type="button"
                   onClick={() =>
-                    patchActiveTab({
+                    patchTab({
                       dismissedExternalRev: activeTab.externalChangedRev,
                       externalChangedRev: null,
                     })
@@ -2841,7 +2907,7 @@ export const FileWorkbenchPanel: React.FC<{
                 <button
                   key={i}
                   type="button"
-                  onClick={() => patchActiveTab({ mode: "source", pendingLine: h.line })}
+                  onClick={() => patchTab({ mode: "source", pendingLine: h.line })}
                   className="block w-full truncate rounded px-1.5 py-0.5 text-left text-[11px] hover:bg-[var(--bg-hover)]"
                   style={{ paddingLeft: `${(h.level - 1) * 12 + 6}px`, color: "var(--text-secondary)" }}
                 >
@@ -3101,7 +3167,7 @@ export const FileWorkbenchPanel: React.FC<{
                     <input
                       type="search"
                       value={activeTab.logFilter}
-                      onChange={(e) => patchActiveTab({ logFilter: e.target.value })}
+                      onChange={(e) => patchTab({ logFilter: e.target.value })}
                       placeholder="过滤日志行（不修改原文件）..."
                       className="flex-1 rounded border px-2 py-1 text-xs"
                       style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
@@ -3114,7 +3180,7 @@ export const FileWorkbenchPanel: React.FC<{
                     {!activeTab.truncatedInfo && (
                       <button
                         type="button"
-                        onClick={() => patchActiveTab({ logFollow: !activeTab.logFollow })}
+                        onClick={() => patchTab({ logFollow: !activeTab.logFollow })}
                         className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[11px]"
                         style={{
                           borderColor: activeTab.logFollow ? "var(--ok)" : "var(--border-default)",

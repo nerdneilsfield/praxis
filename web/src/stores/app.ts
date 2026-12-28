@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { useStore } from "zustand";
 import type { StoreApi } from "zustand";
 import { createStore } from "zustand/vanilla";
+import { moveInGroup, sortByTabOrder } from "../utils/tabOrder";
 import { toast } from "sonner";
 import type {
   GoalBlockInfo as GoalBlock,
@@ -580,7 +581,7 @@ function loadInitialFontScale(): FontScale {
   return "md";
 }
 
-function loadStringArray(storage: KeyValueStorage, key: string): string[] {
+export function loadStringArray(storage: KeyValueStorage, key: string): string[] {
   try {
     const raw = storage.getItem(key);
     if (raw) {
@@ -710,6 +711,7 @@ function savePinnedApps(storage: KeyValueStorage, apps: PinnedApp[]): void {
     // ignore
   }
 }
+const TAB_ORDER_KEY = "praxis-tab-order";
 const TAB_MRU_KEY = "praxis-tab-mru";
 const MAX_TAB_MRU = 100;
 
@@ -723,7 +725,7 @@ function loadSavedTabKeys(storage: KeyValueStorage, storageKey: string, maxItems
   return maxItems ? deduped.slice(0, maxItems) : deduped;
 }
 
-function saveStringArrayPref(
+export function saveStringArrayPref(
   storage: KeyValueStorage,
   storageKey: string,
   values: string[],
@@ -1074,6 +1076,7 @@ export interface AppStore {
   activeSessionId: string | null;
   openTerminalTabs: StandaloneTerminalTab[];
   activeTerminalTabId: string | null;
+  tabOrder: TabKey[];
   pinnedTabs: string[];
   workspaceScopedTabs: boolean;
   tabMru: string[];
@@ -1149,14 +1152,14 @@ export interface AppStore {
   setSessionWorkspaces: (entries: Array<{ sessionId: string; workspace?: string | null }>) => void;
   setSidebarFilter: (filter: SidebarSessionFilter) => void;
 
-  selectSession: (sessionId: string, opts?: { workspace?: string | null; view?: string }) => void;
-  duplicateTab: (sessionId: string) => void;
+  selectSession: (sessionId: string, opts?: { workspace?: string | null; view?: string; after?: TabKey }) => void;
+  duplicateTab: (view: string) => void;
   closeChatView: (view: string) => void;
   closeTab: (sessionId: string) => void;
   pruneDeletedSessions: (validSessionIds: Set<string>) => void;
   removeSessionUiState: (sessionId: string, opts?: { purge?: boolean }) => void;
   replaceSessionWorkspacePath: (oldWorkspace: string, newWorkspace: string) => void;
-  openTerminalTab: (tab: StandaloneTerminalTab) => void;
+  openTerminalTab: (tab: StandaloneTerminalTab, after?: TabKey) => void;
   selectTerminalTab: (terminalId: string) => void;
   updateTerminalTabTitle: (terminalId: string, title: string) => void;
   closeTerminalTab: (terminalId: string) => void;
@@ -1164,10 +1167,9 @@ export interface AppStore {
   pruneTerminalTabs: (liveIds: Set<string>, eligibleIds?: Set<string>) => void;
   togglePinTab: (key: TabKey) => void;
   setWorkspaceScopedTabs: (scoped: boolean) => void;
-  closeOtherTabs: (keepKey: TabKey) => { closedTerminalIds: string[] };
-  closeTabsToRight: (orderedKeys: TabKey[], pivotKey: TabKey) => { closedTerminalIds: string[] };
-  closeIdleSessionTabs: (busyOrWaitingIds: Set<string>, keepActive?: boolean) => void;
-  closeAllUnpinnedTabs: () => { closedTerminalIds: string[] };
+  moveTab: (visible: TabKey[], from: TabKey, to: TabKey) => void;
+  closeUnpinnedTabs: (keys: TabKey[], keepKey?: TabKey) => { closedTerminalIds: string[] };
+  closeIdleSessionTabs: (busyOrWaitingIds: Set<string>, visible: Set<TabKey>) => void;
   switchMruTab: (visibleKeys: TabKey[]) => void;
   setLastGlobalCursor: (cursor: number) => void;
 
@@ -1283,6 +1285,18 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     initialTabMru,
   );
 
+  function saveOrder(tabOrder: TabKey[]) {
+    saveStringArrayPref(storage, TAB_ORDER_KEY, tabOrder);
+    return tabOrder;
+  }
+
+  function insertTab(s: AppStore, key: TabKey, after?: TabKey) {
+    const order = s.tabOrder.slice();
+    const index = after ? order.indexOf(after) : -1;
+    order.splice(index < 0 ? order.length : index + 1, 0, key);
+    return saveOrder(order);
+  }
+
   function focusAfterRemoval(
     s: AppStore,
     openTabs: string[],
@@ -1290,15 +1304,17 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     tabMru: string[],
     keepKey?: TabKey,
   ) {
+    const kept = new Set([...openTabs.map(sessionTabKey), ...openTerminalTabs.map(t => terminalTabKey(t.id))]);
+    const tabOrder = kept.size === s.tabOrder.length ? s.tabOrder : saveOrder(s.tabOrder.filter(key => kept.has(key)));
     const currentView = activeChatTab(s);
     const lostSession = currentView !== null && !openTabs.includes(currentView);
     const lostTerminal = s.activeTerminalTabId !== null &&
       !openTerminalTabs.some((t) => t.id === s.activeTerminalTabId);
-    if (!lostSession && !lostTerminal) return { tabMru };
+    if (!lostSession && !lostTerminal) return { tabMru, tabOrder };
 
     // A session can be the background context for a terminal or another view.
     if (!lostTerminal && (s.activeTerminalTabId !== null || s.viewMode !== "chat")) {
-      return { tabMru, activeSessionId: resolveInitialActiveTabs(openTabs, openTerminalTabs, tabMru).activeSessionId };
+      return { tabMru, tabOrder, activeSessionId: resolveInitialActiveTabs(openTabs, openTerminalTabs, tabMru).activeSessionId };
     }
     const next = resolveInitialActiveTabs(openTabs, openTerminalTabs, keepKey ? [keepKey, ...tabMru] : tabMru);
     const key = next.activeTerminalTabId
@@ -1306,6 +1322,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       : next.activeSessionId ? sessionTabKey(activeChatTab({ ...next, openTabs, tabMru: keepKey ? [keepKey, ...tabMru] : tabMru })!) : null;
     return {
       ...next,
+      tabOrder,
       tabMru: key && tabMru[0] !== key ? moveTabMruFront(storage, tabMru, key) : tabMru,
     };
   }
@@ -1441,6 +1458,9 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   activeSessionId: initialActive.activeSessionId,
   openTerminalTabs: initialOpenTerminalTabs,
   activeTerminalTabId: initialActive.activeTerminalTabId,
+  tabOrder: sortByTabOrder([
+    ...initialOpenTabs.map(sessionTabKey), ...initialOpenTerminalTabs.map(t => terminalTabKey(t.id)),
+  ], loadSavedTabKeys(storage, TAB_ORDER_KEY), key => key),
   pinnedTabs: loadSavedTabKeys(storage, PINNED_TABS_KEY),
   workspaceScopedTabs: loadBoolPref(WORKSPACE_SCOPED_TABS_KEY, false),
   tabMru: initialTabMru,
@@ -1846,6 +1866,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
           : s.sessionWorkspaces;
       return {
         openTabs,
+        tabOrder: openTabs === s.openTabs ? s.tabOrder : insertTab(s, sessionTabKey(view), opts?.after),
         tabMru,
         activeSessionId: sessionId,
         activeTerminalTabId: null,
@@ -1856,7 +1877,10 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       };
     }),
 
-  duplicateTab: (sessionId) => get().selectSession(sessionId, { view: `${sessionId}#${newClientMsgId()}` }),
+  duplicateTab: (view) => {
+    const sessionId = tabSession(view);
+    get().selectSession(sessionId, { view: `${sessionId}#${newClientMsgId()}`, after: sessionTabKey(view) });
+  },
   closeChatView: view => set(s => buildCloseSessionTabPatch(s, tabSession(view), view)),
   closeTab: (sessionId) => set((s) => buildCloseSessionTabPatch(s, sessionId)),
 
@@ -2016,7 +2040,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       };
     }),
 
-  openTerminalTab: (tab) =>
+  openTerminalTab: (tab, after) =>
     set((s) => {
       const exists = s.openTerminalTabs.some((t) => t.id === tab.id);
       const openTerminalTabs = exists
@@ -2027,6 +2051,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       return {
         openTerminalTabs,
         tabMru,
+        tabOrder: exists ? s.tabOrder : insertTab(s, terminalTabKey(tab.id), after),
         activeTerminalTabId: tab.id,
         panelOverlay: null,
       };
@@ -2086,6 +2111,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
         openTerminalTabs,
         tabMru,
         pinnedTabs,
+        tabOrder: saveOrder([...new Set(s.tabOrder.map(key => key === oldKey ? newKey : key))]),
         activeTerminalTabId: s.activeTerminalTabId === oldId ? nextTab.id : s.activeTerminalTabId,
       };
     });
@@ -2129,34 +2155,30 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     set({ workspaceScopedTabs });
   },
 
-  closeOtherTabs: (keepKey) => {
-    const pinnedSet = new Set(get().pinnedTabs);
-    return closeTabsMatching((key) => key !== keepKey && !pinnedSet.has(key), keepKey);
+  moveTab: (visible, from, to) => set(s => {
+    const pins = new Set(s.pinnedTabs);
+    const group = visible.filter(key => pins.has(key) === pins.has(from));
+    const order = moveInGroup(s.tabOrder, group, from, to);
+    return order === s.tabOrder ? s : { tabOrder: saveOrder(order) };
+  }),
+
+  closeUnpinnedTabs: (keys, keepKey) => {
+    const targets = new Set(keys);
+    const pins = new Set(get().pinnedTabs);
+    return closeTabsMatching(key => targets.has(key) && key !== keepKey && !pins.has(key), keepKey);
   },
 
-  closeTabsToRight: (orderedKeys, pivotKey) => {
-    const pivotIdx = orderedKeys.indexOf(pivotKey);
-    if (pivotIdx < 0) return { closedTerminalIds: [] };
-    const rightSet = new Set(orderedKeys.slice(pivotIdx + 1));
-    const pinnedSet = new Set(get().pinnedTabs);
-    return closeTabsMatching((key) => rightSet.has(key) && !pinnedSet.has(key), pivotKey);
-  },
-
-  closeIdleSessionTabs: (busyOrWaitingIds, keepActive = true) => {
+  closeIdleSessionTabs: (busyOrWaitingIds, visible) => {
     const pinnedSet = new Set(get().pinnedTabs);
     closeTabsMatching((key, s) => {
       const parsed = parseTabKey(key);
       if (!parsed || parsed.kind !== "session") return false;
       if (pinnedSet.has(key)) return false;
       if (busyOrWaitingIds.has(tabSession(parsed.id))) return false;
-      if (keepActive && parsed.id === activeChatTab(s)) return false;
+      if (!visible.has(key)) return false;
+      if (parsed.id === activeChatTab(s)) return false;
       return true;
     });
-  },
-
-  closeAllUnpinnedTabs: () => {
-    const pinnedSet = new Set(get().pinnedTabs);
-    return closeTabsMatching((key) => !pinnedSet.has(key));
   },
 
   switchMruTab: (visibleKeys) => {

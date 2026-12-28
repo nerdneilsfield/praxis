@@ -20,6 +20,7 @@ import {
   ArrowDownToLine,
   ArrowUpFromLine,
   ArrowUpRight,
+  ArrowLeftRight,
   BookOpen,
   ChevronDown,
   Columns2,
@@ -73,6 +74,7 @@ import {
   type LiveSessionState,
   type RightDrawerTab,
   type SplitSecondaryState,
+  type TabKey,
 } from "./stores/app";
 import { LoginView } from "./components/LoginView";
 import {
@@ -1032,6 +1034,7 @@ export const App: React.FC = () => {
       openTabs: st.openTabs, activeView: activeChatTab(st),
       openTerminalTabs: st.openTerminalTabs,
       pinnedTabs: st.pinnedTabs,
+      tabOrder: st.tabOrder,
       activeSessionId: st.activeSessionId,
       activeTerminalTabId: st.activeTerminalTabId,
       workspaceScopedTabs: st.workspaceScopedTabs,
@@ -1377,7 +1380,7 @@ export const App: React.FC = () => {
   }, [auth?.authenticated, connectionState, pruneTerminalTabs, updateTerminalTabTitle]);
 
   const createStandaloneTerminal = useCallback(
-    async (targetWorkspace?: string) => {
+    async (targetWorkspace?: string, after?: TabKey) => {
       const workspace =
         targetWorkspace ||
         activeWorkspace ||
@@ -1399,7 +1402,7 @@ export const App: React.FC = () => {
           id: info.terminal_id,
           title: info.title || shortShell(info.shell),
           workspace: info.workspace,
-        });
+        }, after);
       } catch (err) {
         conn.store
           .getState()
@@ -1648,11 +1651,11 @@ export const App: React.FC = () => {
   authRef.current = auth;
   const startWorkspace = selectedWorkspace || defaultWorkspace || auth?.default_workspace || sessionsData?.sessions[0]?.workspace;
   const [starting, setStarting] = useState(false);
-  const startChat = useCallback(async (workspace: string) => {
+  const startChat = useCallback(async (workspace: string, after?: TabKey) => {
     setStarting(true);
     try {
       const created = await conn.client.call("session/create", { workspace });
-      conn.store.getState().selectSession(created.session_id, { workspace: created.workspace || workspace });
+      conn.store.getState().selectSession(created.session_id, { workspace: created.workspace || workspace, after });
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     } catch (error) {
       conn.store.getState().pushToast("error", error instanceof Error ? error.message : String(error));
@@ -2849,11 +2852,11 @@ export const App: React.FC = () => {
               sessionsById={sessionsById}
               decisions={decisions}
               onActivate={closePhoneTools}
-              onNew={(kind,ws) => {
+              onNew={(kind, ws, after) => {
                 const dir=ws||activeWorkspace||startWorkspace;
                 if (!dir) return conn.store.getState().pushToast("warn", "请先选择工作区");
-                if (kind === "chat") void startChat(dir);
-                else void createStandaloneTerminal(dir);
+                if (kind === "chat") void startChat(dir, after);
+                else void createStandaloneTerminal(dir, after);
               }}
               onCloseTerminalTab={handleCloseTerminalTab}
             />
@@ -3403,6 +3406,16 @@ export const App: React.FC = () => {
                           >
                             <ArrowUpRight size={10} />
                             <span>主栏</span>
+                          </button>
+                        )}
+                        {secSid && secSid !== activeSessionId && activeSessionId && !activeSummary?.archived_at && (
+                          <button type="button" title="交换主栏与分屏会话" aria-label="交换主栏与分屏会话"
+                            className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                            onClick={() => {
+                              setSplitSecondary({ kind: "session", targetId: activeSessionId });
+                              selectSession(secSid);
+                            }}>
+                            <ArrowLeftRight size={13} />
                           </button>
                         )}
                         {kindButtons}
@@ -4272,7 +4285,9 @@ export const App: React.FC = () => {
       {/* Sonner stacked toast notifications */}
       <Toaster
         theme={theme}
-        position={isMobile ? "top-center" : "bottom-right"}
+        position={isMobile ? (viewMode === "files" || (rightDrawerOpen && rightDrawerTab === "files")
+          ? "bottom-center" : "top-center") : "bottom-right"}
+        mobileOffset={{ bottom: "calc(6rem + env(safe-area-inset-bottom))" }}
         toastOptions={{
           style: {
             background: "var(--bg-elevated)",
