@@ -110,7 +110,7 @@ pub(crate) struct History {
     reverted: Vec<(String, Option<praxis_workspace::snapshot::Version>)>,
     /// The last event the model could see: messages after it are still undelivered.
     seen: Option<i64>,
-    _lock: Option<SessionLock>,
+    writer_lock: Option<SessionLock>,
 }
 
 /// Non-retained queued and redirected inbox messages in queue order, used to
@@ -391,6 +391,10 @@ impl History {
         )?;
         Ok(Self::attach(session))
     }
+    pub(crate) fn release_writer(&mut self) {
+        self.writer_lock.take();
+    }
+
     pub fn open(workspace: &Path, state: &Path, id: &str, writer: bool) -> Result<Self> {
         Ok(Self::attach(Session::open(workspace, state, id, writer)?))
     }
@@ -428,7 +432,7 @@ impl History {
             knowledge: TurnKnowledge::default(),
             reverted: Vec::new(),
             seen: None,
-            _lock: lock,
+            writer_lock: lock,
         }
     }
     /// The top-level sessions of one project, least recently active first.

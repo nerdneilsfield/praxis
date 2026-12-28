@@ -5159,6 +5159,34 @@ async fn a_confined_program_cannot_change_what_an_escalation_runs() -> Result<()
     Ok(())
 }
 
+async fn wait_for_job_output(
+    client: &RpcClient,
+    job_id: &str,
+    needle: &str,
+) -> Result<praxis::rpc::types::JobsReadResult> {
+    use praxis::rpc::types::{JobsReadParams, JobsReadResult};
+    for _ in 0..30 {
+        let chunk: JobsReadResult = client
+            .request(
+                "jobs/read",
+                JobsReadParams {
+                    job_id: job_id.to_owned(),
+                    offset: 0,
+                    limit: None,
+                    tail_bytes: None,
+                    caller: None,
+                    origin: None,
+                },
+            )
+            .await?;
+        if chunk.text.contains(needle) {
+            return Ok(chunk);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(format!("job {job_id} did not emit {needle:?}").into())
+}
+
 #[tokio::test]
 async fn jobs_persist_across_turns_and_enforce_tail_bytes_and_origin() -> Result<()> {
     use praxis::rpc::types::{
@@ -5240,29 +5268,7 @@ async fn jobs_persist_across_turns_and_enforce_tail_bytes_and_origin() -> Result
     assert_eq!(listed.jobs[0].state, "running");
     assert!(listed.jobs[0].running);
 
-    // Wait briefly until 'ready\n' is flushed.
-    let mut chunk_ready = None;
-    for _ in 0..30 {
-        let chunk: JobsReadResult = client
-            .request(
-                "jobs/read",
-                JobsReadParams {
-                    job_id: job_id.clone(),
-                    offset: 0,
-                    limit: None,
-                    tail_bytes: None,
-                    caller: None,
-                    origin: None,
-                },
-            )
-            .await?;
-        if chunk.text.contains("ready\n") {
-            chunk_ready = Some(chunk);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let chunk_ready = chunk_ready.expect("job did not emit ready");
+    let chunk_ready = wait_for_job_output(&client, &job_id, "ready\n").await?;
     assert!(chunk_ready.running);
     assert!(chunk_ready.eof);
 
@@ -5791,6 +5797,8 @@ async fn jobs_restart_marks_running_interrupted_and_delivers_pending_wake() -> R
     let running_id = out_json["output"].as_str().unwrap().trim().to_owned();
     gateway.respond(final_answer("running"))?;
     wait_turn_finished(&mut sub, &turn1.turn_id).await?;
+    // The turn can finish before the asynchronous job writes its first bytes.
+    wait_for_job_output(&client, &running_id, "before-crash\n").await?;
     drop(sub);
     drop(client);
 
