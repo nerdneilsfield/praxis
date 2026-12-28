@@ -31,6 +31,7 @@ const SEQUENCE: HeaderName = HeaderName::from_static("x-sequence");
 const MAX_BATCH: usize = 256 * 1024;
 
 #[derive(Parser)]
+#[command(version)]
 enum Cli {
     /// Serve the relay over HTTP behind a TLS terminator.
     Serve {
