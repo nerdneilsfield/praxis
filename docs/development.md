@@ -16,7 +16,7 @@ Ubuntu / Debian 环境准备示例：
 sudo apt-get update
 sudo apt-get install -y \
   build-essential curl git pkg-config unzip \
-  ripgrep sqlite3
+  ripgrep sqlite3 fonts-noto-cjk
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
   | sh -s -- -y --profile minimal --default-toolchain stable \
       -c rustfmt -c clippy
@@ -81,9 +81,8 @@ bun run dev           # 构建并启动 Electron 开发实例
 完整 CI 检查与 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 一致：
 
 ```bash
-# 1. 格式、Python SDK 单测与 Clippy
+# 1. 格式与 Clippy
 cargo fmt --all -- --check
-python3 -m unittest discover -s tests/python
 cargo clippy --locked -p praxis -p 'praxis-*' --all-targets -- -D warnings
 
 # 2. 四组特性与核心 crate 编译矩阵检查
@@ -94,6 +93,9 @@ cargo check --locked -p praxis-client -p praxis-core -p praxis-protocol
 
 # 3. 全量第一方 Rust 测试（含集成测试，需允许本地 127.0.0.1 监听、子进程与 bun）
 cargo test --locked -p praxis -p 'praxis-*'
+
+# 4. Python SDK 与 Rust 文档引擎，使用上一步构建的本地二进制
+PRAXIS_BIN="${CARGO_TARGET_DIR:-target}/debug/praxis" python3 -IS -m unittest discover -s tests/python
 ```
 
 - macOS 上另设 `macos-sandbox` 任务运行 `cargo test --locked --test sandbox` 校验 Seatbelt 沙箱行为；Linux 下的 Landlock 与 seccomp 测试随默认 `cargo test` 运行。
@@ -128,6 +130,7 @@ cargo bench --bench session_resume
 | `praxis-provider` | [`crates/praxis-provider`](../crates/praxis-provider) | 原生模型请求、历史投影、重试、冷却与配额缓存 |
 | `praxis-acp-backend` | [`crates/praxis-acp-backend`](../crates/praxis-acp-backend) | 外部 ACP 客户端会话、文件与终端回调 |
 | `praxis-runtime` | [`crates/praxis-runtime`](../crates/praxis-runtime) | 持久化 Bash/Python 解释器内核 |
+| `praxis-documents` | [`crates/praxis-documents`](../crates/praxis-documents) | PDF、Office、Markdown、离线 HTML 与文档预览 |
 | `praxis-execution` | [`crates/praxis-execution`](../crates/praxis-execution) | 取消信号、OS 沙箱、PTY 终端与端口转发 |
 | `praxis-tools` | [`crates/praxis-tools`](../crates/praxis-tools) | 技能、钩子、MCP 客户端、网页抓取与搜索 |
 | `praxis-workspace` | [`crates/praxis-workspace`](../crates/praxis-workspace) | Git 操作、worktree、文件快照与撤销恢复 |

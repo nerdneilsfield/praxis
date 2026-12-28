@@ -2608,6 +2608,27 @@ export interface WorkspaceFileReadResult {
   unchanged?: boolean;
 }
 /**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "DocumentPreviewParams".
+ */
+export interface DocumentPreviewParams {
+  workspace: string;
+  path: string;
+  origin?: Origin | null;
+  page: number;
+  sheet?: string | null;
+  column?: number | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "DocumentPreviewResult".
+ */
+export interface DocumentPreviewResult {
+  pages: number;
+  png?: string | null;
+  content?: unknown;
+}
+/**
  * Parameters for `workspace/fileReadChunk`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -5056,6 +5077,7 @@ export interface RpcMethodMap {
   "workspace/prAction": { params: WorkspacePrActionParams; result: WorkspacePrActionResult };
   "workspace/complete": { params: WorkspaceCompleteParams; result: WorkspaceCompleteResult };
   "workspace/fileRead": { params: WorkspaceFileReadParams; result: WorkspaceFileReadResult };
+  "workspace/documentPreview": { params: DocumentPreviewParams; result: DocumentPreviewResult };
   "workspace/fileReadChunk": { params: WorkspaceFileReadChunkParams; result: WorkspaceFileReadChunkResult };
   "workspace/fileWrite": { params: WorkspaceFileWriteParams; result: WorkspaceFileWriteResult };
   "config/show": { params: ConfigShowParams; result: unknown };

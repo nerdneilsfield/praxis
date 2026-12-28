@@ -198,18 +198,6 @@ fn install_praxis(state: &Path) -> Result<std::path::PathBuf> {
             "documents.py",
             include_str!("../../../src/python/praxis/documents.py"),
         ),
-        (
-            "am.mjs",
-            include_str!("../../../third_party/answer-me-with-html/am.mjs"),
-        ),
-        (
-            "LICENSE",
-            include_str!("../../../third_party/answer-me-with-html/LICENSE"),
-        ),
-        (
-            "OFL-Bangers.txt",
-            include_str!("../../../third_party/answer-me-with-html/OFL-Bangers.txt"),
-        ),
     ];
     static HASH: LazyLock<String> = LazyLock::new(|| {
         crate::sha256_hex(
@@ -303,6 +291,7 @@ impl Kernels {
                 if !program.python {
                     return Ok(());
                 }
+                command.env("PRAXIS_DOCUMENT_ENGINE", crate::sandbox::launcher()?);
                 command.env("PRAXIS_PYTHON", install_praxis(&history.state)?);
                 command.env("PRAXIS_SELF", &history.session);
                 if let Some((Some(parent), _)) =

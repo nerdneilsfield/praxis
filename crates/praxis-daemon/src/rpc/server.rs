@@ -486,6 +486,11 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     );
     register_blocking(
         &mut module,
+        "workspace/documentPreview",
+        handlers::document_preview,
+    );
+    register_blocking(
+        &mut module,
         "workspace/fileRead",
         handlers::workspace_file_read,
     );

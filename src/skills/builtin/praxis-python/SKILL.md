@@ -30,7 +30,7 @@ Use `await praxis.tasks.assign(id, session_id)` to delegate ownership. To wake a
 
 ## PDF, Office and Markdown
 
-Check `await praxis.capabilities('documents')` and `praxis.documents.dependencies()`. When libraries are missing, `praxis.documents.setup()` uses uv, its cache or permitted network access to install them temporarily. HTML explainers require Node.js. Writers create new files by default.
+Check `await praxis.capabilities('documents')`. The full Praxis CLI includes the Rust document engine. Python uses only its standard library. Read and write inside the working directory. Use a font with the right glyphs for PDF generation. Writers create new files by default.
 
 ```python
 d = praxis.documents

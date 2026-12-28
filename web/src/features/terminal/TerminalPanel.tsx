@@ -1,3 +1,4 @@
+import { copyText } from "../../utils/clipboard";
 import { base64ToBytes } from "../../utils/base64";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -739,6 +740,19 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     searchRef.current = search;
     term.loadAddon(search);
     term.attachCustomKeyEventHandler((event) => {
+      if (!event.altKey && !event.isComposing && event.key.toLowerCase() === "c" && (event.ctrlKey || event.metaKey)) {
+        const selection = term.getSelection();
+        // Bare Ctrl+C without a selection is the terminal's interrupt.
+        if (!selection && !event.shiftKey && !event.metaKey) return true;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.type === "keydown" && !event.repeat && selection) {
+          void copyText(selection).then(ok => {
+            if (!ok) pushToast("error", "无法写入剪贴板");
+          });
+        }
+        return false;
+      }
       if (event.key.toLowerCase() !== "f" || event.altKey ||
           !((event.metaKey && !event.shiftKey) || (event.ctrlKey && event.shiftKey && !event.metaKey))) return true;
       event.preventDefault();

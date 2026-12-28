@@ -12,10 +12,11 @@ edition = "2024"
 
 [features]
 default = ["local", "web"]
-local = ["praxis-daemon/local", "praxis-tui/local"]
+local = ["dep:praxis-documents", "praxis-daemon/local", "praxis-tui/local"]
 web = ["praxis-daemon/web", "praxis-tui/web"]
 
 [dependencies]
+praxis-documents = { path = "crates/praxis-documents", optional = true }
 praxis-daemon = { path = "crates/praxis-daemon", default-features = false }
 praxis-tui = { path = "crates/praxis-tui", default-features = false }
 clap = { version = "4.6", features = ["derive"] }

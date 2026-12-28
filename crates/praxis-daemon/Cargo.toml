@@ -8,6 +8,7 @@ publish = false
 default = ["local", "web"]
 web = ["dep:praxis-web", "dep:axum", "dep:tower", "dep:webbrowser"]
 local = [
+    "dep:praxis-documents",
     "dep:praxis-acp-backend",
     "praxis-web?/local",
     "dep:praxis-core",
@@ -38,6 +39,7 @@ local = [
 ]
 
 [dependencies]
+praxis-documents = { path = "../praxis-documents", optional = true }
 praxis-tools = { path = "../praxis-tools", default-features = false }
 webbrowser = { version = "1.2.8", default-features = false, optional = true }
 

@@ -1704,6 +1704,22 @@ pub struct WorkspaceCompleteResult {
     pub entries: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DocumentPreviewParams {
+    pub workspace: String,
+    pub path: String,
+    pub origin: Option<Origin>,
+    pub page: usize,
+    pub sheet: Option<String>,
+    pub column: Option<u32>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DocumentPreviewResult {
+    pub pages: usize,
+    pub png: Option<String>,
+    pub content: Option<Value>,
+}
+
 /// Maximum raw file bytes transferred by `workspace/fileRead`.
 /// Base64 expands 6 MiB to 8 MiB, staying inside jsonrpsee's 10 MiB default frame cap.
 pub const MAX_FILE_RPC_BYTES: usize = 6 * 1024 * 1024;

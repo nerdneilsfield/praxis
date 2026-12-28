@@ -9,7 +9,6 @@ fn main() {
         "../../src/python/hooks_runner.py",
         "../../src/python/praxis/__init__.py",
         "../../src/python/praxis/documents.py",
-        "../../third_party/answer-me-with-html/am.mjs",
         "../../web/src/features/bots/templates.json",
         "../../src/skills",
         "../../crates",

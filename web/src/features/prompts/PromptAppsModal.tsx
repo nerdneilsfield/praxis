@@ -1,14 +1,7 @@
+import { library, inferFields, templateParts } from "./library";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import {
-  ArrowRight,
-  Blocks,
-  Plus,
-  Send,
-  Sparkles,
-  Trash2,
-  X,
-} from "lucide-react";
+import { ArrowRight, Blocks, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
 import { useAppStore } from "../../stores/app";
 
 export type PromptFieldType = "text" | "textarea" | "select" | "multiselect";
@@ -27,6 +20,7 @@ export interface PromptAppRecipe {
   id: string;
   name: string;
   description: string;
+  category?: string;
   builtin?: boolean;
   skill?: string;
   mode?: string;
@@ -37,10 +31,7 @@ export interface PromptAppRecipe {
 export interface PromptAppsModalProps {
   open: boolean;
   onClose: () => void;
-  onRun: (
-    prompt: string,
-    opts?: { model?: string; mode?: string; autoSend?: boolean },
-  ) => void;
+  onRun: (prompt: string, opts?: { model?: string; mode?: string; autoSend?: boolean }) => void;
   onInsert?: (prompt: string) => void;
   availableSkills?: Array<{ name: string; description?: string }>;
 }
@@ -66,7 +57,13 @@ const BUILTIN_RECIPES: PromptAppRecipe[] = [
         key: "dimensions",
         label: "关注维度（可多选）",
         type: "multiselect",
-        options: ["正确性与边界条件", "并发与状态同步", "安全与权限边界", "性能与内存分配", "可维护性与重复逻辑"],
+        options: [
+          "正确性与边界条件",
+          "并发与状态同步",
+          "安全与权限边界",
+          "性能与内存分配",
+          "可维护性与重复逻辑",
+        ],
         defaultValue: "正确性与边界条件, 并发与状态同步",
       },
       {
@@ -229,22 +226,17 @@ function initialValuesForRecipe(recipe: PromptAppRecipe): Record<string, string>
   return vals;
 }
 
-function escapeRegExp(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function renderTemplate(recipe: PromptAppRecipe, values: Record<string, string>): string {
-  const selectedSkill = values.skill && values.skill !== "无" ? values.skill : recipe.skill;
-  const skillPrefix = selectedSkill ? `$${selectedSkill} ` : "";
-  let out = recipe.template.replace(/\{\{skill_prefix\}\}/g, () => skillPrefix);
-  for (const f of recipe.fields) {
-    const val = (values[f.key] ?? "").trim() || "（未填写）";
-    out = out.replace(new RegExp(`\\{\\{${escapeRegExp(f.key)}\\}\\}`, "g"), () => val);
-  }
-  if (!recipe.template.includes("{{skill_prefix}}") && skillPrefix) {
-    out = `${skillPrefix}${out}`;
-  }
-  return out.trim();
+// Build the preview and the inserted text from the same token sequence. A user's
+// value may itself contain template syntax and must not be substituted twice.
+function partsFor(recipe: PromptAppRecipe, values: Record<string, string>) {
+  const skill = values.skill && values.skill !== "无" ? values.skill : recipe.skill;
+  const prefix = skill ? `$${skill} ` : "";
+  const body = recipe.template.includes("{{skill_prefix}}") ? recipe.template : prefix + recipe.template;
+  return templateParts(body).map(({ key, text: part }) => {
+    const field = key ? recipe.fields.find((f) => f.key === key) : undefined;
+    const text = field ? values[key]?.trim() || "" : key === "skill_prefix" ? prefix : part;
+    return { field, text };
+  });
 }
 
 export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
@@ -256,14 +248,20 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
 }) => {
   const pushToast = useAppStore((s) => s.pushToast);
   const fieldsContainerRef = useRef<HTMLDivElement | null>(null);
-  const [customRecipes, setCustomRecipes] = useState<PromptAppRecipe[]>(() =>
-    loadCustomRecipes(),
-  );
-  const allRecipes = useMemo(
-    () => [...BUILTIN_RECIPES, ...customRecipes],
-    [customRecipes],
-  );
+  const [customRecipes, setCustomRecipes] = useState<PromptAppRecipe[]>(() => loadCustomRecipes());
+  const allRecipes = useMemo(() => [...BUILTIN_RECIPES, ...library, ...customRecipes], [customRecipes]);
 
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("");
+  const group = (r: PromptAppRecipe) => r.category ?? (r.builtin ? "常用" : "我的模板");
+  const visible = allRecipes.filter(
+    (r) =>
+      (!category || group(r) === category) &&
+      [r.name, r.description, r.template, group(r)]
+        .join(" ")
+        .toLowerCase()
+        .includes(query.trim().toLowerCase()),
+  );
   const [selectedId, setSelectedId] = useState<string>(BUILTIN_RECIPES[0].id);
   const [values, setValues] = useState<Record<string, string>>(() =>
     initialValuesForRecipe(BUILTIN_RECIPES[0]),
@@ -274,8 +272,8 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
   const [newDesc, setNewDesc] = useState("");
   const [newSkill, setNewSkill] = useState("");
   const [newMode, setNewMode] = useState("");
-  const [newFieldsRaw, setNewFieldsRaw] = useState("target:目标对象:text\nnotes:补充说明:textarea");
-  const [newTemplate, setNewTemplate] = useState("请处理 {{target}}。\n补充要求：{{notes}}");
+  const [newFieldsRaw, setNewFieldsRaw] = useState("");
+  const [newTemplate, setNewTemplate] = useState("请处理 {{目标对象}}。\n补充要求：{{补充说明}}");
 
   useEffect(() => {
     const reload = (e?: Event) => {
@@ -324,6 +322,11 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     setCreating(false);
     setSelectedId(recipe.id);
     setValues(initialValuesForRecipe(recipe));
+    requestAnimationFrame(() =>
+      fieldsContainerRef.current
+        ?.querySelector<HTMLElement>("[data-missing=true]")
+        ?.focus({ preventScroll: true }),
+    );
   };
 
   const resolvedFields = useMemo(() => {
@@ -337,11 +340,20 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     });
   }, [activeRecipe, availableSkills]);
 
-  const renderedPrompt = useMemo(() => {
-    if (!activeRecipe) return "";
-    return renderTemplate(activeRecipe, values);
-  }, [activeRecipe, values]);
+  const parts = useMemo(() => partsFor(activeRecipe, values), [activeRecipe, values]);
+  const renderedPrompt = parts
+    .map((part) => (part.field && !part.text ? "（未填写）" : part.text))
+    .join("")
+    .trim();
 
+  const missingFields = resolvedFields.filter((f) => f.required && !values[f.key]?.trim());
+  const focusField = (key: string) => {
+    const el = fieldsContainerRef.current?.querySelector<HTMLElement>(
+      `[data-field-key="${CSS.escape(key)}"]`,
+    );
+    el?.focus();
+    el?.scrollIntoView({ block: "nearest" });
+  };
   const toggleMultiselectOption = (key: string, opt: string) => {
     const current = (values[key] ?? "")
       .split(/[,，]/)
@@ -362,8 +374,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
       .map((line) => {
         const [k, lbl, tp] = line.split(":").map((s) => s.trim());
         const key = (k || "input").replace(/[^\p{L}\p{N}_-]+/gu, "_") || "input";
-        const type: PromptFieldType =
-          tp === "textarea" || tp === "select" ? tp : "text";
+        const type: PromptFieldType = tp === "textarea" || tp === "select" ? tp : "text";
         return {
           key,
           label: lbl || key,
@@ -371,6 +382,12 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
         };
       });
 
+    const detected = inferFields(newTemplate);
+    const linked = detected.map((f) => ({
+      ...f,
+      ...fields.find((other) => other.key === f.key),
+      required: true,
+    }));
     const created: PromptAppRecipe = {
       id: `custom-${Date.now()}`,
       name: newName.trim(),
@@ -378,7 +395,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
       skill: newSkill.trim() || undefined,
       mode: newMode.trim() || undefined,
       template: newTemplate.trim(),
-      fields,
+      fields: linked,
     };
 
     const next = [...customRecipes, created];
@@ -393,6 +410,8 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     setNewDesc("");
     setNewSkill("");
     setNewMode("");
+    setQuery("");
+    setCategory("我的模板");
     selectRecipe(created);
     pushToast("ok", `已保存自定义模板「${created.name}」`);
   };
@@ -416,15 +435,10 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
   }, [activeRecipe]);
 
   const validateRequiredFields = (): boolean => {
-    const missing = resolvedFields.filter(
-      (f) => f.required && !(values[f.key] ?? "").trim(),
-    );
+    const missing = missingFields;
     if (missing.length === 0) return true;
     pushToast("warn", `请填写必填项：${missing.map((f) => f.label).join("、")}`);
-    const el = fieldsContainerRef.current?.querySelector<HTMLElement>(
-      `[data-field-key="${CSS.escape(missing[0].key)}"]`,
-    );
-    el?.focus();
+    focusField(missing[0].key);
     return false;
   };
 
@@ -452,7 +466,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Prompt Apps 参数化工作流"
+      aria-label="提示词库"
       className="fixed inset-0 z-[105] flex items-center justify-center bg-black/70 p-3 backdrop-blur-xs sm:p-6"
       onClick={onClose}
     >
@@ -472,7 +486,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
         >
           <div className="flex items-center gap-2">
             <Blocks size={16} style={{ color: "var(--accent)" }} />
-            <span className="text-sm font-semibold">Prompt Apps · 参数化工作流</span>
+            <span className="text-sm font-semibold">提示词库 · 填空生成</span>
           </div>
           <button
             type="button"
@@ -490,12 +504,12 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
         <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] md:grid-cols-[240px_1fr] md:grid-rows-none">
           {/* Left recipe list */}
           <div
-            className="flex max-h-40 min-h-0 flex-col border-b md:max-h-none md:border-r md:border-b-0"
+            className="flex max-h-48 min-h-0 flex-col border-b md:max-h-none md:border-r md:border-b-0"
             style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
           >
             <div className="flex items-center justify-between px-3 py-2 text-[11px]">
               <span className="font-semibold" style={{ color: "var(--text-secondary)" }}>
-                模板列表 ({allRecipes.length})
+                模板 ({visible.length}/{allRecipes.length})
               </span>
               <button
                 type="button"
@@ -508,8 +522,30 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
               </button>
             </div>
 
+            <div className="mb-2 flex gap-1 px-2 text-xs">
+              <input
+                type="search"
+                placeholder="搜索模板"
+                aria-label="搜索模板"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                className="min-w-0 flex-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-2"
+              />
+              <select
+                value={category}
+                aria-label="模板分类"
+                className="max-w-24 rounded-md bg-[var(--bg-surface)]"
+                onChange={(e) => setCategory(e.target.value)}
+              >
+                <option value="">全部</option>
+                {[...new Set(allRecipes.map(group))].map((k) => (
+                  <option key={k}>{k}</option>
+                ))}
+              </select>
+            </div>
             <div className="flex-1 space-y-1 overflow-y-auto px-2 pb-2 text-xs">
-              {allRecipes.map((r) => {
+              {!visible.length && <p className="p-2">没有匹配的模板</p>}
+              {visible.map((r) => {
                 const active = !creating && activeRecipe?.id === r.id;
                 return (
                   <div
@@ -538,10 +574,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                           {r.name}
                         </span>
                       </div>
-                      <div
-                        className="mt-0.5 line-clamp-2 text-[10px]"
-                        style={{ color: "var(--text-muted)" }}
-                      >
+                      <div className="mt-0.5 line-clamp-2 text-[10px]" style={{ color: "var(--text-muted)" }}>
                         {r.description}
                       </div>
                     </button>
@@ -638,7 +671,8 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
 
                 <div>
                   <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                    表单字段定义（每行一个：<code className="mono">key:显示名称:text|textarea</code>）
+                    高级选项 · 自定义字段标签（留空自动识别，每行一个{" "}
+                    <code className="mono">key:显示名称:text|textarea</code>）
                   </label>
                   <textarea
                     rows={3}
@@ -653,6 +687,13 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                   <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
                     提示词模板 *（使用 <code className="mono">{"{{key}}"}</code> 引用字段）
                   </label>
+                  <div className="mb-2 flex flex-wrap gap-1 text-xs">
+                    {inferFields(newTemplate).map((f) => (
+                      <mark className="rounded bg-[var(--warn-soft)] p-1 text-[var(--warn)]" key={f.key}>
+                        {f.key}
+                      </mark>
+                    ))}
+                  </div>
                   <textarea
                     required
                     rows={5}
@@ -696,6 +737,20 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                       </span>
                     )}
                   </div>
+                  {missingFields.length > 0 && (
+                    <div className="my-2 flex flex-wrap items-center gap-1 text-xs" aria-label="待填项">
+                      还需填写 {missingFields.length} 项{" "}
+                      {missingFields.map((f) => (
+                        <button
+                          key={f.key}
+                          className="rounded bg-[var(--warn-soft)] px-2 py-1 text-[var(--warn)]"
+                          onClick={() => focusField(f.key)}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
                     {activeRecipe.description}
                   </p>
@@ -726,6 +781,8 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                           </label>
                           <div
                             data-field-key={field.key}
+                            aria-label={field.label}
+                            data-missing={!!field.required && !val.trim()}
                             tabIndex={-1}
                             className="flex flex-wrap gap-1.5"
                           >
@@ -773,11 +830,11 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                           </label>
                           <select
                             data-field-key={field.key}
+                            aria-label={field.label}
+                            data-missing={!!field.required && !val.trim()}
                             required={field.required}
                             value={val}
-                            onChange={(e) =>
-                              setValues((prev) => ({ ...prev, [field.key]: e.target.value }))
-                            }
+                            onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
                             className="w-full rounded-md border px-2.5 py-1.5 text-xs"
                             style={{
                               borderColor: "var(--border-default)",
@@ -806,12 +863,12 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                           </label>
                           <textarea
                             data-field-key={field.key}
+                            aria-label={field.label}
+                            data-missing={!!field.required && !val.trim()}
                             required={field.required}
                             rows={3}
                             value={val}
-                            onChange={(e) =>
-                              setValues((prev) => ({ ...prev, [field.key]: e.target.value }))
-                            }
+                            onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
                             placeholder={field.placeholder}
                             className="w-full rounded-md border px-2.5 py-1.5 text-xs"
                             style={{
@@ -825,20 +882,17 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
 
                     return (
                       <div key={field.key}>
-                        <label
-                          className="mb-1 block font-medium"
-                          style={{ color: "var(--text-secondary)" }}
-                        >
+                        <label className="mb-1 block font-medium" style={{ color: "var(--text-secondary)" }}>
                           {field.label}
                           {requiredMark}
                         </label>
                         <input
                           data-field-key={field.key}
+                          aria-label={field.label}
+                          data-missing={!!field.required && !val.trim()}
                           required={field.required}
                           value={val}
-                          onChange={(e) =>
-                            setValues((prev) => ({ ...prev, [field.key]: e.target.value }))
-                          }
+                          onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
                           placeholder={field.placeholder}
                           className="w-full rounded-md border px-2.5 py-1.5 text-xs"
                           style={{
@@ -853,10 +907,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
 
                 {/* Live prompt preview */}
                 <div className="mt-auto pt-2">
-                  <div
-                    className="mb-1 text-[11px] font-medium"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
+                  <div className="mb-1 text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
                     生成提示词预览
                   </div>
                   <pre
@@ -867,7 +918,24 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                       color: "var(--text-secondary)",
                     }}
                   >
-                    {renderedPrompt}
+                    {parts.map(({ field: f, text }, i) =>
+                      f ? (
+                        <button
+                          type="button"
+                          key={i}
+                          onClick={() => focusField(f.key)}
+                          className="rounded px-1 text-left"
+                          style={{
+                            color: text ? "var(--signal)" : "var(--warn)",
+                            background: text ? "var(--signal-soft)" : "var(--warn-soft)",
+                          }}
+                        >
+                          {text || `【${f.label}】`}
+                        </button>
+                      ) : (
+                        text
+                      ),
+                    )}
                   </pre>
                 </div>
 

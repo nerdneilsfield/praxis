@@ -1,7 +1,7 @@
 import { rpc, setWorkspaceTrust } from "../../rpc/connection";
 import { newClientMsgId } from "../../rpc/client";
 import type { ControlOp, ImageInput } from "../../rpc/types.generated";
-import { JAPANESE_PALETTES, useAppStore, type JapanesePaletteId } from "../../stores/app";
+import { activeChatTab, JAPANESE_PALETTES, useAppStore, type JapanesePaletteId } from "../../stores/app";
 import { copyText } from "@/utils/clipboard";
 import { parseWorkspaceLinkTarget } from "../../utils/workspacePath";
 
@@ -314,7 +314,7 @@ export async function executeSlashOrBang(
       return true;
     }
     case "/close":
-      store.closeTab(ctx.sessionId);
+      store.closeChatView(activeChatTab(store) ?? ctx.sessionId);
       return true;
     case "/sessions":
     case "/resume":

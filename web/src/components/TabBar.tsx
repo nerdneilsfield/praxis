@@ -6,6 +6,7 @@ import { useShallow } from "zustand/react/shallow";
 import {
   Archive,
   Check,
+  MessageSquare,
   Copy,
   ExternalLink,
   Filter,
@@ -22,6 +23,7 @@ import { rpc } from "../rpc/connection";
 import type { SessionSummary, TerminalInfo } from "../rpc/types.generated";
 import { copyText } from "../utils/clipboard";
 import {
+  tabSession, activeChatTab,
   sessionTabKey,
   terminalTabKey,
   useAppStore,
@@ -108,6 +110,7 @@ export function collectBusyOrWaitingSessionIds(
 export type TabItem =
   | {
       kind: "session";
+      view: string;
       key: TabKey;
       id: string;
       pinned: boolean;
@@ -136,6 +139,7 @@ export type TabItem =
     };
 
 export interface ComputeTabsInput {
+  activeView?: string | null;
   openTabs: string[];
   openTerminalTabs: StandaloneTerminalTab[];
   pinnedTabs: string[];
@@ -171,8 +175,9 @@ export function computeVisibleTabs(input: ComputeTabsInput): {
 
   const items: TabItem[] = [];
 
-  for (const sid of input.openTabs) {
-    const key = sessionTabKey(sid);
+  for (const view of input.openTabs) {
+    const sid = tabSession(view);
+    const key = sessionTabKey(view);
     const summary = input.sessionsById.get(sid);
     const fallbackWorkspace = input.sessionWorkspaces?.[sid] || "";
     const live = parseLiveTabMeta(input.liveMetaEncoded?.[sid]);
@@ -182,9 +187,9 @@ export function computeVisibleTabs(input: ComputeTabsInput): {
     items.push({
       kind: "session",
       key,
-      id: sid,
+      id: sid, view,
       pinned: pinnedSet.has(key),
-      active: sid === input.activeSessionId && input.activeTerminalTabId === null,
+      active: view === (input.activeView ?? input.activeSessionId) && input.activeTerminalTabId === null,
       title: summary?.name || summary?.title || sid.slice(0, 8),
       workspace: summary?.workspace || fallbackWorkspace,
       project: summary?.project || "",
@@ -256,6 +261,7 @@ interface RenameState {
 }
 
 export interface TabBarProps {
+  onNew: (kind: "chat" | "tty", workspace?: string) => void;
   onActivate: () => void;
   sessionsById: Map<string, SessionSummary>;
   decisions: Record<string, PendingDecisionItem>;
@@ -263,13 +269,16 @@ export interface TabBarProps {
 }
 
 export const TabBar: React.FC<TabBarProps> = ({
-  onActivate,
+  onActivate, onNew,
   sessionsById,
   decisions,
   onCloseTerminalTab,
 }) => {
   const queryClient = useQueryClient();
 
+  const activeView = useAppStore(activeChatTab);
+  const duplicateTab = useAppStore(s => s.duplicateTab);
+  const closeChatView = useAppStore(s => s.closeChatView);
   const openTabs = useAppStore((s) => s.openTabs);
   const openTerminalTabs = useAppStore((s) => s.openTerminalTabs);
   const pinnedTabs = useAppStore((s) => s.pinnedTabs);
@@ -297,7 +306,8 @@ export const TabBar: React.FC<TabBarProps> = ({
   const liveMetaEncoded = useAppStore(
     useShallow((s) => {
       const out: Record<string, string> = {};
-      for (const sid of s.openTabs) {
+      for (const view of s.openTabs) {
+        const sid = tabSession(view);
         const ls = s.sessions[sid];
         if (ls) {
           out[sid] = `${ls.busy ? 1 : 0}|${ls.blocked ? 1 : 0}|${ls.model ?? ""}`;
@@ -308,6 +318,7 @@ export const TabBar: React.FC<TabBarProps> = ({
   );
 
   const [hoverState, setHoverState] = useState<HoverState | null>(null);
+  const [createAt, setCreateAt] = useState<{x:number;y:number}|null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [renameState, setRenameState] = useState<RenameState | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
@@ -347,7 +358,7 @@ export const TabBar: React.FC<TabBarProps> = ({
   const { allSorted, visible } = useMemo(
     () =>
       computeVisibleTabs({
-        openTabs,
+        openTabs, activeView,
         openTerminalTabs,
         pinnedTabs,
         activeSessionId,
@@ -361,7 +372,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         terminalInfoById,
       }),
     [
-      openTabs,
+      openTabs, activeView,
       openTerminalTabs,
       pinnedTabs,
       activeSessionId,
@@ -390,8 +401,8 @@ export const TabBar: React.FC<TabBarProps> = ({
 
   const activeKey: TabKey | null = activeTerminalTabId
     ? terminalTabKey(activeTerminalTabId)
-    : activeSessionId
-      ? sessionTabKey(activeSessionId)
+    : activeView
+      ? sessionTabKey(activeView)
       : null;
 
   useLayoutEffect(() => {
@@ -442,7 +453,7 @@ export const TabBar: React.FC<TabBarProps> = ({
     (tab: TabItem) => {
       onActivate();
       if (tab.kind === "session") {
-        selectSession(tab.id);
+        selectSession(tab.id, {view:tab.view});
       } else {
         selectTerminalTab(tab.id);
       }
@@ -455,12 +466,12 @@ export const TabBar: React.FC<TabBarProps> = ({
       clearHoverTimers();
       setHoverState(null);
       if (tab.kind === "session") {
-        closeTab(tab.id);
+        closeChatView(tab.view);
       } else {
         onCloseTerminalTab(tab.id);
       }
     },
-    [clearHoverTimers, closeTab, onCloseTerminalTab],
+    [clearHoverTimers, closeChatView, onCloseTerminalTab],
   );
 
   const archiveAndCloseSession = useCallback(
@@ -624,7 +635,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         const st = useAppStore.getState();
         const stillOpen =
           tab.kind === "session"
-            ? st.openTabs.includes(tab.id)
+            ? st.openTabs.includes(tab.view)
             : st.openTerminalTabs.some((t) => t.id === tab.id);
         if (!stillOpen) return;
         const latest = allSortedRef.current.find((t) => t.key === tab.key);
@@ -655,6 +666,23 @@ export const TabBar: React.FC<TabBarProps> = ({
       hoverCloseTimerRef.current = null;
     }
   }, []);
+
+  useEffect(() => {
+    const open = (e: MouseEvent) => {
+      if (e.defaultPrevented || !(e.target instanceof Element) || !e.target.closest(".workbench-nav") || e.target.closest("input, textarea, a, button, [role=menu]")) return;
+      e.preventDefault(); clearHoverTimers(); setHoverState(null); setContextMenu(null);
+      setCreateAt({x:Math.max(8,Math.min(window.innerWidth-184,e.clientX)), y:Math.max(8,Math.min(window.innerHeight-110,e.clientY))});
+    };
+    const dismiss = (e:Event) => { if (!(e.target instanceof Element && e.target.closest('[data-tab-create]'))) setCreateAt(null) };
+    const escape = (e: KeyboardEvent) => { if(e.key==='Escape') setCreateAt(null) };
+    document.addEventListener('contextmenu',open); document.addEventListener('pointerdown',dismiss); document.addEventListener('keydown',escape);
+    return ()=>{document.removeEventListener('contextmenu',open); document.removeEventListener('pointerdown',dismiss); document.removeEventListener('keydown',escape)};
+  },[clearHoverTimers]);
+  const createItems = (workspace?:string) => (['chat','tty'] as const).map(kind=><button key={kind} role="menuitem" type="button"
+    className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+    onClick={()=>{setContextMenu(null);setCreateAt(null);onActivate();onNew(kind,workspace)}}>
+    {kind==='chat'?<MessageSquare size={14}/>:<Terminal size={14}/>}{kind==='chat'?'新建 Chat':'新建 TTY 终端'}
+  </button>);
 
   const anyRunningOrWaiting = useMemo(
     () => allSorted.some((t) => t.kind === "session" && (t.busy || t.waiting)),
@@ -810,7 +838,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         : desktopActionsCount > 0
           ? 216
           : 188;
-    const baseHeight = contextMenu.tab.kind === "session" ? 370 : 198;
+    const baseHeight = contextMenu.tab.kind === "session" ? 468 : 266;
     const height = baseHeight + desktopActionsCount * 34;
     const left = Math.max(8, Math.min(contextMenu.x, window.innerWidth - width - 8));
     const top = Math.max(8, Math.min(contextMenu.y, window.innerHeight - height - 8));
@@ -937,6 +965,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               }}
               onContextMenu={(e) => {
                 e.preventDefault();
+                e.stopPropagation();
                 clearHoverTimers();
                 setHoverState(null);
                 setContextMenu({ tab, x: e.clientX, y: e.clientY });
@@ -979,7 +1008,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 <span
                   className={`truncate font-medium ${tab.kind === "terminal" ? "mono" : ""}`}
                 >
-                  {tab.title}
+                  {tab.title}{tab.kind === "session" && tab.view !== tab.id && <sup className="ml-1">{openTabs.filter(v=>tabSession(v)===tab.id).indexOf(tab.view)+1}</sup>}
                 </span>
                 {tab.kind === "session" && tab.summary?.backend === "acp" && (
                   <span
@@ -1234,6 +1263,7 @@ export const TabBar: React.FC<TabBarProps> = ({
           document.body,
         )}
 
+      {createAt && createPortal(<div data-tab-create role="menu" aria-label="新建标签" className="fixed z-[120] w-44 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-1 text-xs text-[var(--text-primary)] shadow-lg" style={{left:createAt.x,top:createAt.y}}>{createItems()}</div>,document.body)}
       {/* Right-click Context Menu */}
       {contextMenu &&
         contextMenuStyle &&
@@ -1243,8 +1273,10 @@ export const TabBar: React.FC<TabBarProps> = ({
             ref={contextMenuRef}
             role="menu"
             className="praxis-animate-in z-[110] rounded-lg border p-1 text-xs"
-            style={contextMenuStyle}
+            style={{...contextMenuStyle,maxHeight:"calc(100dvh - 16px)",overflowY:"auto"}}
           >
+          {createItems(contextMenu.tab.workspace)}
+          {contextMenu.tab.kind === 'session' && <button type="button" role="menuitem" title="同一会话，共享草稿，独立浏览位置" className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]" onClick={()=>{duplicateTab(contextMenu.tab.id);setContextMenu(null);onActivate()}}><Copy size={14}/>复制标签</button>}
           <button
             type="button"
             role="menuitem"

@@ -904,3 +904,9 @@ button {
 @container status (width < 510px) { .status-workspace .branch-action .branch-name { max-width: 48px; } .status-workspace .agent-status span { display: none; } }
 .conversation .praxis-timeline-scroll { padding-bottom: 60px; }
 .conversation:has(.conversation-start) .praxis-timeline-scroll { padding-bottom: 8px; }
+
+[aria-label="提示词库"] [data-missing="true"] {
+  box-shadow: inset 3px 0 var(--warn);
+  background: color-mix(in srgb, var(--warn) 7%, var(--bg-input)) !important;
+}
+[aria-label="提示词库"] [data-field-key]:focus-visible { outline: 2px solid var(--signal); outline-offset: 1px; }

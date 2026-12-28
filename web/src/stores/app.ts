@@ -12,7 +12,7 @@ import type {
   TurnProgress,
   UiPanelInfo,
 } from "../rpc/types.generated";
-import type { ConnectionState } from "../rpc/client";
+import { newClientMsgId, type ConnectionState } from "../rpc/client";
 import { getActiveConnection, subscribeActiveConnection } from "../rpc/active";
 import { UploadTable } from "../rpc/auth";
 import type { DraftComment } from "../components/SelectionCommentBar";
@@ -77,6 +77,18 @@ export interface PinnedApp {
 export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "external" | "outline";
 export type SidebarSessionFilter = "all" | "active" | "pinned" | "archived";
 export type TabKey = `session:${string}` | `terminal:${string}`;
+
+// Open tabs identify views. Only the UUID before '#' is sent to the daemon.
+export function tabSession(view: string): string {
+  return view.split("#", 1)[0];
+}
+
+export function activeChatTab(s: Pick<AppStore, "activeSessionId" | "tabMru" | "openTabs">): string | null {
+  const sid = s.activeSessionId;
+  if (!sid) return null;
+  const last = s.tabMru.find(k => k.startsWith("session:") && tabSession(k.slice(8)) === sid && s.openTabs.includes(k.slice(8)));
+  return last?.slice(8) ?? s.openTabs.find(view => tabSession(view) === sid) ?? sid;
+}
 
 export function sessionTabKey(sessionId: string): TabKey {
   return `session:${sessionId}`;
@@ -778,8 +790,8 @@ export function resolveInitialActiveTabs(
     (p): p is { kind: "session"; id: string } =>
       p?.kind === "session" && openSessionSet.has(p.id),
   );
-  const fallbackSessionId =
-    mruSession?.id ?? openTabs[openTabs.length - 1] ?? null;
+  const fallbackView = mruSession?.id ?? openTabs.at(-1);
+  const fallbackSessionId = fallbackView ? tabSession(fallbackView) : null;
 
   const topMru = parsedMru.find(
     (p) =>
@@ -794,7 +806,7 @@ export function resolveInitialActiveTabs(
   }
   if (topMru?.kind === "session") {
     return {
-      activeSessionId: topMru.id,
+      activeSessionId: tabSession(topMru.id),
       activeTerminalTabId: null,
     };
   }
@@ -1137,7 +1149,9 @@ export interface AppStore {
   setSessionWorkspaces: (entries: Array<{ sessionId: string; workspace?: string | null }>) => void;
   setSidebarFilter: (filter: SidebarSessionFilter) => void;
 
-  selectSession: (sessionId: string, opts?: { workspace?: string | null }) => void;
+  selectSession: (sessionId: string, opts?: { workspace?: string | null; view?: string }) => void;
+  duplicateTab: (sessionId: string) => void;
+  closeChatView: (view: string) => void;
   closeTab: (sessionId: string) => void;
   pruneDeletedSessions: (validSessionIds: Set<string>) => void;
   removeSessionUiState: (sessionId: string, opts?: { purge?: boolean }) => void;
@@ -1276,7 +1290,8 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     tabMru: string[],
     keepKey?: TabKey,
   ) {
-    const lostSession = s.activeSessionId !== null && !openTabs.includes(s.activeSessionId);
+    const currentView = activeChatTab(s);
+    const lostSession = currentView !== null && !openTabs.includes(currentView);
     const lostTerminal = s.activeTerminalTabId !== null &&
       !openTerminalTabs.some((t) => t.id === s.activeTerminalTabId);
     if (!lostSession && !lostTerminal) return { tabMru };
@@ -1288,7 +1303,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     const next = resolveInitialActiveTabs(openTabs, openTerminalTabs, keepKey ? [keepKey, ...tabMru] : tabMru);
     const key = next.activeTerminalTabId
       ? terminalTabKey(next.activeTerminalTabId)
-      : next.activeSessionId ? sessionTabKey(next.activeSessionId) : null;
+      : next.activeSessionId ? sessionTabKey(activeChatTab({ ...next, openTabs, tabMru: keepKey ? [keepKey, ...tabMru] : tabMru })!) : null;
     return {
       ...next,
       tabMru: key && tabMru[0] !== key ? moveTabMruFront(storage, tabMru, key) : tabMru,
@@ -1308,7 +1323,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       const key = sessionTabKey(id);
       if (shouldClose(key, s)) {
         closedKeys.add(key);
-        closedSessionIds.push(id);
+        closedSessionIds.push(tabSession(id));
         return false;
       }
       return true;
@@ -1332,8 +1347,9 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     saveTerminalTabs(storage, openTerminalTabs);
     const tabMru = removeTabKeys(storage, s.tabMru, closedKeys, TAB_MRU_KEY, MAX_TAB_MRU);
 
-    const drafts = cleanupSessionDraft(uploads, s.drafts, closedSessionIds);
     const closedSessionSet = new Set(closedSessionIds);
+    for (const view of openTabs) closedSessionSet.delete(tabSession(view));
+    const drafts = cleanupSessionDraft(uploads, s.drafts, [...closedSessionSet]);
     const pendingComposerAttaches =
       closedSessionSet.size > 0
         ? s.pendingComposerAttaches.filter(
@@ -1354,12 +1370,17 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     return { closedTerminalIds };
   };
 
-  const buildCloseSessionTabPatch = (s: AppStore, sessionId: string): Partial<AppStore> => {
-    const openTabs = s.openTabs.filter((id) => id !== sessionId);
+  const buildCloseSessionTabPatch = (s: AppStore, sessionId: string, view?: string): Partial<AppStore> => {
+    const matches = (v: string) => view ? v === view : tabSession(v) === sessionId;
+    const openTabs = s.openTabs.filter(v => !matches(v));
     saveTabs(storage, openTabs);
-    const removeSet = new Set([sessionTabKey(sessionId)]);
+    const removeSet = new Set(s.openTabs.filter(matches).map(sessionTabKey));
+    if (!view) removeSet.add(sessionTabKey(sessionId));
     const tabMru = removeTabKeys(storage, s.tabMru, removeSet, TAB_MRU_KEY, MAX_TAB_MRU);
     const pinnedTabs = removeTabKeys(storage, s.pinnedTabs, removeSet, PINNED_TABS_KEY);
+    if (openTabs.some(v => tabSession(v) === sessionId)) {
+      return { openTabs, pinnedTabs, ...focusAfterRemoval(s, openTabs, s.openTerminalTabs, tabMru) };
+    }
     const drafts = cleanupSessionDraft(uploads, s.drafts, sessionId);
     const pendingComposerAttaches = s.pendingComposerAttaches.filter(
       (item) => item.sessionId !== sessionId,
@@ -1706,8 +1727,8 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       viewMode,
       panelOverlay: null,
       activeTerminalTabId: null,
-      ...(viewMode === "chat" && s.activeSessionId && s.tabMru[0] !== sessionTabKey(s.activeSessionId)
-        ? { tabMru: moveTabMruFront(storage, s.tabMru, sessionTabKey(s.activeSessionId)) }
+      ...(viewMode === "chat" && s.activeSessionId && s.tabMru[0] !== sessionTabKey(activeChatTab(s)!)
+        ? { tabMru: moveTabMruFront(storage, s.tabMru, sessionTabKey(activeChatTab(s)!)) }
         : {}),
     })),
   toggleStudioFullscreen: (target) =>
@@ -1811,9 +1832,10 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
 
   selectSession: (sessionId, opts) =>
     set((s) => {
-      const openTabs = s.openTabs.includes(sessionId) ? s.openTabs : [...s.openTabs, sessionId];
+      const view = opts?.view ?? activeChatTab({ ...s, activeSessionId: sessionId })!;
+      const openTabs = s.openTabs.includes(view) ? s.openTabs : [...s.openTabs, view];
       saveTabs(storage, openTabs);
-      const tabMru = moveTabMruFront(storage, s.tabMru, sessionTabKey(sessionId));
+      const tabMru = moveTabMruFront(storage, s.tabMru, sessionTabKey(view));
       const sessions = s.sessions[sessionId]
         ? s.sessions
         : { ...s.sessions, [sessionId]: createEmptyLiveSession(sessionId) };
@@ -1834,11 +1856,13 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       };
     }),
 
+  duplicateTab: (sessionId) => get().selectSession(sessionId, { view: `${sessionId}#${newClientMsgId()}` }),
+  closeChatView: view => set(s => buildCloseSessionTabPatch(s, tabSession(view), view)),
   closeTab: (sessionId) => set((s) => buildCloseSessionTabPatch(s, sessionId)),
 
   pruneDeletedSessions: (validSessionIds) =>
     set((s) => {
-      const openTabs = s.openTabs.filter((id) => validSessionIds.has(id));
+      const openTabs = s.openTabs.filter((id) => validSessionIds.has(tabSession(id)));
       const openTabsChanged = openTabs.length !== s.openTabs.length;
       if (openTabsChanged) {
         saveTabs(storage, openTabs);
@@ -1846,7 +1870,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
 
       const pinnedTabs = s.pinnedTabs.filter((k) => {
         const parsed = parseTabKey(k);
-        return !parsed || parsed.kind !== "session" || validSessionIds.has(parsed.id);
+        return !parsed || parsed.kind !== "session" || validSessionIds.has(tabSession(parsed.id));
       });
       const pinnedTabsChanged = pinnedTabs.length !== s.pinnedTabs.length;
       if (pinnedTabsChanged) {
@@ -1855,7 +1879,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
 
       const tabMru = s.tabMru.filter((k) => {
         const parsed = parseTabKey(k);
-        return !parsed || parsed.kind !== "session" || validSessionIds.has(parsed.id);
+        return !parsed || parsed.kind !== "session" || validSessionIds.has(tabSession(parsed.id));
       });
       const tabMruChanged = tabMru.length !== s.tabMru.length;
       if (tabMruChanged) {
@@ -1891,7 +1915,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       const attachesChanged = nextAttaches.length !== s.pendingComposerAttaches.length;
 
       const removedOpenSessionIds = openTabsChanged
-        ? s.openTabs.filter((id) => !validSessionIds.has(id))
+        ? s.openTabs.map(tabSession).filter((id) => !validSessionIds.has(id))
         : [];
       const nextDrafts =
         removedOpenSessionIds.length > 0
@@ -2124,8 +2148,8 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       const parsed = parseTabKey(key);
       if (!parsed || parsed.kind !== "session") return false;
       if (pinnedSet.has(key)) return false;
-      if (busyOrWaitingIds.has(parsed.id)) return false;
-      if (keepActive && parsed.id === s.activeSessionId) return false;
+      if (busyOrWaitingIds.has(tabSession(parsed.id))) return false;
+      if (keepActive && parsed.id === activeChatTab(s)) return false;
       return true;
     });
   },
@@ -2157,14 +2181,14 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     const activeKey: TabKey | null = s.activeTerminalTabId
       ? terminalTabKey(s.activeTerminalTabId)
       : s.activeSessionId
-        ? sessionTabKey(s.activeSessionId)
+        ? sessionTabKey(activeChatTab(s)!)
         : null;
     const curIdx = activeKey ? ordered.indexOf(activeKey) : -1;
     const targetIdx = (curIdx + 1) % ordered.length;
     const parsed = parseTabKey(ordered[targetIdx]);
     if (!parsed) return;
     if (parsed.kind === "session") {
-      get().selectSession(parsed.id);
+      get().selectSession(tabSession(parsed.id), { view: parsed.id });
     } else {
       get().selectTerminalTab(parsed.id);
     }

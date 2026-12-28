@@ -24,7 +24,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 `build` 对 Rust 客户端必填、对外部客户端可选（省略时 `build_match` 为 `true`）。构建标识由编译期源码信息确定，不依赖本地可执行文件的 inode 或修改时间，因此跨机器通过 SSH 连接同一源码构建时可以准确匹配。
 
-返回结果为 `{"protocol":2,"version":"0.8.0","build":"<构建标识>","build_match":true,"pid":1234}`（`PROTOCOL_VERSION = 2`，当前 Schema 导出 168 个方法与 10 个订阅）。`protocol` 不一致时客户端报错断开；`build_match` 为 `false` 时，本机客户端在空闲时按规则重启旧后台，远程客户端仅提示版本不一致并继续工作。在 `initialize` 之前调用任何其他方法返回 `-32600`（Invalid Request）。
+返回结果为 `{"protocol":2,"version":"0.8.0","build":"<构建标识>","build_match":true,"pid":1234}`（`PROTOCOL_VERSION = 2`，当前 Schema 导出 169 个方法与 10 个订阅）。`protocol` 不一致时客户端报错断开；`build_match` 为 `false` 时，本机客户端在空闲时按规则重启旧后台，远程客户端仅提示版本不一致并继续工作。在 `initialize` 之前调用任何其他方法返回 `-32600`（Invalid Request）。
 
 ## 方法
 
@@ -66,7 +66,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/review` | `session_id`、`turn_id`、`version`、`note`、`origin?` | 需 `message`。向指定版本的差异追加非空意见，快照失效后需先重新查看差异 |
 | `tasks/list` | `id?`、`assignee?`、`parent_id?`、`status?`、`origin?` | 返回本机共享的 `tasks`，过滤条件取交集。`self` 表示调用者。远程需要 `read` |
 | `tasks/change` | `action`、`id?`、`title?`、`notes?`、`assignee?`、`parent_id?`、`start_date?`、`due_date?`、`status?`、`version?`、`client_msg_id?`、`origin?` | `create`、`claim`、`assign` 或 `update`，返回最新 `SharedTask`。日期按 `YYYY-MM-DD`，空字符串清除。认领和版本检查在同一写事务内完成。远程需要 `control` |
-| `bot/templates` | `origin?` | 返回与 Web 共用的 24 个内置模板，远程需要 `read` |
+| `bot/templates` | `origin?` | 返回与 Web 共用的 26 个内置模板，远程需要 `read` |
 | `bot/create` | `name`、`instructions?`、`workspace?`、`origin?`、`client_msg_id?` | 省略目录创建全局 Bot，传入 `workspace/list` 中的目录创建工作区 Bot。返回 `SessionCreateResult`，含 `session_id` 和实际运行目录 `workspace`。名称须唯一、非空且为单行。省略职责时默认为空字符串。远程创建需 `control` 和已授权目录 |
 | `bot/update` | `session_id`、`name`、`instructions`、`origin?` | 返回 `{}`。同时替换名称与职责，保留范围与目录。目标不存在或为普通 Chat 时返回 `not_found`。远程修改需 `control` 和目标目录授权 |
 | `session/create` | `workspace`、`model?`、`effort?`、`base_url?`、`config?`、`backend?`、`profile?`、`worktree?`、`branch?`、`origin?` | `{session_id, model, effort, name, backend?, backend_profile?, workspace?, branch?}`，原生会话需 `message`，请求 `backend="acp"` 或 `profile` 需 `control`。`name` 是创建时分配的绰号，没有则为 null |
@@ -157,6 +157,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `workspace/prAction` | `workspace`、`action`（`failed_logs` \| `create` \| `merge`）、相关参数、`origin?` | `failed_logs` 需 `read`，`create` 与 `merge` 需 `control` |
 | `workspace/diff` | `workspace`、`scope?`（`head` \| `staged` \| `unstaged` \| `untracked` \| `commit`）、`revision?`、`path?`、`origin?` | `{branch, base, target, files, remaining_bytes, diff, status}`（`status` 取 `"changes"`、`"clean"`、`"empty_repository"`、`"not_repository"`），需 `read` |
 | `workspace/complete` | `workspace`、`prefix`、`recursive?`、`origin?` | `{entries: [...]}`，需 `read`；带 `origin` 时禁止绝对路径，目录不存在或解析到工作区外时都返回空列表 |
+| `workspace/documentPreview` | `workspace`、`path`、`page`、`sheet?`、`column?`、`origin?` | 复用工作区文件读取授权与路径解析。`page` 从 1 起，Excel 的 `column` 从 0 起。返回 `pages` 和 PDF 的 `png` 或 Office 的 `content`。原件上限 128 MiB，响应上限 6 MiB |
 | `workspace/fileRead` | `workspace`、`path`、`if_revision?`、`origin?` | `{path, revision, bytes_base64}` 或 `{path, revision, unchanged: true}`（`revision` 为原始字节 SHA-256 十六进制），需 `read`；仅接受工作区内规范解析后的普通文件，拒绝 `..`、绝对路径与越界符号链接，单次上限 `MAX_FILE_RPC_BYTES`（6 MiB，超限返回 `limit`） |
 | `workspace/fileReadChunk` | `workspace`、`path`、`offset?`、`limit?`、`origin?` | 分片读取大文件原始字节（`limit` 须为正数，受 `MAX_FILE_READ_CHUNK_BYTES` 约束），需 `read` |
 | `workspace/fileWrite` | `workspace`、`path`、`expected_revision?`（`null` 仅用于另存新文件）、`bytes_base64`、`origin?` | `{path, revision}`；首版带 `origin` 的写请求一律返回 `denied`。按目标路径进程内串行校验：更新模式核对磁盘版本并保留权限，不符返回 `conflict`；另存模式核对规范父目录仍在工作区内且拒绝覆盖已有文件（返回 `conflict`）。经同目录临时文件 `sync_all` 后原子替换，上限 `MAX_FILE_RPC_BYTES`（6 MiB） |

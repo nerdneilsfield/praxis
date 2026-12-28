@@ -399,7 +399,7 @@ fn linked_common_dir(workspace: &Path) -> Option<PathBuf> {
 
 /// The `praxis` (or `praxis-local`) executable. A test harness that links this
 /// library is not one; it uses the binary cargo built in a directory above it.
-fn launcher() -> Result<PathBuf> {
+pub fn launcher() -> Result<PathBuf> {
     let exe = env::current_exe()?;
     if matches!(
         exe.file_stem().and_then(OsStr::to_str),

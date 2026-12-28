@@ -582,6 +582,15 @@ pub fn document() -> Value {
         .subschema_for::<types::WorkspaceFileReadResult>()
         .to_value();
     add("workspace/fileRead", p, r);
+    add(
+        "workspace/documentPreview",
+        generator
+            .subschema_for::<types::DocumentPreviewParams>()
+            .to_value(),
+        generator
+            .subschema_for::<types::DocumentPreviewResult>()
+            .to_value(),
+    );
 
     let p = generator
         .subschema_for::<types::WorkspaceFileReadChunkParams>()

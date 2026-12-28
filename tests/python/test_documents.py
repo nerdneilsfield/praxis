@@ -7,13 +7,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'src/python'))
 from praxis import documents as docs
 
 
+@unittest.skipUnless(docs._engine(), 'build Praxis and set PRAXIS_BIN')
 class Documents(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    @unittest.skipUnless(all(docs.dependencies()[k] for k in ('docx', 'pptx', 'openpyxl')), 'Office extras')
     def test_office(self):
         path = self.root / '例.docx'
         blocks = [{'text': '实验', 'style': 'Heading 1'}, {'table': [['x', 'y']]}]
@@ -31,7 +31,6 @@ class Documents(unittest.TestCase):
         self.assertIn('实验', slide['text'])
         self.assertEqual(slide['notes'], '说明')
 
-    @unittest.skipUnless(all(docs.dependencies()[k] for k in ('pypdfium2', 'PIL', 'reportlab', 'markdown_it')), 'PDF extras')
     def test_pdf(self):
         path = self.root / 'file.pdf'
         docs.pdf_write(path, ['First', '检索 needle', 'Last'])
@@ -54,9 +53,13 @@ class Documents(unittest.TestCase):
         self.assertIn('<table>', html.read_text())
         self.assertNotIn('<script>', html.read_text())
 
-    @unittest.skipUnless(docs.dependencies()['node'], 'Node.js')
     def test_answer(self):
         path = self.root / 'answer.html'
         docs.answer_html(path, '---\ntitle: 方案\n---\n## 对比\n```flow\n开始 -> 完成\n```', template='sheet')
         self.assertIn('方案', path.read_text())
         self.assertIn('<svg', path.read_text())
+        self.assertIn('dashboard', docs.html_help())
+        docs.answer_html(path, "## 数据\n```bars\n测试 | 33\n```\n<script>alert(1)</script>",
+                         template='dashboard', theme='forest', overwrite=True)
+        self.assertIn('<meter', path.read_text())
+        self.assertNotIn('<script>', path.read_text())

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  activeChatTab,
   computeCommittedBytesForTurn,
   decisionKey,
   JAPANESE_PALETTES,
@@ -1252,4 +1253,16 @@ test("a queue edit survives handoff and navigation without changing the dock pre
   expect(useAppStore.getState().drafts[id]).toMatchObject({ queueEdit: edit, text: "draft\nhandoff" });
   store.setQueueEdit(id, undefined);
   expect(useAppStore.getState().drafts[id].text).toBe("draft\nhandoff");
+});
+
+
+test("duplicate Chat views share the session, not their tab identity",()=>{
+ const get=useAppStore.getState; const store=get();
+ store.selectSession("source");store.setDraftText("source","keep");store.duplicateTab("source");
+ const view=activeChatTab(get())!;
+ expect(view).not.toBe("source");expect(get().activeSessionId).toBe("source");
+ store.closeChatView("source");expect(activeChatTab(get())).toBe(view);
+ expect(get().drafts.source.text).toBe("keep");
+ store.selectSession("other");store.selectSession("source");expect(activeChatTab(get())).toBe(view);
+ store.duplicateTab("source");store.closeTab("source");expect(get().openTabs.some(id=>id.startsWith("source"))).toBe(false);
 });

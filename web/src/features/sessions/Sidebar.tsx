@@ -35,6 +35,7 @@ import {
   useAppStore,
   useSuspendNativeBrowser,
   type SidebarSessionFilter,
+  tabSession,
 } from "../../stores/app";
 import { TaskCenter } from "./TaskCenter";
 import { workspaceDotColor } from "../../components/TabBar";
@@ -845,7 +846,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
     checkGateway();
     if (archived) {
       const state = useAppStore.getState();
-      if (state.activeSessionId === sessionId || state.openTabs.includes(sessionId)) {
+      if (state.activeSessionId === sessionId || state.openTabs.map(tabSession).includes(sessionId)) {
         state.closeTab(sessionId);
       }
       state.removeSessionUiState(sessionId, { purge: false });
@@ -865,7 +866,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
       } else if (action === "close") {
         const state = useAppStore.getState();
         for (const id of remaining) {
-          if (state.openTabs.includes(id)) state.closeTab(id);
+          if (state.openTabs.map(tabSession).includes(id)) state.closeTab(id);
           remaining.delete(id);
         }
       } else if (action === "group") {

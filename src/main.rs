@@ -592,6 +592,9 @@ enum Action {
     #[cfg(feature = "local")]
     #[command(subcommand)]
     Schedule(ScheduleAction),
+    #[cfg(feature = "local")]
+    #[command(hide = true)]
+    Document,
     /// Run a program in the sandbox the interpreters use
     #[cfg(feature = "local")]
     #[command(hide = true)]
@@ -1604,6 +1607,13 @@ fn cli() -> Result<ExitCode> {
         prompt,
         action,
     } = Cli::parse();
+    #[cfg(feature = "local")]
+    if let Some(Action::Document) = action {
+        let input = serde_json::from_reader(io::stdin().lock())?;
+        let value = praxis_documents::execute(input)?;
+        serde_json::to_writer(io::stdout().lock(), &value)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     // The sandbox launcher reads no configuration and needs no HOME.
     #[cfg(feature = "local")]
     if let Some(Action::Sandbox(args)) = action {
@@ -2715,7 +2725,7 @@ fn cli() -> Result<ExitCode> {
         #[cfg(feature = "local")]
         Action::Schedule(op) => schedule_command(&global, &target, op)?,
         #[cfg(feature = "local")]
-        Action::Sandbox(_) => unreachable!("handled before the target"),
+        Action::Sandbox(_) | Action::Document => unreachable!("handled before the target"),
     }
     Ok(ExitCode::SUCCESS)
 }

@@ -2576,6 +2576,7 @@ export interface TimelineProps {
   emptyState?: React.ReactNode;
   sessionId: string;
   workspace: string;
+  scrollView?: string;
   isPrimary?: boolean;
   isAcp?: boolean;
   onLoadOlder: () => void;
@@ -2653,6 +2654,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   emptyState,
   sessionId,
   workspace,
+  scrollView,
   isPrimary = true,
   isAcp = false,
   onLoadOlder,
@@ -2709,7 +2711,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   const openForumPost = useAppStore((s) => s.openForumPost);
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const scrollStateKey = `${isPrimary ? "p" : "s"}:${sessionId}`;
+  const scrollStateKey = `${isPrimary ? "p" : "s"}:${scrollView ?? sessionId}`;
   const layoutKey = `${density}:${chatWide ? 1 : 0}`;
   const initialSavedRef = useRef<SavedTimelineScroll | undefined>(
     getSavedTimelineScroll(scrollStateKey),

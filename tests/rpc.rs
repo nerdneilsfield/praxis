@@ -756,7 +756,9 @@ task = await praxis.tasks.create('Check citations')
 assert task.creator == praxis.self.id
 assert (await praxis.tasks.claim(task.id)).assignee == praxis.self.id
 assert (await praxis.tasks.assign(task.id, peer.id)).assignee == peer.id
-assert Path(praxis.documents.__file__).with_name('am.mjs').is_file()
+assert 'blueprint' in praxis.documents.html_help()
+praxis.documents.word_write('sample.docx', ['文件处理'])
+assert praxis.documents.word_read('sample.docx')[0]['text'] == '文件处理'
 delivery = await row.send_message('task-from-lead', how='queue', notify=True)
 assert delivery.session_id == row.id
 print('bot-directory-ok')"#,
@@ -8544,6 +8546,52 @@ async fn workspace_file_read_respects_boundaries_and_revision() -> Result<()> {
         RpcClient::connect_unix(&sock, "praxis-f1a", "0.1.0", Some(build_id().into())).await?;
     let ws_str = ws.display().to_string();
 
+    for (op, file, fields) in [
+        (
+            "word_write",
+            "draft.docx",
+            json!({"blocks":["hello",{"table":[["a","b"]]}]}),
+        ),
+        (
+            "excel_write",
+            "report.xlsx",
+            json!({"sheets":[{"name":"One","rows":[["x",10]]},{"name":"Two","rows":[["y",20]]}]}),
+        ),
+        (
+            "slides_write",
+            "report.pptx",
+            json!({"slides":[{"title":"Slides","bullets":["x"]}]}),
+        ),
+        (
+            "pdf_write",
+            "draft.pdf",
+            json!({"pages":["first","second"]}),
+        ),
+    ] {
+        let mut values = fields;
+        values["op"] = json!(op);
+        values["path"] = json!(ws.join(file));
+        praxis_documents::execute(values)?;
+        let preview:Value=client.request("workspace/documentPreview",json!({"workspace":ws_str,"path":file,"page":if op=="pdf_write"{2}else{1},"sheet":"Two"})).await?;
+        match op {
+            "excel_write" => assert_eq!(preview["content"]["rows"][0][0], "y"),
+            "word_write" => assert_eq!(preview["content"]["blocks"][1]["table"][0][0], "a"),
+            "slides_write" => assert_eq!(preview["content"]["slide"]["text"][0], "Slides"),
+            _ => {
+                assert_eq!(preview["pages"], 2);
+                assert!(preview["png"].as_str().unwrap().starts_with("iVBOR"));
+            }
+        }
+    }
+    assert!(
+        client
+            .request::<_, Value>(
+                "workspace/documentPreview",
+                json!({"workspace":ws_str,"path":"../outside.txt","page":1})
+            )
+            .await
+            .is_err()
+    );
     let before: praxis::rpc::types::SessionsListResult = client
         .request(
             "sessions/list",

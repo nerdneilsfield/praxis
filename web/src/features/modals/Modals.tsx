@@ -61,6 +61,7 @@ import {
   DETAIL_PRESET_META,
   DETAIL_PRESET_ORDER,
   JAPANESE_PALETTES,
+  activeChatTab, tabSession,
   parseTabKey,
   sessionTabKey,
   terminalTabKey,
@@ -332,6 +333,7 @@ export const Modals: React.FC<{
   const setActiveModal = useAppStore((s) => s.setActiveModal);
   const statusTab = useAppStore((s) => s.statusModalTab);
   const setStatusTab = useAppStore((s) => s.setStatusModalTab);
+  const activeView = useAppStore(activeChatTab);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const activeTerminalTabId = useAppStore((s) => s.activeTerminalTabId);
   const openTabs = useAppStore((s) => s.openTabs);
@@ -724,8 +726,8 @@ export const Modals: React.FC<{
                         </Cmdk.Item>
                       );
                     }
-                    const s = sessionMap.get(parsed.id);
-                    const isActive = activeTerminalTabId === null && activeSessionId === parsed.id;
+                    const s = sessionMap.get(tabSession(parsed.id));
+                    const isActive = activeTerminalTabId === null && activeView === parsed.id;
                     const title = s?.name || s?.title || parsed.id.slice(0, 8);
                     const ws = s?.workspace || "";
                     const wsShort = ws ? ws.replace(/\/+$/, "").split("/").pop() || ws : "";
@@ -734,7 +736,7 @@ export const Modals: React.FC<{
                         key={key}
                         value={`mru tab session ${s?.name ?? ""} ${s?.title ?? ""} ${ws} ${parsed.id}`}
                         onSelect={() => {
-                          selectSession(parsed.id, { workspace: s?.workspace });
+                          selectSession(tabSession(parsed.id), { workspace: s?.workspace, view: parsed.id });
                           close();
                         }}
                       >
@@ -763,7 +765,7 @@ export const Modals: React.FC<{
                   onSelect={() => {
                     const st = useAppStore.getState();
                     const liveMetaEncoded: Record<string, string> = {};
-                    for (const sid of st.openTabs) {
+                    for (const sid of st.openTabs.map(tabSession)) {
                       const ls = st.sessions[sid];
                       if (ls) liveMetaEncoded[sid] = `${ls.busy ? 1 : 0}|${ls.blocked ? 1 : 0}|${ls.model ?? ""}`;
                     }

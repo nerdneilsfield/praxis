@@ -16,7 +16,7 @@
 | 配置模型供应商、本地推理平台、故障切换、沙箱、钩子、超时或 Bridge | [配置参考](configuration.md) |
 | 管理项目信任、`AGENTS.md`、Route A 记忆、技能、MCP 或接入 Zed 等编辑器（ACP） | [工作区、扩展与 ACP](workspace.md) |
 | 理解权限边界、设备撤销与书签差异，或按症状排查故障 | [安全模型与故障排查](security-and-troubleshooting.md) |
-| 熟悉根包、18 个库与 Relay 的分工、前端/桌面端开发、测试与发布打包 | [开发指南](development.md) |
+| 熟悉根包、19 个库与 Relay 的分工、前端/桌面端开发、测试与发布打包 | [开发指南](development.md) |
 
 ## 现行用户与运维文档
 

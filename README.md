@@ -180,7 +180,7 @@ praxis doctor                                    # 检查工作区、配置、�
 | [配置参考](docs/configuration.md) | 文件位置与优先级、OAuth/API key/本地模型、故障切换与配额停靠、`config.toml`、`models.json`、钩子与超时 |
 | [工作区、扩展与 ACP](docs/workspace.md) | 项目信任、`AGENTS.md` 与 Route A 持久记忆、内置与自定义技能、MCP 服务、目标阻塞、ACP 服务端与客户端 |
 | [安全模型与故障排查](docs/security-and-troubleshooting.md) | Owner / Bridge / 沙箱 / Bot 委派安全边界，以及按症状定位的故障排查步骤 |
-| [开发指南](docs/development.md) | Cargo workspace 18 个 crate 结构、Web/Desktop 前端开发、测试与 CI 检查、macOS/Linux 构建脚本、交叉打包 |
+| [开发指南](docs/development.md) | Cargo workspace 19 个库的分工、Web/Desktop 前端开发、测试与 CI 检查、macOS/Linux 构建脚本、交叉打包 |
 | [设计哲学与现行规范](docs/design/SPEC.md) | 设计哲学及 Core、CLI、TUI、Daemon、RPC、Web、ACP、Python、Agents、Orchestration、Bridge 各篇规范 |
 
 ## 许可证

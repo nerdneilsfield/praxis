@@ -59,12 +59,14 @@ import type {
   SessionEvent,
   SessionSummary,
 } from "./rpc/types.generated";
+import { sendWithReceipt } from "./rpc/send";
 import { newClientMsgId, type ActiveSubscription } from "./rpc/client";
 import { useConnection, useConnections } from "./rpc/connection";
 import { SessionSyncManager } from "./rpc/sync";
 import {
   createEmptyLiveSession,
   docksRightPanel,
+  activeChatTab, tabSession,
   selectVisibleChatId,
   useAppStore,
   type BtwState,
@@ -741,10 +743,12 @@ export const App: React.FC = () => {
   const replaceTerminalTab = useAppStore((s) => s.replaceTerminalTab);
   const pruneTerminalTabs = useAppStore((s) => s.pruneTerminalTabs);
   const decisions = useAppStore((s) => s.decisions);
+  const activeView = useAppStore(activeChatTab);
   const openTabs = useAppStore((s) => s.openTabs);
   const pinnedApps = useAppStore((s) => s.pinnedApps);
   const appNotifications = useAppStore((s) => s.appNotifications);
   const hasGlobalBrowserSuspend = useAppStore((s) => s.nativeBrowserSuspendCount > 0);
+  const [promptTarget,setPromptTarget]=useState<string|null>(null);
   const [promptAppsOpen, setPromptAppsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const shortcutsOpenRef = useRef(shortcutsOpen);
@@ -1015,7 +1019,7 @@ export const App: React.FC = () => {
   sessionsByIdRef.current = sessionsById;
   const visibleTabs = useCallback((st: ReturnType<typeof useAppStore.getState>) =>
     computeVisibleTabs({
-      openTabs: st.openTabs,
+      openTabs: st.openTabs, activeView: activeChatTab(st),
       openTerminalTabs: st.openTerminalTabs,
       pinnedTabs: st.pinnedTabs,
       activeSessionId: st.activeSessionId,
@@ -1056,7 +1060,7 @@ export const App: React.FC = () => {
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       return;
     }
-    const hasGhostTab = openTabs.some((id) => !sessionsById.has(id));
+    const hasGhostTab = openTabs.some((id) => !sessionsById.has(tabSession(id)));
     const hasGhostActive = Boolean(activeSessionId && !sessionsById.has(activeSessionId));
     if (hasGhostTab || hasGhostActive) {
       conn.store.getState().pruneDeletedSessions(new Set(sessionsById.keys()));
@@ -1197,7 +1201,7 @@ export const App: React.FC = () => {
           if (target) {
             e.preventDefault();
             if (target.kind === "session") {
-              st.selectSession(target.id);
+              st.selectSession(target.id,{view:target.view});
             } else {
               st.selectTerminalTab(target.id);
             }
@@ -1687,7 +1691,7 @@ export const App: React.FC = () => {
         if (st.activeTerminalTabId) {
           handleCloseTerminalTabRef.current(st.activeTerminalTabId);
         } else if (st.activeSessionId && st.openTabs.length > 0) {
-          st.closeTab(st.activeSessionId);
+          st.closeChatView(activeChatTab(st)!);
         } else {
           void desktopBridge.closeWindow();
         }
@@ -1727,7 +1731,7 @@ export const App: React.FC = () => {
         const target = visibleTabs(st)[idx];
         if (target) {
           if (target.kind === "session") {
-            st.selectSession(target.id);
+            st.selectSession(target.id,{view:target.view});
           } else {
             st.selectTerminalTab(target.id);
           }
@@ -1748,7 +1752,7 @@ export const App: React.FC = () => {
           activeSummary?.workspace === action.workspace ||
           activeSummary?.project === action.workspace;
         if (!activeInTarget) {
-          const matchingOpenTab = st.openTabs.find((sid) => {
+          const matchingOpenTab = st.openTabs.map(tabSession).find((sid) => {
             const s = sessionsByIdRef.current.get(sid);
             return s?.workspace === action.workspace || s?.project === action.workspace;
           });
@@ -1935,7 +1939,7 @@ export const App: React.FC = () => {
       if (preferredId) return preferredId;
       const st = conn.store.getState();
       const currentActive = st.activeSessionId;
-      const otherTab = st.openTabs.find((id) => id !== currentActive);
+      const otherTab = st.openTabs.map(tabSession).find((id) => id !== currentActive);
       if (otherTab) return otherTab;
       const otherRecent = (sessionsData?.sessions ?? []).find(
         (s) => !s.archived_at && s.session_id !== currentActive,
@@ -1971,7 +1975,11 @@ export const App: React.FC = () => {
   }, [splitSecondary, sessionsData, unarchivedSplitSessions, pickSecondarySessionId]);
 
   useEffect(() => {
-    const onOpenPrompts = () => setPromptAppsOpen(true);
+    const onOpenPrompts = (event:Event) => {
+      const state=conn.store.getState();
+      setPromptTarget((event as CustomEvent<{sessionId?:string}>).detail?.sessionId ?? (state.botRoute === undefined ? state.activeSessionId : state.botRoute));
+      setPromptAppsOpen(true);
+    };
     const onOpenArena = () => setArenaOpen(true);
     const onOpenPinnedApps = () => setPinnedAppsOpen(true);
     const onOpenShortcuts = () => setShortcutsOpen(true);
@@ -2255,9 +2263,10 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const promptWorkspace=promptTarget?directory?.sessions.find(s=>s.session_id===promptTarget)?.workspace??activeWorkspace:activeWorkspace;
   const { data: promptSkillsData } = useQuery({
-    queryKey: ["skills-list", activeWorkspace],
-    queryFn: () => conn.client.call("skills/list", { workspace: activeWorkspace || undefined }),
+    queryKey: ["skills-list", promptWorkspace],
+    queryFn: () => conn.client.call("skills/list", { workspace: promptWorkspace || undefined }),
     enabled:
       promptAppsOpen &&
       Boolean(auth?.authenticated) &&
@@ -2282,18 +2291,18 @@ export const App: React.FC = () => {
       opts?: { model?: string; mode?: string; autoSend?: boolean },
     ) => {
       const st = conn.store.getState();
-      const sid = st.activeSessionId;
+      const sid = promptTarget;
       if (!sid) {
         st.pushToast("warn", "请先选择一个会话");
         return;
       }
       const ws =
-        sessionsByIdRef.current.get(sid)?.workspace ||
+        promptWorkspace ||
         st.selectedWorkspace ||
         st.defaultWorkspace ||
         authRef.current?.default_workspace ||
         "";
-      st.setViewMode("chat");
+      if (st.botRoute===undefined && sid===st.activeSessionId) st.setViewMode("chat");
 
       if (opts?.mode || opts?.model) {
         try {
@@ -2317,7 +2326,7 @@ export const App: React.FC = () => {
           const msg = err instanceof Error ? err.message : String(err);
           if (opts?.autoSend) {
             st.pushToast("error", `切换会话参数失败，已中止自动发送: ${msg}`);
-            st.setDraftText(sid, promptText);
+            st.appendToDraft(sid, promptText);
             return;
           }
           st.pushToast("warn", `切换会话参数失败: ${msg}`);
@@ -2326,31 +2335,19 @@ export const App: React.FC = () => {
 
       if (opts?.autoSend) {
         try {
-          const isBusy = Boolean(conn.store.getState().sessions[sid]?.busy);
-          if (isBusy) {
-            await conn.client.call("inbox/queue", {
-              session_id: sid,
-              workspace: ws,
-              text: promptText,
-              client_msg_id: newClientMsgId(),
-            });
-            st.pushToast("ok", "已加入当前会话发送队列");
-          } else {
-            await conn.client.call("turn/start", {
-              workspace: ws,
-              session_id: sid,
-              turn: { message: promptText },
-              client_msg_id: newClientMsgId(),
-            });
-          }
+          const result = await sendWithReceipt(conn.client,"inbox/queue",{
+            session_id:sid, workspace:ws, text:promptText,
+          });
+          st.pushToast("ok",result.turn_id?"任务已启动":"已加入当前会话发送队列");
         } catch (err) {
-          st.pushToast("error", `发送失败: ${err instanceof Error ? err.message : String(err)}`);
+          st.appendToDraft(sid,promptText);
+          st.pushToast("error", `发送失败，提示词已保留在草稿中。${err instanceof Error ? err.message : String(err)}`);
         }
       } else {
-        st.setDraftText(sid, promptText);
+        st.appendToDraft(sid, promptText);
       }
     },
-    [queryClient],
+    [queryClient,promptTarget,promptWorkspace,conn],
   );
 
   const visibleChatId = useAppStore(selectVisibleChatId);
@@ -2592,12 +2589,33 @@ export const App: React.FC = () => {
     chrome: desktopBridge?.titleBarInset ? "desktop-drag-region pl-[76px] pr-2" : desktopBridge?.titleBarOverlay ? "desktop-drag-region pl-2 pr-[144px]" : "px-2",
   };
 
+  const promptLibrary = promptAppsOpen && (
+        <Suspense fallback={null}>
+          <PromptAppsModal
+            open={promptAppsOpen}
+            onClose={() => setPromptAppsOpen(false)}
+            availableSkills={availablePromptSkills}
+            onRun={(promptText, opts) => void handleRunPromptApp(promptText, opts)}
+            onInsert={(promptText) => {
+              const st = conn.store.getState();
+              if (!promptTarget) {
+                st.pushToast("warn", "请先选择一个会话");
+                return;
+              }
+              st.appendToDraft(promptTarget, promptText);
+              if (st.botRoute===undefined && promptTarget===st.activeSessionId) st.setViewMode("chat");
+            }}
+          />
+        </Suspense>
+      );
+
   if (botsRoute) {
     const bots = directory?.sessions.filter((s) => s.bot_instructions != null) ?? [];
     const active = activeBot;
     return (
       <div className="studio flex h-full min-h-0 flex-col">
         <WorkbenchNav {...navigation} />
+        {promptLibrary}
         <BotsView
           key={conn.key}
           mobile={isMobile}
@@ -2630,7 +2648,7 @@ export const App: React.FC = () => {
     <div className="workspace-utilities" role="group" aria-label="工作台工具">
       <NotificationCenter
         sessions={sessionsData?.sessions ?? []}
-        openTabs={openTabs}
+        openTabs={openTabs.map(tabSession)}
         decisions={decisions}
         unreadDone={unreadDone}
         activeSessionId={activeSessionId}
@@ -2648,7 +2666,7 @@ export const App: React.FC = () => {
         connectionState={connectionState} connColor={connColor} pinnedAppsCount={pinnedApps.length}
         onCommand={() => setActiveModal("palette")} onPair={() => setPairOpen(true)}
         onTerminal={() => void createStandaloneTerminal()}
-        onOpenPrompts={() => setPromptAppsOpen(true)} onOpenArena={() => setArenaOpen(true)}
+        onOpenPrompts={()=>{setPromptTarget(activeSessionId);setPromptAppsOpen(true)}} onOpenArena={() => setArenaOpen(true)}
         onOpenPinnedApps={() => setPinnedAppsOpen(true)} onOpenAutomations={() => setAutomationsOpen(true)}
         onOpenAuth={() => openStatusTab("auth")}
         onOpenStatus={() => setActiveModal("status")}
@@ -2821,6 +2839,12 @@ export const App: React.FC = () => {
               sessionsById={sessionsById}
               decisions={decisions}
               onActivate={closePhoneTools}
+              onNew={(kind,ws) => {
+                const dir=ws||activeWorkspace||startWorkspace;
+                if (!dir) return conn.store.getState().pushToast("warn", "请先选择工作区");
+                if (kind === "chat") void startChat(dir);
+                else void createStandaloneTerminal(dir);
+              }}
               onCloseTerminalTab={handleCloseTerminalTab}
             />
           </div>
@@ -3412,7 +3436,8 @@ export const App: React.FC = () => {
                       }}
                     />
                     <Timeline
-                      key={`timeline-${activeSessionId}`}
+                      key={`timeline-${activeView}`}
+                      scrollView={`${conn.key}:${activeView}`}
                       sessionId={activeSessionId}
                       workspace={activeWorkspace}
                       isPrimary
@@ -3992,26 +4017,7 @@ export const App: React.FC = () => {
         </Suspense>
       )}
 
-      {promptAppsOpen && (
-        <Suspense fallback={null}>
-          <PromptAppsModal
-            open={promptAppsOpen}
-            onClose={() => setPromptAppsOpen(false)}
-            availableSkills={availablePromptSkills}
-            onRun={(promptText, opts) => void handleRunPromptApp(promptText, opts)}
-            onInsert={(promptText) => {
-              const st = conn.store.getState();
-              if (!st.activeSessionId) {
-                st.pushToast("warn", "请先选择一个会话");
-                return;
-              }
-              st.appendToDraft(st.activeSessionId, promptText);
-              st.setViewMode("chat");
-            }}
-          />
-        </Suspense>
-      )}
-
+      {promptLibrary}
       {shortcutsOpen && (
         <Suspense fallback={null}>
           <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />

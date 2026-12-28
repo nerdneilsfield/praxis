@@ -1,3 +1,4 @@
+import { DocumentPreview } from "./DocumentPreview";
 import { base64ToBytes as decodeBase64 } from "../../utils/base64";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -669,8 +670,8 @@ function isLogPath(path: string): boolean {
 function isHtmlPath(path: string): boolean {
   return /\.html?$/i.test(path);
 }
-function isPdfPath(path: string): boolean {
-  return /\.pdf$/i.test(path);
+function isDocumentPath(path: string): boolean {
+  return /\.(?:pdf|docx|xlsx|xlsm|xls|xlsb|ods|pptx)$/i.test(path);
 }
 function isAudioPath(path: string): boolean {
   return /\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(path);
@@ -679,7 +680,7 @@ function isVideoPath(path: string): boolean {
   return /\.(mp4|webm|mov|m4v|ogv)$/i.test(path);
 }
 function isDirectMediaPath(path: string): boolean {
-  return isRasterImagePath(path) || isPdfPath(path) || isAudioPath(path) || isVideoPath(path);
+  return isRasterImagePath(path) || isDocumentPath(path) || isAudioPath(path) || isVideoPath(path);
 }
 
 function isEditableElement(el: Element | null): boolean {
@@ -699,7 +700,7 @@ function defaultModeForPath(path: string, requested?: "preview" | "source" | "ta
     isSvgPath(path) ||
     isRasterImagePath(path) ||
     isHtmlPath(path) ||
-    isPdfPath(path) ||
+    isDocumentPath(path) ||
     isAudioPath(path) ||
     isVideoPath(path)
   ) {
@@ -1267,7 +1268,7 @@ export const FileWorkbenchPanel: React.FC<{
       }
     };
 
-    // Stream raster images, PDF, audio, and video directly via /api/files/raw without 6 MiB RPC cap
+    // Documents use paged previews. Other media stream from the raw-file endpoint.
     if (isDirectMediaPath(reqPath)) {
       activateTab({
         path: reqPath,
@@ -3079,48 +3080,8 @@ export const FileWorkbenchPanel: React.FC<{
                   setMediaErrorKey(`${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}`)
                 }
               />
-            ) : isPdfPath(activeTab.path) ? (
-              <div className="flex h-full flex-col gap-2 md:min-h-[420px]">
-                <div
-                  className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
-                  style={{ color: "var(--text-muted)" }}
-                >
-                  <span>PDF 文档预览</span>
-                  <a
-                    href={rawWorkspaceFileUrl(workspace, activeTab.path)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="hidden underline md:inline"
-                    style={{ color: "var(--accent)" }}
-                  >
-                    在新标签页打开原始 PDF
-                  </a>
-                </div>
-                <div
-                  className="flex flex-col items-center justify-center gap-3 rounded-lg border p-6 text-center md:hidden"
-                  style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
-                >
-                  <div className="mono break-all text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {activeTab.path}
-                  </div>
-                  <a
-                    href={rawWorkspaceFileUrl(workspace, activeTab.path)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-medium"
-                    style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
-                  >
-                    在新标签页打开 PDF
-                  </a>
-                </div>
-                <iframe
-                  key={`${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}`}
-                  title={activeTab.path}
-                  src={rawWorkspaceFileUrl(workspace, activeTab.path)}
-                  className="hidden min-h-0 w-full flex-1 rounded border md:block"
-                  style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
-                />
-              </div>
+            ) : isDocumentPath(activeTab.path) ? (
+              <DocumentPreview key={`${workspace}:${activeTab.path}:${activeTab.mediaReloadNonce}`} workspace={workspace} path={activeTab.path} revision={activeTab.mediaReloadNonce}/>
             ) : isAudioPath(activeTab.path) ? (
               <div className="flex h-full flex-col items-center justify-center p-6">
                 <div

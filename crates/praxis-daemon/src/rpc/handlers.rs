@@ -4137,6 +4137,50 @@ fn open_regular_after_stat(
     Ok((file, meta))
 }
 
+pub(super) fn document_preview(
+    svc: &Service,
+    params: super::types::DocumentPreviewParams,
+) -> std::result::Result<super::types::DocumentPreviewResult, ErrorObjectOwned> {
+    use super::types::DocumentPreviewResult;
+    use base64::Engine;
+    use praxis_documents::Preview;
+    let (path, _, meta) = resolve_and_stat_workspace_file(
+        svc,
+        params.origin.as_ref(),
+        &params.workspace,
+        &params.path,
+    )?;
+    if meta.len() > 128 * 1024 * 1024 {
+        return Err(rpc_error(RpcErrorCode::Limit, "document exceeds 128 MiB"));
+    }
+    let view = praxis_documents::preview(
+        &path,
+        params.page,
+        params.sheet.as_deref(),
+        params.column.unwrap_or_default(),
+    )
+    .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+    let result = match view {
+        Preview::Pdf(pages, data) => DocumentPreviewResult {
+            pages,
+            png: Some(base64::engine::general_purpose::STANDARD.encode(data)),
+            content: None,
+        },
+        Preview::Office(data) => DocumentPreviewResult {
+            pages: data["pages"].as_u64().unwrap_or(1) as usize,
+            png: None,
+            content: Some(data),
+        },
+    };
+    if serde_json::to_vec(&result).unwrap().len() > MAX_FILE_RPC_BYTES {
+        return Err(rpc_error(
+            RpcErrorCode::Limit,
+            "preview exceeds RPC size limit",
+        ));
+    }
+    Ok(result)
+}
+
 pub(super) fn workspace_file_read(
     svc: &Service,
     params: WorkspaceFileReadParams,

@@ -1,0 +1,95 @@
+.document-preview {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  color: var(--text-primary);
+}
+.document-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  font-size: 12px;
+}
+.document-tools :is(button, select, a) {
+  border: 1px solid var(--border-default);
+  padding: 0.35rem 0.5rem;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  max-width: min(15rem, 100%);
+  color: inherit;
+}
+.document-tools a {
+  margin-left: auto;
+  color: var(--signal);
+}
+.document-tools button:disabled {
+  opacity: 0.5;
+}
+.document-body {
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--bg-canvas);
+}
+.document-page {
+  max-width: none;
+  margin: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.75;
+}
+.document-page article {
+  background: var(--bg-surface);
+  max-width: 55em;
+  margin: auto;
+  min-height: 70vh;
+  padding: clamp(1em, 5%, 4em);
+  border: 1px solid var(--border-default);
+}
+.document-page h2 {
+  font-weight: 650;
+  font-size: 1.45em;
+  margin: 0.6em 0;
+}
+.document-page p {
+  margin: 0.5em 0;
+}
+.document-preview table {
+  border-spacing: 0;
+  border-collapse: separate;
+  font-size: 0.9em;
+  font-variant-numeric: tabular-nums;
+}
+.document-preview :is(th, td) {
+  border: solid var(--border-default);
+  border-width: 0 1px 1px 0;
+  min-width: 5.5em;
+  max-width: 26em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 0.38em 0.6em;
+  vertical-align: top;
+  background: var(--bg-surface);
+}
+.document-preview th {
+  position: sticky;
+  z-index: 1;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  min-width: 3em;
+  font-weight: 600;
+}
+.document-preview thead th {
+  top: 0;
+}
+.document-preview tr th:first-child {
+  left: 0;
+}
+.document-preview thead th:first-child {
+  z-index: 2;
+}
+.document-preview tbody tr:hover td {
+  background: var(--bg-hover);
+}

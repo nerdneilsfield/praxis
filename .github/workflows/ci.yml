@@ -88,8 +88,6 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Format
         run: cargo fmt --all -- --check
-      - name: Python SDK tests
-        run: python3 -m unittest discover -s tests/python
       - name: Clippy
         run: cargo clippy --locked -p praxis -p 'praxis-*' --all-targets -- -D warnings
 
@@ -106,7 +104,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' }}
       - uses: oven-sh/setup-bun@v2
       - name: Install Linux dependencies
-        run: sudo apt-get update && sudo apt-get install -y git pkg-config ripgrep sqlite3
+        run: sudo apt-get update && sudo apt-get install -y git pkg-config ripgrep sqlite3 fonts-noto-cjk
 
       - uses: actions/download-artifact@v8
         with:
@@ -122,6 +120,8 @@ jobs:
       - name: Test
         run: |
           cargo test --locked -p praxis -p 'praxis-*'
+      - name: Python SDK and native document tests
+        run: PRAXIS_BIN="$PWD/target/debug/praxis" python3 -IS -m unittest discover -s tests/python
 
   release-build:
     needs: web
