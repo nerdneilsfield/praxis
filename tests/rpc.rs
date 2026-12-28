@@ -10606,6 +10606,134 @@ allow = ["read", "message"]
 }
 
 #[tokio::test]
+async fn rpc_acp_steer_stays_with_the_active_prompt() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (state, _) = setup_config(&tmp.path)?;
+    let ws = tmp.path.join("ws");
+    let cfg = tmp.path.join("config.toml");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp_echo.py");
+    fs::write(
+        &cfg,
+        format!(
+            r#"
+[agents]
+discover_acp = false
+[agents.profiles.custom]
+command = "python3"
+args = [{fixture:?}]
+env = {{ ACP_AGENT_NAME = "Antigravity" }}
+"#
+        ),
+    )?;
+    let _daemon = spawn_daemon(&state, &cfg)?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "test",
+        "0.1",
+        Some(build_id().into()),
+    )
+    .await?;
+    let created: SessionCreateResult = client
+        .request(
+            "session/create",
+            json!({"workspace":ws,"config":cfg,"backend":"acp","profile":"custom"}),
+        )
+        .await?;
+    let sid = created.session_id;
+    let show: Value = client
+        .request("session/show", json!({"session_id":sid}))
+        .await?;
+    assert_eq!(show["acp_steer"], true);
+    let mut sub = client.subscribe_session(&sid, 0).await?;
+    let first: TurnStartResult = client
+        .request(
+            "turn/start",
+            json!({"session_id":sid,"workspace":ws,"config":cfg,"turn":{"message":"WAIT_STEER"}}),
+        )
+        .await?;
+    let queued: InboxQueueResult = client
+        .request(
+            "inbox/queue",
+            json!({"session_id":sid,"workspace":ws,"text":"WAIT_STEER_LATE"}),
+        )
+        .await?;
+    assert!(queued.turn_id.is_none());
+    let steer = |turn: &str, text: &str| json!({"session_id":sid,"turn_id":turn,"text":text});
+    let rejected: Value = client
+        .request("inbox/steer", steer(&first.turn_id, "REJECT_STEER"))
+        .await?;
+    let receipt: Value = client
+        .request("inbox/steer", steer(&first.turn_id, "one"))
+        .await?;
+    assert_eq!(receipt["turn_id"], first.turn_id);
+    assert_eq!(receipt["retained"], false);
+    assert_eq!(
+        wait_turn_finished(&mut sub, &first.turn_id).await?["text"],
+        "steered:one done"
+    );
+    let second = wait_turn_started(&mut sub).await?;
+    assert_ne!(first.turn_id, second);
+    assert!(
+        client
+            .request::<_, Value>("inbox/steer", steer(&first.turn_id, "stale"))
+            .await
+            .is_err()
+    );
+    let _: Value = client.request("inbox/steer", steer(&second, "two")).await?;
+    assert_eq!(
+        wait_turn_finished(&mut sub, &second).await?["text"],
+        "steered:two"
+    );
+    let last: TurnStartResult = client.request("turn/start", json!({"session_id":sid,"workspace":ws,"config":cfg,"turn":{"message":"WAIT_STEER_CANCEL"}})).await?;
+    let _: Value = client
+        .request("inbox/steer", steer(&last.turn_id, "three"))
+        .await?;
+    loop {
+        if let SessionNotification::Delta { delta, .. } =
+            tokio::time::timeout(Duration::from_secs(5), sub.next())
+                .await?
+                .ok_or("stream closed")??
+            && delta == "steered:three"
+        {
+            break;
+        }
+    }
+    let _: Value = client
+        .request(
+            "turn/cancel",
+            json!({"session_id":sid,"turn_id":last.turn_id}),
+        )
+        .await?;
+    assert_eq!(wait_next_turn_end(&mut sub).await?.0, "turn_cancelled");
+    let history: Value = client
+        .request("session/history", json!({"session_id":sid,"after":0}))
+        .await?;
+    let events = history["events"].as_array().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["kind"] == "turn_finished")
+            .count(),
+        2
+    );
+    assert!(events.iter().any(|e| {
+        e["kind"] == "session_notice"
+            && e["payload"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("steer declined"))
+    }));
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["kind"] == "user_message" && e["payload"]["source_seq"] == rejected["seq"])
+    );
+    assert!(events.iter().any(|e| e["kind"] == "user_message"
+        && e["payload"]["source_seq"] == receipt["seq"]
+        && e["turn_id"] == first.turn_id));
+    Ok(())
+}
+
+#[tokio::test]
 async fn rpc_acp_root_session_lifecycle_permissions_control_cancel_and_reconnect() -> Result<()> {
     use praxis::ControlOp;
     use praxis::mode::Mode;
@@ -11411,7 +11539,7 @@ allow = ["read", "message"]
         )
         .await?;
     tokio::time::sleep(Duration::from_millis(120)).await;
-    // Steer on a running ACP turn is rejected explicitly rather than silently dropped.
+    // This generic ACP fixture does not support concurrent prompts.
     let steer_err = client
         .request::<_, praxis::rpc::types::InboxSteerResult>(
             "inbox/steer",
@@ -11429,8 +11557,8 @@ allow = ["read", "message"]
         .await
         .unwrap_err();
     assert!(
-        !steer_err.to_string().is_empty(),
-        "steer on ACP turn must fail explicitly"
+        steer_err.to_string().contains("does not accept steer"),
+        "{steer_err}"
     );
     let busy_perm_res: ControlApplyResult = client
         .request(

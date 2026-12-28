@@ -160,7 +160,7 @@ for raw in sys.stdin:
                     {"sessionCapabilities": {"resume": {}, "fork": {}}}
                     if FORK_RESUME else {"loadSession": not NO_LOAD}
                 ),
-                "agentInfo": {"name": "fixture-acp", "version": "1.0.0"},
+                "agentInfo": {"name": os.environ.get("ACP_AGENT_NAME", "fixture-acp"), "version": "1.0.0"},
             },
         })
     elif method == "session/new":
@@ -216,6 +216,32 @@ for raw in sys.stdin:
         cancelled_sessions.discard(sid)
         text = prompt_text(params)
         turn_count += 1
+
+        if text.startswith("WAIT_STEER"):
+            # The original request cannot finish until another prompt reaches this process.
+            incoming = json.loads(sys.stdin.readline())
+            assert incoming["method"] == "session/prompt"
+            assert incoming["params"]["sessionId"] == sid and incoming["id"] != rid
+            if prompt_text(incoming["params"]) == "REJECT_STEER":
+                send({"jsonrpc": "2.0", "id": incoming["id"],
+                      "error": {"code": -32602, "message": "steer declined"}})
+                incoming = json.loads(sys.stdin.readline())
+                assert incoming["method"] == "session/prompt" and incoming["params"]["sessionId"] == sid
+            extra = prompt_text(incoming["params"])
+            notify(sid, {"sessionUpdate": "agent_message_chunk",
+                         "content": {"type": "text", "text": f"steered:{extra}"}})
+            stop = "end_turn"
+            if text == "WAIT_STEER_CANCEL":
+                cancel = json.loads(sys.stdin.readline())
+                assert cancel["method"] == "session/cancel" and cancel["params"]["sessionId"] == sid
+                stop = "cancelled"
+            ids = (rid, incoming["id"]) if text == "WAIT_STEER_LATE" else (incoming["id"], rid)
+            for request_id in ids:
+                send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": stop}})
+                if request_id != rid and stop == "end_turn" and text != "WAIT_STEER_LATE":
+                    notify(sid, {"sessionUpdate": "agent_message_chunk",
+                                 "content": {"type": "text", "text": " done"}})
+            continue
 
         if text in ("CHECK_SERVICES", "CHECK_READ_ONLY"):
             result = check_services(sid, workspace, text == "CHECK_READ_ONLY")

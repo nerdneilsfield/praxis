@@ -2318,6 +2318,7 @@ fn at_mention_completes_files_and_history_sessions() {
         group: None,
         backend: Some("native".into()),
         backend_profile: None,
+        acp_steer: false,
         title: title.into(),
         failed: false,
         children: 0,
@@ -2945,7 +2946,7 @@ fn restoring_images_without_markers_adds_their_markers() {
 }
 
 #[test]
-fn running_acp_steer_queues_text_and_replacements() {
+fn running_acp_steer_respects_backend_support() {
     let mut a = app();
     a.backend = Some("acp".into());
     a.begin(Some("t1".into()));
@@ -2959,6 +2960,10 @@ fn running_acp_steer_queues_text_and_replacements() {
         assert!(matches!(a.key(key(KeyCode::Enter)).as_slice(),
             [(_, Effect::Send(super::state::InboxAction::Queue { text, replaces, .. }, super::state::Reply::Queued { .. }))] if text == expected && *replaces == seq));
     }
+    a.acp_steer = true;
+    a.editor.set("/steer #2 revised");
+    assert!(matches!(a.key(key(KeyCode::Enter)).as_slice(),
+        [(_, Effect::Send(super::state::InboxAction::Steer { text, turn, replaces: Some(2), .. }, _))] if text == "revised" && turn == "t1"));
 }
 
 #[test]

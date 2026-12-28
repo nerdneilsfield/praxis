@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { activateConnection, closeConnection, openConnection, rpc } from "../../rpc/connection";
 import { memoryStorage } from "../../stores/app";
 import { RpcError } from "../../rpc/client";
-import { acpQueuedSteer, compactSendWarning, resolveSendMode, sendComposerMessage } from "./Composer";
+import { parseAcpSteer, compactSendWarning, resolveSendMode, sendComposerMessage } from "./Composer";
 import { acpCommandPrompt, acpSlashCommands, executeSlashOrBang, slashMatchesForToken } from "./slashCommands";
 
 test("an uncertain send on one host is not answered by the same session on another host", async () => {
@@ -126,12 +126,12 @@ test("compact stays separate while ordinary ACP messages can queue intact", () =
 });
 
 
-test("busy ACP queues host steer text and preserves replacement identity", () => {
+test("busy ACP parses host steer text and preserves replacement identity", () => {
   const pending = [{ seq: 7, text: "original" }];
-  expect(acpQueuedSteer("/steer Keep API\nCase", pending)?.text).toBe("Keep API\nCase");
-  expect(acpQueuedSteer("/steer #7", pending)).toEqual({ replaces: 7, text: "original" });
-  expect(acpQueuedSteer("/steer #7 New", pending)).toEqual({ replaces: 7, text: "New" });
-  expect(acpQueuedSteer("/steer #8", pending)?.text).toBeUndefined();
-  expect(acpQueuedSteer("/acp /steer test", pending)).toBeNull();
-  expect(acpQueuedSteer("/steering test", pending)).toBeNull();
+  expect(parseAcpSteer("/steer Keep API\nCase", pending)?.text).toBe("Keep API\nCase");
+  expect(parseAcpSteer("/steer #7", pending)).toEqual({ replaces: 7, text: "original" });
+  expect(parseAcpSteer("/steer #7 New", pending)).toEqual({ replaces: 7, text: "New" });
+  expect(parseAcpSteer("/steer #8", pending)?.text).toBeUndefined();
+  expect(parseAcpSteer("/acp /steer test", pending)).toBeNull();
+  expect(parseAcpSteer("/steering test", pending)).toBeNull();
 });

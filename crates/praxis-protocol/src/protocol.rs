@@ -416,6 +416,9 @@ pub struct SessionSummary {
     /// Configured ACP profile name when `backend == "acp"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_profile: Option<String>,
+    /// The external agent accepts concurrent session/prompt for steering.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acp_steer: bool,
     /// Unix epoch seconds when this session was archived, if archived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<i64>,

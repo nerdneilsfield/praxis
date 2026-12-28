@@ -1115,7 +1115,7 @@ export const App: React.FC = () => {
           (el.tagName === "INPUT" ||
             el.tagName === "TEXTAREA" ||
             el.isContentEditable ||
-            el.closest(".cm-editor")),
+            el.closest(".monaco-editor")),
       );
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;

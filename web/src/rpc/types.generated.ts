@@ -1673,6 +1673,10 @@ export interface SessionSummary {
    */
   backend_profile?: string | null;
   /**
+   * The external agent accepts concurrent session/prompt for steering.
+   */
+  acp_steer?: boolean;
+  /**
    * Unix epoch seconds when this session was archived, if archived.
    */
   archived_at?: number | null;

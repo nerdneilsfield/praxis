@@ -1531,6 +1531,8 @@ pub(super) fn sessions_list(
             .flatten()
             .map(|(reason, category)| GoalBlockInfo { reason, category });
         sessions.push(SessionSummary {
+            acp_steer: summary.backend.as_deref() == Some("acp")
+                && daemon::acp_steerable(svc, &summary.id, summary.backend_profile.as_deref()),
             activity,
             bot_scope: row.bot_instructions.as_ref().map(|_| {
                 if row.workspace_bot {
@@ -1653,6 +1655,11 @@ pub(super) fn session_show(
         value["pending_mode"] = json!(mode.as_str());
     }
     if value["backend"] == "acp" {
+        value["acp_steer"] = json!(daemon::acp_steerable(
+            svc,
+            &params.session_id,
+            value["backend_profile"].as_str()
+        ));
         if let Some(commands) = daemon::acp_commands(svc, &params.session_id) {
             value["acp_commands"] = json!(commands);
         }

@@ -3310,7 +3310,7 @@ export const Timeline: React.FC<TimelineProps> = ({
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       const activeEl = document.activeElement as HTMLElement | null;
       if (activeEl) {
-        if (activeEl.closest(".cm-editor")) return;
+        if (activeEl.closest(".monaco-editor")) return;
         const isOwnSearch = activeEl.dataset.timelineSearch === "true";
         if (
           !isOwnSearch &&
@@ -3951,7 +3951,7 @@ export const Timeline: React.FC<TimelineProps> = ({
         onKeyDown={(e) => {
           if (
             (e.target as HTMLElement | null)?.closest(
-              "input,textarea,select,.cm-editor,[contenteditable]",
+              "input,textarea,select,.monaco-editor,[contenteditable]",
             )
           ) {
             return;

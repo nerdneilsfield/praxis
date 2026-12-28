@@ -52,6 +52,10 @@ interface WorkspaceCacheEntry {
   activePath: string | null;
 }
 
+export function fileWorkspaceKey(host: string, workspace: string): string {
+  return workspace && `${host}\0${workspace}`;
+}
+
 // Preserve open file tabs & dirty buffers per workspace when toggling Drawer <-> Full-Screen Studio
 export const workspaceTabCache = new Map<string, WorkspaceCacheEntry>();
 export const mountedPanelDirty = new Map<symbol, boolean>();

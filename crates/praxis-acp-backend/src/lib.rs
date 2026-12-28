@@ -1,7 +1,7 @@
 //! Long-lived ACP v1 stdio process client used by Daemon ACP sessions.
 //!
-//! Owns one persistent ACP child process per active external session, serializes
-//! prompts and cancellation on that connection, streams typed `SessionUpdate`
+//! Owns one persistent ACP process per session. Each turn can receive additional
+//! prompts on its own channel. The connection streams typed `SessionUpdate`
 //! events, and forwards interactive `session/request_permission` calls without
 //! auto-approving.
 
@@ -207,6 +207,18 @@ fn normalize_config_option(opt: &mut AcpConfigOption) {
     }
 }
 
+/// Concurrent prompts are an Antigravity extension, not an ACP capability.
+pub fn supports_steer(agent: Option<&str>, profile: &str, command: Option<&str>) -> bool {
+    let kind = AcpAgentKind::detect(agent, None);
+    if kind != AcpAgentKind::Generic {
+        return kind == AcpAgentKind::Agy;
+    }
+    command
+        .and_then(|cmd| std::path::Path::new(cmd).file_stem())
+        .is_some_and(|name| name == "agy")
+        || (agent.is_none() && AcpAgentKind::detect(None, Some(profile)) == AcpAgentKind::Agy)
+}
+
 impl AcpAgentKind {
     pub fn detect(agent_name: Option<&str>, profile: Option<&str>) -> Self {
         let mut hay = String::new();
@@ -228,7 +240,10 @@ impl AcpAgentKind {
             Self::Gemini
         } else if hay.contains("command-code") || hay.contains("command code") {
             Self::CommandCode
-        } else if p_low == "agy" || hay.contains("antigravity") {
+        } else if p_low == "agy"
+            || agent_name.is_some_and(|name| name.eq_ignore_ascii_case("agy"))
+            || hay.contains("antigravity")
+        {
             Self::Agy
         } else if hay.contains("opencode") || hay.contains("open-code") {
             Self::OpenCode
@@ -1635,7 +1650,26 @@ pub struct AcpSlashCommand {
     pub hint: Option<String>,
 }
 
+pub struct AcpSteer {
+    pub seq: i64,
+    pub text: String,
+    pub images: Vec<AcpImage>,
+}
+
+fn prompt_request(id: &SessionId, text: String, images: Vec<AcpImage>) -> PromptRequest {
+    let mut blocks = Vec::with_capacity(1 + images.len());
+    blocks.push(ContentBlock::Text(TextContent::new(text)));
+    blocks.extend(
+        images
+            .into_iter()
+            .map(|image| ContentBlock::Image(ImageContent::new(image.data, image.mime))),
+    );
+    PromptRequest::new(id.clone(), blocks)
+}
+
 pub enum AcpEvent {
+    SteerReady,
+    SteerResult(i64, std::result::Result<(), String>),
     TextDelta(String),
     Media {
         text: String,
@@ -1668,6 +1702,7 @@ enum AcpCommand {
         images: Vec<AcpImage>,
         events_tx: mpsc::UnboundedSender<AcpEvent>,
         cancel_rx: oneshot::Receiver<()>,
+        steers: mpsc::UnboundedReceiver<AcpSteer>,
         done_tx:
             oneshot::Sender<std::result::Result<(AcpStopReason, Option<AcpTurnUsage>), String>>,
     },
@@ -1697,6 +1732,7 @@ pub struct AcpSessionHandle {
     acp_session_id: String,
     load_session: bool,
     agent_name: Option<String>,
+    supports_steer: bool,
     config_options: Arc<Mutex<Vec<AcpConfigOption>>>,
     config_version: Arc<AtomicU64>,
     persisted_version: Arc<AtomicU64>,
@@ -1763,6 +1799,7 @@ impl AcpSessionHandle {
         let timeouts = spec.timeouts;
         let agent = spec.build_agent().map_err(|e| e.to_string())?;
         let profile = spec.profile.clone();
+        let command = spec.command.clone();
         let profile_arc: Arc<str> = Arc::from(profile.as_str());
         let workspace = spec.workspace.clone();
         let inject_mcp =
@@ -2276,6 +2313,7 @@ impl AcpSessionHandle {
                                 images,
                                 events_tx,
                                 mut cancel_rx,
+                                mut steers,
                                 done_tx,
                             } => {
                                 // A queued prompt can be cancelled before the connection is free.
@@ -2295,19 +2333,51 @@ impl AcpSessionHandle {
                                 terminals.begin_turn(acp_session_id.0.as_ref());
                                 reset_compactions.send_modify(HashSet::clear);
                                 if let Ok(mut guard) = task_active.lock() {
-                                    *guard = Some(events_tx);
+                                    *guard = Some(events_tx.clone());
                                 }
                                 let compact = text.split_whitespace().next() == Some("/compact");
-                                let mut blocks = Vec::with_capacity(1 + images.len());
-                                blocks.push(ContentBlock::Text(TextContent::new(text)));
-                                for image in images {
-                                    blocks.push(ContentBlock::Image(ImageContent::new(
-                                        image.data,
-                                        image.mime,
-                                    )));
-                                }
-                                let req = PromptRequest::new(acp_session_id.clone(), blocks);
-                                let mut prompt_fut = Box::pin(cx.send_request(req).block_task());
+                                let req = prompt_request(&acp_session_id, text, images);
+                                let mut primary = Box::pin(cx.send_request(req).block_task());
+                                // Only the primary response owns the stop reason and usage. Close
+                                // admission as soon as it arrives, even if a steer replies later.
+                                let cancelling = AtomicBool::new(false);
+                                let mut prompt_fut = Box::pin(async {
+                                    let mut replies = tokio::task::JoinSet::new();
+                                    let mut completed = None;
+                                    loop {
+                                        tokio::select! {
+                                            biased;
+                                            res = &mut primary, if completed.is_none() => {
+                                                steers.close();
+                                                completed = Some(res);
+                                            }
+                                            Some(reply) = replies.join_next(), if !replies.is_empty() => {
+                                                let (seq, result) = reply.expect("ACP steer response task");
+                                                let _ = events_tx.send(AcpEvent::SteerResult(seq, result));
+                                            }
+                                            Some(steer) = steers.recv(), if completed.is_none() && !compact && !cancelling.load(Ordering::Relaxed) => {
+                                                let seq = steer.seq;
+                                                if !accepts_images && !steer.images.is_empty() {
+                                                    let _ = events_tx.send(AcpEvent::SteerResult(seq, Err("ACP agent does not support image input".into())));
+                                                    continue;
+                                                }
+                                                let req = prompt_request(&acp_session_id, steer.text, steer.images);
+                                                let sent = cx.send_request(req);
+                                                replies.spawn(async move {
+                                                    let result = match sent.block_task().await {
+                                                        Ok(r) if r.stop_reason == StopReason::EndTurn => Ok(()),
+                                                        Ok(r) => Err(format!("{:?}", r.stop_reason)),
+                                                        Err(e) => Err(format_acp_error(&e)),
+                                                    };
+                                                    (seq, result)
+                                                });
+                                            }
+                                        }
+                                        if replies.is_empty() && let Some(res) = completed.take() {
+                                            return res;
+                                        }
+                                    }
+                                });
                                 let mut desynced = false;
                                 let result = tokio::select! {
                                     biased;
@@ -2336,6 +2406,7 @@ impl AcpSessionHandle {
                                         .map_err(|e| format_acp_error(&e))
                                     }
                                     _ = &mut cancel_rx => {
+                                        cancelling.store(true, Ordering::Relaxed);
                                         terminals.cancel_all();
                                         let _ = cx.send_notification(CancelNotification::new(
                                             acp_session_id.clone(),
@@ -2592,6 +2663,7 @@ impl AcpSessionHandle {
         };
 
         Ok(Self {
+            supports_steer: supports_steer(init.agent_name.as_deref(), &profile, Some(&command)),
             profile,
             timeouts,
             acp_session_id: init.acp_session_id,
@@ -2615,6 +2687,10 @@ impl AcpSessionHandle {
 
     pub fn acp_session_id(&self) -> &str {
         &self.acp_session_id
+    }
+
+    pub fn supports_steer(&self) -> bool {
+        self.supports_steer
     }
 
     pub fn supports_load(&self) -> bool {
@@ -2705,12 +2781,31 @@ impl AcpSessionHandle {
         Some(delta)
     }
 
-    pub async fn prompt(
+    #[cfg(test)]
+    async fn prompt(
         &self,
         text: String,
         images: Vec<AcpImage>,
         events_tx: mpsc::UnboundedSender<AcpEvent>,
         cancel_rx: oneshot::Receiver<()>,
+    ) -> std::result::Result<(AcpStopReason, Option<AcpTurnUsage>), String> {
+        self.prompt_with_steers(
+            text,
+            images,
+            events_tx,
+            cancel_rx,
+            mpsc::unbounded_channel().1,
+        )
+        .await
+    }
+
+    pub async fn prompt_with_steers(
+        &self,
+        text: String,
+        images: Vec<AcpImage>,
+        events_tx: mpsc::UnboundedSender<AcpEvent>,
+        cancel_rx: oneshot::Receiver<()>,
+        steers: mpsc::UnboundedReceiver<AcpSteer>,
     ) -> std::result::Result<(AcpStopReason, Option<AcpTurnUsage>), String> {
         if !self.is_alive() {
             return Err("ACP agent process is not running".into());
@@ -2722,6 +2817,7 @@ impl AcpSessionHandle {
                 images,
                 events_tx,
                 cancel_rx,
+                steers,
                 done_tx,
             })
             .map_err(|_| "ACP agent connection closed".to_owned())?;

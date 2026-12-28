@@ -71,7 +71,7 @@ function isEditableElement(node: Node | null): boolean {
   if (!node) return false;
   const el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
   if (!el) return false;
-  return Boolean(el.closest("input, textarea, select, [contenteditable='true'], .cm-editor"));
+  return Boolean(el.closest("input, textarea, select, [contenteditable='true'], .monaco-editor"));
 }
 
 export const SelectionCommentBar: React.FC<SelectionCommentBarProps> = ({

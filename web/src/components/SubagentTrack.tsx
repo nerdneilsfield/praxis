@@ -266,11 +266,11 @@ const SubagentTrackInner: React.FC<{
     const text = sentDraft.trim();
     if (!text) return;
 
-    const isAcp = session.backend === "acp";
+    const queueOnly = session.backend === "acp" && !session.acp_steer;
     setSendingId(sid);
     try {
       if (isBusy) {
-        if (isAcp) {
+        if (queueOnly) {
           await rpc.call("inbox/queue", {
             session_id: sid,
             workspace: session.workspace,
@@ -297,7 +297,7 @@ const SubagentTrackInner: React.FC<{
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       pushToast(
         "ok",
-        isBusy ? (isAcp ? "已加入子代理发送队列" : "已向子代理插话") : "已向子代理发送指令",
+        isBusy ? (queueOnly ? "已加入子代理发送队列" : "已向子代理插话") : "已向子代理发送指令",
       );
     } catch (err) {
       pushToast("error", `发送失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -396,6 +396,7 @@ const SubagentTrackInner: React.FC<{
             const liveModel = sep >= 0 ? encoded.slice(sep + 1) : "";
             const isBusy = session.state === "running" || liveBusy;
             const isAcp = session.backend === "acp";
+            const queueOnly = isAcp && !session.acp_steer;
             const decision = decisionBySession.get(sid);
             const needsDecision = Boolean(decision) || session.waiting;
             const isError = session.failed || Boolean(session.blocked);
@@ -503,7 +504,7 @@ const SubagentTrackInner: React.FC<{
                       onChange={(e) =>
                         setDrafts((prev) => ({ ...prev, [sid]: e.target.value }))
                       }
-                      placeholder={isBusy ? (isAcp ? "排队指令…" : "插话微调…") : "继续发指令…"}
+                      placeholder={isBusy ? (queueOnly ? "排队指令…" : "插话微调…") : "继续发指令…"}
                       className="min-w-0 flex-1 rounded border px-2 py-0.5 text-[11px] sm:w-32 sm:flex-none"
                       style={{
                         borderColor: "var(--border-default)",
@@ -521,7 +522,7 @@ const SubagentTrackInner: React.FC<{
                       }}
                       title={
                         isBusy
-                          ? isAcp
+                          ? queueOnly
                             ? "加入发送队列 (inbox/queue)"
                             : "发送插话 (inbox/steer)"
                           : "发送下一轮指令 (turn/start)"
@@ -532,7 +533,7 @@ const SubagentTrackInner: React.FC<{
                       ) : (
                         <Send size={10} />
                       )}
-                      <span>{isBusy ? (isAcp ? "排队" : "插话") : "发送"}</span>
+                      <span>{isBusy ? (queueOnly ? "排队" : "插话") : "发送"}</span>
                     </button>
                   </form>
 

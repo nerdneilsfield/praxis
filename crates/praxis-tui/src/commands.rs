@@ -1410,8 +1410,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/steer",
-        "补充给当前回合 · ACP 排队 · <text | #seq>",
-        "把补充内容或待交付消息并入正在运行的回合 · `/steer <text>`、`/steer #seq` 或 `/steer #seq <text>`。\n原生会话在下次模型请求前交付，ACP 会话转为排队。可带图片，只在有活动回合时可用。",
+        "补充给当前回合 · 原生或 agy · <text | #seq>",
+        "把补充内容或待交付消息并入正在运行的回合 · `/steer <text>`、`/steer #seq` 或 `/steer #seq <text>`。\n原生会话在下次模型请求前交付，agy 实时接收，其他 ACP 会话转为排队。可带图片，只在有活动回合时可用。",
     ),
     (
         "/redirect",

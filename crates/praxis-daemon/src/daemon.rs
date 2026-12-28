@@ -58,7 +58,8 @@ pub(crate) enum Frame {
 pub(crate) struct Turn {
     pub id: String,
     cancellation: Cancellation,
-    steerable: bool,
+    steerable: AtomicBool,
+    steer_ready: tokio::sync::Notify,
     accepting_steer: AtomicBool,
     /// 0 for a user turn. A turn started by another session is one deeper.
     depth: u32,
@@ -252,7 +253,8 @@ impl Turn {
             }),
             id,
             cancellation: Cancellation::new(),
-            steerable,
+            steerable: AtomicBool::new(steerable),
+            steer_ready: tokio::sync::Notify::new(),
             accepting_steer: AtomicBool::new(steerable),
             depth,
         })
@@ -366,6 +368,13 @@ impl Entry {
         let message = self.queue.pop_front()?;
         self.delivering.insert(message.seq);
         Some(message)
+    }
+
+    fn push_steer(&mut self, message: InboxMessage) {
+        self.steers.push_back(message);
+        if let Some(turn) = &self.active {
+            turn.steer_ready.notify_one();
+        }
     }
 
     fn take_steers(&mut self) -> Vec<InboxMessage> {
@@ -1327,6 +1336,24 @@ fn acp_runtime() -> &'static tokio::runtime::Runtime {
 
 fn is_acp_session(state: &Path, id: &str) -> bool {
     history::session_backend(state, id).is_ok_and(|(backend, _, _)| backend == "acp")
+}
+
+fn message_steerable(svc: &Service, id: &str) -> bool {
+    match history::session_backend(&svc.state, id) {
+        Ok((backend, profile, _)) if backend == "acp" => acp_steerable(svc, id, profile.as_deref()),
+        _ => true,
+    }
+}
+
+pub(crate) fn acp_steerable(svc: &Service, id: &str, profile: Option<&str>) -> bool {
+    if let Some(handle) = svc.acp_sessions.lock().unwrap().get(id) {
+        return handle.supports_steer();
+    }
+    profile.is_some_and(|name| {
+        let agents = svc.agents();
+        let command = agents.profiles.get(name).map(|p| p.command.as_str());
+        crate::acp_client::supports_steer(None, name, command)
+    })
 }
 
 fn close_acp_session(svc: &Service, session_id: &str) {
@@ -2455,6 +2482,28 @@ fn run_acp_control(
     }
 }
 
+fn record_acp_input(active: &mut Session, turn: &str, msg: &InboxMessage) -> Result<()> {
+    let mut inject_user = json!({
+        "role": "user",
+        "content": msg.text,
+        "source_seq": msg.seq,
+    });
+    if !msg.images.is_empty() {
+        inject_user["images"] = json!(msg.images);
+    }
+    if let Some(origin) = &msg.origin {
+        inject_user["origin"] = origin.clone();
+    }
+    if let Some(id) = &msg.from {
+        inject_user["from"] = json!(id);
+        if let Some(name) = &msg.from_name {
+            inject_user["from_name"] = json!(name);
+        }
+        inject_user["depth"] = json!(msg.depth);
+    }
+    active.record_event_in(turn, "user_message", &inject_user)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drive_acp_turn(
     active: &mut Session,
@@ -2490,6 +2539,16 @@ fn drive_acp_turn(
         _ => active.compact_instructions.take(),
     };
     let compact_only = matches!(op, TurnOp::Compact { .. });
+    // A restored profile may identify itself as agy only during initialize.
+    if !compact_only && turn.steerable.load(Ordering::Acquire) != handle.supports_steer() {
+        let _entry = slot.entry.lock().unwrap();
+        turn.steerable
+            .store(handle.supports_steer(), Ordering::Release);
+        turn.accepting_steer.store(
+            handle.supports_steer() && !turn.cancellation.is_cancelled(),
+            Ordering::Release,
+        );
+    }
     if compact_only || policy == crate::ops::ReuseCompact::Always {
         // Some agents publish the command set just after session/new or load.
         let started = Instant::now();
@@ -2549,26 +2608,8 @@ fn drive_acp_turn(
     let mut inject_texts = Vec::new();
     let mut all_images = Vec::new();
     for msg in pending_injects {
-        let mut inject_user = json!({
-            "role": "user",
-            "content": msg.text,
-            "source_seq": msg.seq,
-        });
-        if !msg.images.is_empty() {
-            inject_user["images"] = json!(msg.images);
-            all_images.extend(msg.images);
-        }
-        if let Some(origin) = msg.origin {
-            inject_user["origin"] = origin;
-        }
-        if let Some(id) = msg.from {
-            inject_user["from"] = json!(id);
-            if let Some(name) = msg.from_name {
-                inject_user["from_name"] = json!(name);
-            }
-            inject_user["depth"] = json!(msg.depth);
-        }
-        active.record_event_in(&turn.id, "user_message", &inject_user)?;
+        all_images.extend_from_slice(&msg.images);
+        record_acp_input(active, &turn.id, &msg)?;
         if !msg.text.trim().is_empty() {
             inject_texts.push(msg.text);
         }
@@ -2644,11 +2685,13 @@ fn drive_acp_prompt(
         cancel_token.cancelled().await;
         let _ = cancel_tx.send(());
     });
+    let (steer_tx, steer_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut pending_steers = HashMap::new();
     let prompt_handle = {
         let handle = Arc::clone(handle);
         acp_runtime().spawn(async move {
             handle
-                .prompt(prompt_text, encoded_images, events_tx, cancel_rx)
+                .prompt_with_steers(prompt_text, encoded_images, events_tx, cancel_rx, steer_rx)
                 .await
         })
     };
@@ -2708,6 +2751,7 @@ fn drive_acp_prompt(
         let next = acp_runtime().block_on(async {
             tokio::select! {
                 event = events_rx.recv() => Ok(event),
+                _ = turn.steer_ready.notified(), if !compact && handle.supports_steer() && turn.accepting_steer.load(Ordering::Acquire) => Ok(Some(AcpEvent::SteerReady)),
                 _ = tokio::time::sleep(Duration::from_millis(idle_ms)), if idle_ms != 0 => Err(()),
             }
         });
@@ -2725,6 +2769,7 @@ fn drive_acp_prompt(
         };
         use crate::acp_client::AcpEvent;
         let boundary = match &ev {
+            AcpEvent::SteerResult(_, Ok(())) => true,
             AcpEvent::TextDelta(_) => !segment_reasoning.is_empty(),
             AcpEvent::ThoughtDelta(_) => !segment_text.is_empty(),
             AcpEvent::ToolCall(_) | AcpEvent::Plan(_) | AcpEvent::Media { .. } => true,
@@ -3058,6 +3103,46 @@ fn drive_acp_prompt(
                 };
                 let _ = perm.respond.send(decision);
             }
+            AcpEvent::SteerReady => {
+                let messages = slot.entry.lock().unwrap().take_steers();
+                for msg in messages {
+                    if let Some(sender) = msg.from.as_deref().filter(|s| s.starts_with("remote:"))
+                        && !history::delivery::claim_steer(
+                            &active.history.db,
+                            active.id(),
+                            &turn.id,
+                            msg.seq,
+                            sender,
+                        )?
+                    {
+                        continue;
+                    }
+                    let request = crate::acp_client::AcpSteer {
+                        seq: msg.seq,
+                        text: msg.text.clone(),
+                        images: active.load_acp_images(&msg.images)?,
+                    };
+                    pending_steers.insert(msg.seq, msg);
+                    if steer_tx.send(request).is_err() {
+                        turn.accepting_steer.store(false, Ordering::Release);
+                    }
+                }
+            }
+            AcpEvent::SteerResult(seq, result) => {
+                let msg = pending_steers.remove(&seq).expect("steer from this turn");
+                match result {
+                    Ok(()) => record_acp_input(active, &turn.id, &msg)?,
+                    Err(error) => {
+                        history::mark_retained(&svc.state, active.id(), seq)?;
+                        slot.entry.lock().unwrap().delivering.remove(&seq);
+                        active.record_event_in(
+                            &turn.id,
+                            "session_notice",
+                            &json!({"level":"warn","text":format!("ACP steer #{seq}: {error}")}),
+                        )?;
+                    }
+                }
+            }
             crate::acp_client::AcpEvent::Disconnected(reason) => {
                 evict_acp_handle(svc, active.id(), handle);
                 disconnect_err = Some(reason);
@@ -3065,6 +3150,12 @@ fn drive_acp_prompt(
         }
     }
 
+    if !compact {
+        turn.accepting_steer.store(false, Ordering::Release);
+        for seq in pending_steers.keys() {
+            history::mark_retained(&svc.state, active.id(), *seq)?;
+        }
+    }
     cancel_task.abort();
     active.record_acp_model_output(&turn.id, &segment_text, &segment_reasoning)?;
     let result = acp_runtime()
@@ -4176,7 +4267,7 @@ pub(crate) fn start_turn_op(
         )),
         TurnOp::Message(_) => session
             .next_turn()
-            .map(|id| Turn::new(id, !is_acp_session(&svc.state, &session_id), 0)),
+            .map(|id| Turn::new(id, message_steerable(svc, &session_id), 0)),
         _ => session.next_turn().map(|id| Turn::new(id, false, 0)),
     }
     .map_err(OpError::classify)?;
@@ -4759,7 +4850,7 @@ fn queue_user_todo(
         .active
         .as_ref()
         .is_some_and(|active| active.accepting_steer.load(Ordering::Acquire));
-    if accepting {
+    if accepting && !is_acp_session(&svc.state, &slot.id) {
         guard.steers.push_back(InboxMessage {
             seq: 0,
             images: Vec::new(),
@@ -5384,11 +5475,7 @@ pub(crate) fn queue_op(
                 Err(err) => return Err(OpError::classify(err)),
             }
             let _ = history::bind_notify(&svc.state, id, message.seq, &next_id);
-            let turn = Turn::new(
-                next_id.clone(),
-                !is_acp_session(&svc.state, id),
-                message.depth,
-            );
+            let turn = Turn::new(next_id.clone(), message_steerable(svc, id), message.depth);
             let msg_surface = guard.surfaces.remove(&message.seq);
             let injected = guard.take_injected();
             guard.active = Some(Arc::clone(&turn));
@@ -5443,7 +5530,7 @@ pub(crate) fn queue_op(
     guard.user_paused = false;
     let _ = history::set_unattended(&svc.state, id, 0);
     let next_id = session.next_turn().map_err(OpError::classify)?;
-    let turn = Turn::new(next_id.clone(), !is_acp_session(&svc.state, id), 0);
+    let turn = Turn::new(next_id.clone(), message_steerable(svc, id), 0);
     guard.active = Some(Arc::clone(&turn));
     guard.working = true;
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
@@ -5617,7 +5704,7 @@ pub(crate) fn steer_op(
         return Err(OpError::classify(no_active_turn(&svc.state, id, &guard)));
     };
     check_target_turn(id, turn_id, Some(&active)).map_err(OpError::classify)?;
-    if !active.steerable {
+    if !active.steerable.load(Ordering::Acquire) {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
             format!("active turn {} does not accept steer", active.id),
@@ -5663,7 +5750,7 @@ pub(crate) fn steer_op(
             let pos = idx.min(guard.steers.len());
             guard.steers.insert(pos, msg);
         } else {
-            guard.steers.push_back(msg);
+            guard.push_steer(msg);
         }
         false
     } else {
@@ -6762,7 +6849,11 @@ pub(crate) fn agent_spawn_op(
         }
     };
     let turn = match session.next_turn() {
-        Ok(turn) => Turn::new(turn, profile.is_none(), parent_depth + 1),
+        Ok(turn) => Turn::new(
+            turn,
+            acp_handle.as_ref().is_none_or(|h| h.supports_steer()),
+            parent_depth + 1,
+        ),
         Err(error) => {
             cleanup_spawn(session, acp_handle);
             return Err(OpError::classify(error));
@@ -8031,7 +8122,7 @@ fn post_queue_inner(
             return Ok(noop_posted());
         }
         guard.delivering.insert(event.seq);
-        let turn = Turn::new(next_id, !is_acp_session(&svc.state, id), depth);
+        let turn = Turn::new(next_id, message_steerable(svc, id), depth);
         publish_question_asked(svc, &slot, &mut guard, send, &turn.id);
         arm_notify(
             svc,
@@ -8124,7 +8215,7 @@ pub(crate) fn inject_op(
             .then(|| guard.active.clone())
             .flatten()
             .filter(|active| {
-                active.steerable
+                active.steerable.load(Ordering::Acquire)
                     && active.accepting_steer.load(Ordering::Acquire)
                     && guard.decision_summary.is_none()
             })
@@ -8159,7 +8250,7 @@ pub(crate) fn inject_op(
             sandbox: None,
         };
         if inline_turn.is_some() {
-            guard.steers.push_back(msg);
+            guard.push_steer(msg);
         } else {
             guard.injected.push_back(msg);
         }
@@ -8191,7 +8282,7 @@ fn post_inject(
         .then(|| guard.active.clone())
         .flatten()
         .filter(|active| {
-            active.steerable
+            active.steerable.load(Ordering::Acquire)
                 && active.accepting_steer.load(Ordering::Acquire)
                 && guard.decision_summary.is_none()
         })
@@ -8211,7 +8302,7 @@ fn post_inject(
     )?;
     let message = inbox_message(event.seq, send, depth);
     if inline_turn.is_some() {
-        guard.steers.push_back(message);
+        guard.push_steer(message);
     } else {
         guard.injected.push_back(message);
     }
@@ -8259,7 +8350,7 @@ fn post_steer(
     };
     let summary = guard.decision_summary.clone();
     // An open decision holds the steer even when this turn itself does not accept one.
-    if !active.steerable && summary.is_none() {
+    if !active.steerable.load(Ordering::Acquire) && summary.is_none() {
         return Err(format!("active turn {} does not accept steer", active.id).into());
     }
     if summary.is_none() && !active.accepting_steer.load(Ordering::Acquire) {
@@ -8280,7 +8371,7 @@ fn post_steer(
     if summary.is_some() {
         guard.held.push_back(message);
     } else if active.accepting_steer.load(Ordering::Acquire) {
-        guard.steers.push_back(message);
+        guard.push_steer(message);
     } else {
         let _ = history::mark_retained(&svc.state, &slot.id, event.seq);
         return Ok(Posted {
@@ -8598,7 +8689,9 @@ fn flush_held(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Option<Ca
         .as_ref()
         .is_some_and(|active| active.accepting_steer.load(Ordering::Acquire));
     if accepting {
-        guard.steers.extend(steers);
+        for message in steers {
+            guard.push_steer(message);
+        }
     } else if !guard.user_paused {
         guard.queue.extend(steers);
     }
@@ -10940,7 +11033,7 @@ fn drive(
         active.set_cancellation(turn.cancellation.clone());
         active.set_ask(asker(&svc, &slot, &turn.id, &turn.cancellation));
         active.set_confirm(confirmer(&svc, &slot, &turn.id, &turn.cancellation));
-        active.set_inbox(turn.steerable.then(|| {
+        active.set_inbox(turn.steerable.load(Ordering::Acquire).then(|| {
             Box::new(DaemonInbox {
                 entry: Arc::clone(&slot.entry),
                 turn: Arc::clone(&turn),
@@ -11820,11 +11913,7 @@ fn close(
         && let Ok(next_id) = session.as_ref().unwrap().next_turn()
     {
         let _ = history::bind_notify(&svc.state, &slot.id, message.seq, &next_id);
-        let next_turn = Turn::new(
-            next_id,
-            !is_acp_session(&svc.state, &slot.id),
-            message.depth,
-        );
+        let next_turn = Turn::new(next_id, message_steerable(svc, &slot.id), message.depth);
         let surface = guard.surfaces.remove(&message.seq);
         let injected = guard.take_injected();
         guard.active = Some(Arc::clone(&next_turn));

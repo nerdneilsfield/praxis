@@ -1131,6 +1131,42 @@ fn foreground_detach_is_invalid() -> Result<()> {
 }
 
 #[test]
+fn python_steers_an_acp_child_and_tracks_delivery() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp_echo.py");
+    let config = format!(
+        r#"
+[agents]
+discover_acp = false
+[agents.profiles.local_fixture]
+command = "python3"
+args = [{fixture:?}]
+env = {{ ACP_AGENT_NAME = "agy" }}
+"#
+    );
+    let _daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, &config)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "steer fixture")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        r#"
+peer = await praxis.spawn('WAIT_STEER', profile='local_fixture', notify=False)
+turn = (await peer.status()).turn_id
+receipt = await peer.send_message('change course', how='steer', turn_id=turn, notify=False)
+answer = await peer.wait(timeout=5)
+await receipt.status()
+assert receipt.state == 'delivered' and receipt.turn_id == turn
+print(answer)
+"#,
+    ))?;
+    let output = tool_blob(&gateway.request(Duration::from_secs(10))?);
+    assert!(output.contains("steered:change course done"), "{output}");
+    gateway.respond(final_answer("done"))?;
+    wait_idle(&layout.state, &parent_id(&layout.state)?)?;
+    Ok(())
+}
+
+#[test]
 fn python_spawns_two_children_and_reads_both_answers() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;

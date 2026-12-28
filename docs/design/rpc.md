@@ -293,5 +293,6 @@ praxis exec --remote devbox --workspace /srv/app "跑一下测试"
 - `agents/profiles`（`Permission::Read`，受 `check_config_query` 约束，远程须传已放行 `workspace`，启用 `deny_unknown_fields`）：返回已配置命名 ACP profile 列表（`id`、`name`、`command`），不返回 `env` 密钥。
 - `session/create`：新增可选 `backend`（`"native"` | `"acp"`）与 `profile`，结果补充 `backend`、`backend_profile`；远程 `origin` 请求 ACP 会话须具备 `Permission::Control`。本地新建 ACP 会话默认以 `full-access` 初始化并切换到外部 Agent 对应的原生/合成安全模式；ACP 会话沿用普通 `session_id`、昵称与全部现有会话/回合/收件箱/决策/交接 RPC。
 - `agent/spawn`：新增可选 `profile`，支持原生会话派生外部 ACP 子会话，并在启动后同步继承的会话模式与有效权限。
+- 对于 `backend = "acp"`，`sessions/list` 和 `session/show` 中的 `acp_steer` 表示外部进程是否支持实时引导。列表省略该字段时按 `false` 处理。仅当值为 `true` 时，客户端才向正在运行的 ACP 消息回合发送 `inbox/steer`。传入 `turn_id` 可避免把迟到的消息发给下一回合。此字段由 Praxis 提供，ACP 初始化协议没有新增字段。
 - `sessions/list` 与 `session/show`：透出 `backend`、`backend_profile` 与 `archived_at`，ACP 会话的 `session/show` 附带 `acp_config_options`（活跃会话取实时选项，经 `AcpAgentKind` 按 Agent 增补权限/模式选项；非活跃会话回退读取历史记录的 `latest_acp_config_options`）。
 - `control/apply`：对 ACP 会话支持 `SetTodo`、`SetPermissions`，并将 `SetMode` / `SetModel` / `SetEffort` / `SetAcpConfig { config_id, value }` 映射到外部 Agent 声明的 `session/set_config_option`（同时保留旧版 `modes` 的 `SetSessionModeRequest` 兼容与伴随配置同步）；`SetPermissions` 与 `SetMode` 在 ACP 回合运行中返回 `busy`，`SetMode(Plan)` 同步下发只读约束。

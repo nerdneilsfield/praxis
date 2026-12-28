@@ -910,3 +910,8 @@ button {
   background: color-mix(in srgb, var(--warn) 7%, var(--bg-input)) !important;
 }
 [aria-label="提示词库"] [data-field-key]:focus-visible { outline: 2px solid var(--signal); outline-offset: 1px; }
+
+.monaco-editor .praxis-source-match {
+  background: var(--warn-soft);
+  outline: 1px solid var(--warn);
+}

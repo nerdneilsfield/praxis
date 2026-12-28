@@ -78,7 +78,7 @@ export function compactSendWarning(message: string, mode: SendMode, busy: boolea
   if (mode !== "auto" || hasExtras) return "请单独发送压缩命令，不要附带图片、文件、评论或排队发送";
 }
 
-export function acpQueuedSteer(input: string, pending: Pick<InboxEntry, "seq" | "text">[]) {
+export function parseAcpSteer(input: string, pending: Pick<InboxEntry, "seq" | "text">[]) {
   const match = /^\/steer(?:\s+([\s\S]*))?$/i.exec(input);
   if (!match) return null;
   const arg = match[1] ?? "";
@@ -313,6 +313,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const [permissionsBusy, setPermissionsBusy] = useState(false);
   const permissionsButton = useRef<HTMLButtonElement>(null);
   const permissionsPanel = useRef<HTMLDivElement>(null);
+  const queueOnly = isAcp && activeShow?.acp_steer !== true;
   const permissions = activeShow?.permissions as ShowPermissions | undefined;
   const preset = permissionPreset(permissions);
   const permissionLabel = preset?.label ?? (permissions?.mode ? "自定义" : "权限");
@@ -1225,16 +1226,16 @@ export const Composer: React.FC<ComposerProps> = ({
     const submittedImages = latestDraft.images.slice();
     const rawText = submittedText.trim();
     const remotePrompt = acpCommands ? acpCommandPrompt(submittedText, acpCommands) : null;
-    const queuedSteer = isAcp && live.busy && mode === "auto" && remotePrompt === null
-      ? acpQueuedSteer(rawText, queued)
+    const acpSteer = isAcp && live.busy && mode === "auto" && remotePrompt === null
+      ? parseAcpSteer(rawText, queued)
       : null;
-    if (queuedSteer && !queuedSteer.text) {
-      pushToast("warn", queuedSteer.replaces === undefined
-        ? "请在 /steer 后输入待排队的内容"
-        : `找不到待交付消息 #${queuedSteer.replaces}`);
+    if (acpSteer && !acpSteer.text) {
+      pushToast("warn", acpSteer.replaces === undefined
+        ? "请在 /steer 后输入补充内容"
+        : `找不到待交付消息 #${acpSteer.replaces}`);
       return;
     }
-    const message = queuedSteer?.text ?? remotePrompt ?? rawText;
+    const message = acpSteer?.text ?? remotePrompt ?? rawText;
     const commentsBlock = formatDraftComments(latestDraftComments);
     const textWithComments = commentsBlock
       ? message
@@ -1278,7 +1279,7 @@ export const Composer: React.FC<ComposerProps> = ({
       }
       // Slash commands or !sh / !py
       if (
-        queuedSteer === null &&
+        acpSteer === null &&
         remotePrompt === null &&
         mode === "auto" &&
         latestReadyDraftFiles.length === 0 &&
@@ -1320,17 +1321,18 @@ export const Composer: React.FC<ComposerProps> = ({
         }
       }
 
-      const effectiveMode = resolveSendMode(mode, live);
+      const effectiveMode = acpSteer && !queueOnly ? "steer" : resolveSendMode(mode, live);
       const common = { session_id: sessionId, images: images.length > 0 ? images : undefined };
       if (effectiveMode === "start") {
         await sendComposerMessage("turn/start", { ...common, workspace, turn: { message: text } });
       } else if (effectiveMode === "queue") {
-        await sendComposerMessage("inbox/queue", { ...common, workspace, text, replaces: queuedSteer?.replaces });
-        if (queuedSteer) pushToast("ok", "已提交排队，ACP 不插入当前回合");
+        await sendComposerMessage("inbox/queue", { ...common, workspace, text, replaces: acpSteer?.replaces });
+        if (acpSteer) pushToast("ok", "已提交排队，ACP 不插入当前回合");
       } else {
         await sendComposerMessage(effectiveMode === "steer" ? "inbox/steer" : "inbox/redirect", {
           ...common,
           text,
+          replaces: acpSteer?.replaces,
           turn_id: live.turnId,
         });
       }
@@ -1457,7 +1459,7 @@ export const Composer: React.FC<ComposerProps> = ({
           activeEl.tagName === "TEXTAREA" ||
           activeEl.tagName === "SELECT" ||
           activeEl.isContentEditable ||
-          Boolean(activeEl.closest(".cm-editor")))
+          Boolean(activeEl.closest(".monaco-editor")))
       ) {
         return;
       }
@@ -1744,7 +1746,7 @@ export const Composer: React.FC<ComposerProps> = ({
     setComposerSubmitting(sessionId, true);
     try {
       if (action === "steer") {
-        if (isAcp) {
+        if (queueOnly) {
           pushToast("warn", "ACP 会话仅支持排队，不能作为下一步补充");
           return;
         }
@@ -2205,7 +2207,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       </button>
                     </div>
                     <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 sm:justify-start sm:gap-0.5">
-                      {!isAcp && (
+                      {!queueOnly && (
                         <>
                           <button
                             type="button"
@@ -2334,7 +2336,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     {c.usage}
                   </span>
                   <span className="truncate" style={{ color: "var(--text-secondary)" }}>
-                    {isAcp && c.name === "/steer" ? "运行中转为排队，不插入当前回合" : c.desc}
+                    {queueOnly && c.name === "/steer" ? "运行中转为排队，不插入当前回合" : c.desc}
                   </span>
                 </button>
               ))}
@@ -2659,7 +2661,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 isEditingQueue
                   ? `编辑待交付消息 #${editingQueueSeq}…`
                   : live.busy
-                    ? isAcp
+                    ? queueOnly
                       ? "ACP 运行中仅支持排队，不插入当前回合…"
                       : isCoarse
                         ? "输入消息，点排队发送…"
@@ -3516,7 +3518,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     <Square size={11} />
                     <span>停止</span>
                   </button>
-                  {isAcp && (
+                  {queueOnly && (
                     <span
                       className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
                       style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
@@ -3557,7 +3559,7 @@ export const Composer: React.FC<ComposerProps> = ({
                           boxShadow: "var(--shadow-popover)",
                         }}
                       >
-                        {isAcp && (
+                        {queueOnly && (
                           <div
                             className="px-2 py-1 text-[12px]"
                             style={{ color: "var(--text-muted)" }}
@@ -3572,7 +3574,7 @@ export const Composer: React.FC<ComposerProps> = ({
                             submitting ||
                             isEditingQueue ||
                             hasPendingAttachments ||
-                            isAcp ||
+                            queueOnly ||
                             !hasSendableContent
                           }
                           onClick={() => {
@@ -3581,7 +3583,7 @@ export const Composer: React.FC<ComposerProps> = ({
                           }}
                           className="flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40"
                           title={
-                            isAcp
+                            queueOnly
                               ? "ACP 会话仅支持排队，不能插入当前回合"
                               : "在下一步注入指令，不中断当前工具执行"
                           }
@@ -3590,7 +3592,7 @@ export const Composer: React.FC<ComposerProps> = ({
                           <span className="min-w-0">
                             <span className="block font-medium">下一步补充</span>
                             <span className="block text-[10px]" style={{ color: "var(--text-muted)" }}>
-                              {isAcp ? "仅支持排队" : "注入当前回合下一步，不打断工具"}
+                              {queueOnly ? "仅支持排队" : "注入当前回合下一步，不打断工具"}
                             </span>
                           </span>
                         </button>
@@ -3903,7 +3905,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       <span>停止</span>
                     </button>
                   )}
-                  {live.busy && isAcp && (
+                  {live.busy && queueOnly && (
                     <span
                       className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
                       style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
@@ -3911,7 +3913,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       仅支持排队
                     </span>
                   )}
-                  {live.busy && !isAcp && (
+                  {live.busy && !queueOnly && (
                     <button
                       type="button"
                       disabled={submitting || isEditingQueue || hasPendingAttachments || !hasSendableContent}

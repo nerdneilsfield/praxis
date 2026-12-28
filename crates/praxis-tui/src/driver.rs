@@ -1526,6 +1526,7 @@ impl Driver {
                     tab.model = shown["model"].as_str().map(str::to_owned);
                     tab.effort = shown["effort"].as_str().map(str::to_owned);
                     tab.backend = shown["backend"].as_str().map(str::to_owned);
+                    tab.acp_steer = shown["acp_steer"] == true;
                     tab.backend_profile = shown["backend_profile"].as_str().map(str::to_owned);
                     if tab.backend.as_deref() == Some("acp") {
                         tab.update_acp_commands(&shown["acp_commands"]);

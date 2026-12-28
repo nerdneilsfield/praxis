@@ -111,7 +111,7 @@ pub(super) fn answer(svc: &Service, key: &str, r: &store::Request) -> Result<Val
                     db.execute("UPDATE delivery_inbox SET status=?,result=? WHERE source_key=? AND bot_id=? AND delivery_id=?",params![reply["status"].as_str(),reply.to_string(),key,r.bot_id,r.delivery_id])?;
                     return Ok(reply);
                 }
-                if !turn.steerable
+                if !turn.steerable.load(Ordering::Acquire)
                     || !turn.accepting_steer.load(Ordering::Acquire)
                     || guard.user_paused
                     || guard.decision_summary.is_some()
@@ -137,7 +137,7 @@ pub(super) fn answer(svc: &Service, key: &str, r: &store::Request) -> Result<Val
         daemon::notify_watchers(id, &slot.workspace, &slot.project, &svc.watchers, &e);
         daemon::send_event(&mut guard, &e);
         if r.op == "steer" {
-            guard.steers.push_back(InboxMessage {
+            guard.push_steer(InboxMessage {
                 seq: e.seq,
                 text: text.into(),
                 images: vec![],

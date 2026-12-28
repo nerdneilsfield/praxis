@@ -653,6 +653,7 @@ pub struct Tab {
     /// Session backend ("native" or "acp") and named ACP profile, when applicable.
     pub backend: Option<String>,
     pub backend_profile: Option<String>,
+    pub acp_steer: bool,
     acp_commands: Vec<(String, String)>,
     acp_models: Vec<PickerRow>,
     pub editor: Editor,
@@ -823,6 +824,7 @@ impl Tab {
             name: None,
             backend: None,
             backend_profile: None,
+            acp_steer: false,
             acp_commands: Vec::new(),
             acp_models: Vec::new(),
             editor: Editor::bare(),
@@ -3148,7 +3150,7 @@ impl Tab {
                         }];
                     }
                 }
-                self.hint = Some(if self.backend.as_deref() == Some("acp") && self.busy {
+                self.hint = Some(if self.queue_only() && self.busy {
                     format!("已排队 · #{seq} · ACP 不插入当前回合")
                 } else {
                     format!("已排队 · #{seq}")
@@ -3666,7 +3668,7 @@ impl Tab {
             return list
                 .into_iter()
                 .map(|(name, desc)| {
-                    let desc = if name == "/steer" && self.backend.as_deref() == Some("acp") {
+                    let desc = if name == "/steer" && self.queue_only() {
                         "运行中转为排队 · 不插入当前回合"
                     } else {
                         desc
@@ -5622,7 +5624,7 @@ impl Tab {
                 text: text.clone(),
                 images: images.clone(),
             };
-            let action = if self.backend.as_deref() != Some("acp")
+            let action = if !self.queue_only()
                 && edit.kind == InboxKind::Steer
                 && self.busy
                 && self.turn_id.is_some()
@@ -5982,7 +5984,7 @@ impl Tab {
                 if !item.is_editable() {
                     return Err("跨会话/定时消息不支持直接修改".into());
                 }
-                if self.backend.as_deref() != Some("acp")
+                if !self.queue_only()
                     && item.kind == InboxKind::Steer
                     && self.busy
                     && self.turn_id.is_some()
@@ -6579,6 +6581,10 @@ impl Tab {
         }
     }
 
+    fn queue_only(&self) -> bool {
+        self.backend.as_deref() == Some("acp") && !self.acp_steer
+    }
+
     fn direct_target(&mut self, steer: bool, target: InboxTarget) -> Result<Vec<Effect>, String> {
         let op = if steer { "steer" } else { "redirect" };
         match target {
@@ -6656,7 +6662,7 @@ impl Tab {
         replace_images: bool,
         reply: Reply,
     ) -> Result<Vec<Effect>, String> {
-        if op == "steer" && self.busy && self.backend.as_deref() == Some("acp") {
+        if op == "steer" && self.busy && self.queue_only() {
             return self.queue(text, replaces, images);
         }
         let (session, turn) = self

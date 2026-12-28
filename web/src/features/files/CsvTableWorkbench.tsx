@@ -166,7 +166,7 @@ export const CsvTableWorkbench: React.FC<{
         (active.tagName === "INPUT" ||
           active.tagName === "TEXTAREA" ||
           active.isContentEditable ||
-          Boolean(active.closest(".cm-editor")))
+          Boolean(active.closest(".monaco-editor")))
       ) {
         return;
       }

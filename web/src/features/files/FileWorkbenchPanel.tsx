@@ -2,16 +2,8 @@ import { DocumentPreview } from "./DocumentPreview";
 import { base64ToBytes as decodeBase64 } from "../../utils/base64";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
-import { EditorView } from "@codemirror/view";
-import { SearchQuery, search, setSearchQuery } from "@codemirror/search";
-import { javascript } from "@codemirror/lang-javascript";
-import { python } from "@codemirror/lang-python";
-import { rust } from "@codemirror/lang-rust";
-import { json as jsonLang } from "@codemirror/lang-json";
-import { markdown as mdLang } from "@codemirror/lang-markdown";
-import { css as cssLang } from "@codemirror/lang-css";
-import { html as htmlLang } from "@codemirror/lang-html";
+import type { editor } from "monaco-editor/editor.js";
+import type { SourceBuffer } from "./MonacoSource";
 import { createTwoFilesPatch, diffArrays } from "diff";
 import {
   AlertTriangle,
@@ -45,7 +37,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { rpc } from "../../rpc/connection";
+import { rpc, useConnection } from "../../rpc/connection";
 import { RpcError, newClientMsgId } from "../../rpc/client";
 import { rawWorkspaceFileUrl } from "../../rpc/auth";
 import { useAppStore } from "../../stores/app";
@@ -54,10 +46,10 @@ import { DiffViewer } from "../../components/DiffViewer";
 import { ZoomLightbox, useZoomPan } from "../../components/ZoomLightbox";
 import { JsonTreeViewer } from "./JsonTreeViewer";
 import { FileTree } from "./FileTree";
-import { praxisCodeMirrorTheme } from "./cmTheme";
 import { copyText } from "@/utils/clipboard";
 import { isExternalWorkspacePath, normalizeWorkspacePath } from "../../utils/workspacePath";
 import {
+  fileWorkspaceKey,
   clearWorkspaceDirtyTab,
   clearWorkspaceTabCache,
   getWorkspaceDirtyTab,
@@ -86,34 +78,11 @@ export {
   subscribeUnsavedFileEdits,
 };
 
+const MonacoSource = lazy(() => import("./MonacoSource"));
 const CsvTableWorkbench = lazy(() => import("./CsvTableWorkbench"));
 
 const HTML_SCRIPTS_PREF_KEY = "praxis:html-preview-allow-scripts";
 const OVERSIZED_PREVIEW_BYTES = 256 * 1024;
-const SAVED_EDITOR_VIEW_CAP = 128;
-
-const savedEditorViewState = new Map<string, { cursorPos: number; scrollTop: number }>();
-
-function getSavedEditorView(key: string) {
-  const entry = savedEditorViewState.get(key);
-  if (!entry) return undefined;
-  savedEditorViewState.delete(key);
-  savedEditorViewState.set(key, entry);
-  return entry;
-}
-
-function setSavedEditorView(key: string, state: { cursorPos: number; scrollTop: number }) {
-  if (savedEditorViewState.has(key)) {
-    savedEditorViewState.delete(key);
-  }
-  savedEditorViewState.set(key, state);
-  while (savedEditorViewState.size > SAVED_EDITOR_VIEW_CAP) {
-    const oldest = savedEditorViewState.keys().next().value;
-    if (oldest === undefined) break;
-    savedEditorViewState.delete(oldest);
-  }
-}
-
 const KNOWN_BINARY_EXTS = new Set([
   "zip",
   "tar",
@@ -618,37 +587,6 @@ function encodeUtf8Base64(
   return btoa(bin);
 }
 
-function langExtensions(path: string) {
-  const ext = path.split(".").pop()?.toLowerCase() ?? "";
-  switch (ext) {
-    case "rs":
-      return [rust()];
-    case "ts":
-    case "tsx":
-      return [javascript({ jsx: true, typescript: true })];
-    case "js":
-    case "jsx":
-    case "mjs":
-      return [javascript({ jsx: true })];
-    case "py":
-      return [python()];
-    case "json":
-      return [jsonLang()];
-    case "md":
-    case "markdown":
-    case "mdx":
-      return [mdLang()];
-    case "css":
-      return [cssLang()];
-    case "html":
-    case "htm":
-    case "svg":
-      return [htmlLang()];
-    default:
-      return [];
-  }
-}
-
 function isRasterImagePath(path: string): boolean {
   return /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i.test(path);
 }
@@ -916,7 +854,7 @@ export const FileWorkbenchPanel: React.FC<{
   fullScreen?: boolean;
   onToggleFullScreen?: () => void;
 }> = ({ sessionId, workspace, fullScreen = false, onToggleFullScreen }) => {
-  const theme = useAppStore((s) => s.theme);
+  const cacheKey = fileWorkspaceKey(useConnection().key, workspace);
   const openFileTarget = useAppStore((s) => s.openFileTarget);
   const clearOpenFileTarget = useAppStore((s) => s.clearOpenFileTarget);
   const appendToDraft = useAppStore((s) => s.appendToDraft);
@@ -932,7 +870,7 @@ export const FileWorkbenchPanel: React.FC<{
   const queryClient = useQueryClient();
   const liveEvents = useAppStore((s) => (sessionId ? s.sessions[sessionId]?.events : undefined));
 
-  const cached = workspaceTabCache.get(workspace);
+  const cached = workspaceTabCache.get(cacheKey);
   const [treeFilter, setTreeFilter] = useState("");
   const [revealFolder, setRevealFolder] = useState<{ path: string; nonce: number } | null>(null);
   const [showBrowser, setShowBrowser] = useState(!cached?.activePath);
@@ -1034,13 +972,24 @@ export const FileWorkbenchPanel: React.FC<{
     return () => clearTimeout(t);
   }, [confirmRefreshPath, activePath]);
 
-  const cmRef = useRef<ReactCodeMirrorRef | null>(null);
+  const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null);
+  const [buffers] = useState(() => new Map<string, SourceBuffer>());
+  useEffect(() => {
+    for (const [path, buffer] of buffers) {
+      if (!tabs.some((tab) => tab.path === path && !tab.isBinary)) {
+        buffer.model.dispose();
+        buffers.delete(path);
+      }
+    }
+  }, [buffers, tabs]);
+  useEffect(() => () => {
+    for (const buffer of buffers.values()) buffer.model.dispose();
+    buffers.clear();
+  }, [buffers]);
   const activeTab = useMemo(
     () => tabs.find((t) => t.path === activePath) ?? null,
     [tabs, activePath],
   );
-  const activeTabRef = useRef<OpenFileTab | null>(activeTab);
-  activeTabRef.current = activeTab;
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
   const dirty = Boolean(activeTab && !isTabReadOnly(activeTab) && activeTab.content !== activeTab.savedContent);
@@ -1055,32 +1004,32 @@ export const FileWorkbenchPanel: React.FC<{
 
   // Sync open tabs to workspace cache so drawer <-> full-screen preserves all tabs and dirty edits
   useEffect(() => {
-    if (workspace && instanceIdRef.current) {
-      upsertWorkspaceTabs(workspace, instanceIdRef.current, tabs, activePath);
+    if (cacheKey && instanceIdRef.current) {
+      upsertWorkspaceTabs(cacheKey, instanceIdRef.current, tabs, activePath);
     }
     if (instanceIdRef.current) {
       mountedPanelDirty.set(instanceIdRef.current, hasAnyDirty);
     }
     syncUnsavedFileEditsState();
-  }, [workspace, tabs, activePath, hasAnyDirty]);
+  }, [cacheKey, tabs, activePath, hasAnyDirty]);
 
   useEffect(() => {
     const id = instanceIdRef.current;
     return () => {
-      if (workspace && id) {
-        unregisterWorkspacePanel(workspace, id);
+      if (cacheKey && id) {
+        unregisterWorkspacePanel(cacheKey, id);
       }
       if (id) {
         mountedPanelDirty.delete(id);
       }
       syncUnsavedFileEditsState();
     };
-  }, [workspace]);
+  }, [cacheKey]);
 
   // Receive live edits / saves / clears from sibling panels mounted for the same workspace
   useEffect(() => {
-    if (!workspace) return;
-    return subscribeWorkspaceFileSync(workspace, (event) => {
+    if (!cacheKey) return;
+    return subscribeWorkspaceFileSync(cacheKey, (event) => {
       if (event.sourcePanelId && event.sourcePanelId === instanceIdRef.current) return;
       setTabs((prev) => {
         const idx = prev.findIndex((t) => t.path === event.path);
@@ -1134,7 +1083,7 @@ export const FileWorkbenchPanel: React.FC<{
         return next;
       });
     });
-  }, [workspace]);
+  }, [cacheKey]);
 
   const patchActiveTab = (patch: Partial<OpenFileTab>) => {
     if (!activePath) return;
@@ -1215,7 +1164,7 @@ export const FileWorkbenchPanel: React.FC<{
     if (!reqPath) return;
 
     const currentTabBeforeLoad = tabsRef.current.find((t) => t.path === reqPath);
-    const sharedDirtyBeforeLoad = getWorkspaceDirtyTab(workspace, reqPath);
+    const sharedDirtyBeforeLoad = getWorkspaceDirtyTab(cacheKey, reqPath);
     const wasDirtyBeforeLoad = Boolean(
       (currentTabBeforeLoad && isTabDirty(currentTabBeforeLoad)) ||
         (sharedDirtyBeforeLoad && isTabDirty(sharedDirtyBeforeLoad)),
@@ -1226,7 +1175,7 @@ export const FileWorkbenchPanel: React.FC<{
     );
 
     const hasNewerDirtyForPath = (pathToCheck: string): boolean => {
-      const latestDirty = getWorkspaceDirtyTab(workspace, pathToCheck);
+      const latestDirty = getWorkspaceDirtyTab(cacheKey, pathToCheck);
       const latestLocal = tabsRef.current.find((t) => t.path === pathToCheck);
       if (
         latestDirty &&
@@ -1250,7 +1199,7 @@ export const FileWorkbenchPanel: React.FC<{
         ...nextTab,
         editVersion: nextTab.editVersion ?? nextFileEditVersion(),
       };
-      clearWorkspaceDirtyTab(workspace, versionedTab.path, baseEditVersion, {
+      clearWorkspaceDirtyTab(cacheKey, versionedTab.path, baseEditVersion, {
         sourcePanelId: instanceIdRef.current ?? undefined,
         skipSyncNotify: true,
       });
@@ -1531,7 +1480,7 @@ export const FileWorkbenchPanel: React.FC<{
       }
       return;
     }
-    const sharedDirty = getWorkspaceDirtyTab(workspace, relPath);
+    const sharedDirty = getWorkspaceDirtyTab(cacheKey, relPath);
     if (sharedDirty && isTabDirty(sharedDirty)) {
       const nextTab: OpenFileTab =
         requestedMode || line
@@ -1564,34 +1513,6 @@ export const FileWorkbenchPanel: React.FC<{
       void openOrActivateFile(target.path, target.mode, target.line, target.sessionId);
     }
   }, [openFileTarget?.nonce, workspace]);
-
-  const jumpToPendingLine = useCallback((view: EditorView) => {
-    const tab = activeTabRef.current;
-    if (!tab?.pendingLine) return;
-    if (tab.mode !== "source" && tab.mode !== "split") return;
-    const targetLine = Math.max(1, Math.min(tab.pendingLine, view.state.doc.lines));
-    const pos = view.state.doc.line(targetLine).from;
-    view.dispatch({
-      selection: { anchor: pos },
-      effects: EditorView.scrollIntoView(pos, { y: "center" }),
-    });
-    const targetPath = tab.path;
-    if (activeTabRef.current?.path === targetPath) {
-      activeTabRef.current = { ...activeTabRef.current, pendingLine: null };
-    }
-    setTabs((prev) =>
-      prev.map((t) => (t.path === targetPath ? { ...t, pendingLine: null } : t)),
-    );
-  }, []);
-
-  // Honor pendingLine jump in CodeMirror once source editor mounts
-  useEffect(() => {
-    if (!activeTab?.pendingLine) return;
-    if (activeTab.mode !== "source" && activeTab.mode !== "split") return;
-    const view = cmRef.current?.view;
-    if (!view) return;
-    jumpToPendingLine(view);
-  }, [activeTab?.pendingLine, activeTab?.mode, activeTab?.path, jumpToPendingLine]);
 
   // Log follow mode auto-refresh
   useEffect(() => {
@@ -1657,7 +1578,7 @@ export const FileWorkbenchPanel: React.FC<{
             )
           : { lineEnding: activeTab.lineEnding, mixedLineMeta: undefined };
       const savedVersion = activeTab.editVersion ?? 0;
-      clearWorkspaceDirtyTab(workspace, activeTab.path, savedVersion, {
+      clearWorkspaceDirtyTab(cacheKey, activeTab.path, savedVersion, {
         sourcePanelId: instanceIdRef.current ?? undefined,
         skipSyncNotify: true,
       });
@@ -1733,7 +1654,7 @@ export const FileWorkbenchPanel: React.FC<{
           : { lineEnding: activeTab.lineEnding, mixedLineMeta: undefined };
       const expectedSaveAsVersion =
         activeTab.path === nextPath ? (activeTab.editVersion ?? 0) : undefined;
-      clearWorkspaceDirtyTab(workspace, nextPath, expectedSaveAsVersion, {
+      clearWorkspaceDirtyTab(cacheKey, nextPath, expectedSaveAsVersion, {
         sourcePanelId: instanceIdRef.current ?? undefined,
         skipSyncNotify: true,
       });
@@ -1766,7 +1687,7 @@ export const FileWorkbenchPanel: React.FC<{
   const performCloseTab = (path: string) => {
     const target = tabs.find((t) => t.path === path);
     if (target && isTabDirty(target)) {
-      clearWorkspaceDirtyTab(workspace, path, target.editVersion ?? 0, {
+      clearWorkspaceDirtyTab(cacheKey, path, target.editVersion ?? 0, {
         sourcePanelId: instanceIdRef.current ?? undefined,
       });
     }
@@ -1910,72 +1831,11 @@ export const FileWorkbenchPanel: React.FC<{
     return { text: matched.join("\n"), count: matched.length, total: lines.length };
   }, [activeTab?.path, activeTab?.logFilter, activeTab?.content]);
 
-  const filteredLogInfoRef = useRef(filteredLogInfo);
-  filteredLogInfoRef.current = filteredLogInfo;
-  const restoringEditorRef = useRef(false);
-
-  const persistEditorViewState = useCallback((view: EditorView) => {
-    if (restoringEditorRef.current || filteredLogInfoRef.current) return;
-    const tab = activeTabRef.current;
-    if (!tab) return;
-    setSavedEditorView(`${workspaceRef.current}::${tab.path}`, {
-      cursorPos: view.state.selection.main.head,
-      scrollTop: view.scrollDOM.scrollTop,
-    });
-  }, []);
-
-  const handleCreateEditor = useCallback(
-    (view: EditorView) => {
-      const tab = activeTabRef.current;
-      if (tab?.pendingLine) {
-        jumpToPendingLine(view);
-        return;
-      }
-      if (filteredLogInfoRef.current || !tab) return;
-      const saved = getSavedEditorView(`${workspaceRef.current}::${tab.path}`);
-      if (!saved) return;
-      restoringEditorRef.current = true;
-      const clamped = Math.max(0, Math.min(saved.cursorPos, view.state.doc.length));
-      view.dispatch({ selection: { anchor: clamped } });
-      requestAnimationFrame(() => {
-        if (cmRef.current?.view === view) {
-          view.scrollDOM.scrollTop = saved.scrollTop;
-        }
-        restoringEditorRef.current = false;
-      });
-    },
-    [jumpToPendingLine],
-  );
-
-  const handleEditorUpdate = useCallback(
-    (vu: { view: EditorView; selectionSet: boolean; docChanged: boolean }) => {
-      if (vu.selectionSet || vu.docChanged) {
-        persistEditorViewState(vu.view);
-      }
-    },
-    [persistEditorViewState],
-  );
-
   const isCodeEditorVisible = Boolean(
     activeTab &&
       !activeTab.isBinary &&
       (fullScreen || !showBrowser) &&
       (activeTab.mode === "source" || (activeTab.mode === "split" && isMarkdownPath(activeTab.path))),
-  );
-
-  const cmTheme = useMemo(() => praxisCodeMirrorTheme(theme === "dark"), [theme]);
-  const cmExtensions = useMemo(
-    () => [
-      search(),
-      EditorView.domEventHandlers({
-        scroll: (_e, view) => {
-          persistEditorViewState(view);
-        },
-      }),
-      ...(lineWrap ? [EditorView.lineWrapping] : []),
-      ...langExtensions(activeTab?.path ?? ""),
-    ],
-    [activeTab?.path, lineWrap, persistEditorViewState],
   );
 
   // In-file search matches (computed against visible editor text)
@@ -1996,51 +1856,32 @@ export const FileWorkbenchPanel: React.FC<{
     return out;
   }, [findOpen, findQuery, findCaseSensitive, editorText, isCodeEditorVisible]);
 
-  // Push search query highlight into CodeMirror
-  useEffect(() => {
-    const view = cmRef.current?.view;
-    if (!view) return;
-    const q = findOpen && isCodeEditorVisible ? findQuery : "";
-    view.dispatch({
-      effects: setSearchQuery.of(
-        new SearchQuery({ search: q, caseSensitive: findCaseSensitive, literal: true }),
-      ),
-    });
-  }, [findOpen, findQuery, findCaseSensitive, isCodeEditorVisible, activeTab?.path, activeTab?.mode]);
+  const jumpToFindMatch = (index: number) => {
+    if (findMatches.length) setFindIndex((index + findMatches.length) % findMatches.length);
+  };
+  useEffect(() => setFindIndex(0), [findOpen, findQuery, findCaseSensitive, activeTab?.path]);
 
-  const jumpToFindMatch = useCallback(
-    (nextIdx: number) => {
-      if (findMatches.length === 0) return;
-      const wrapped = ((nextIdx % findMatches.length) + findMatches.length) % findMatches.length;
-      setFindIndex(wrapped);
-      const m = findMatches[wrapped];
-      const view = cmRef.current?.view;
-      if (view && m.to <= view.state.doc.length) {
-        view.dispatch({
-          selection: { anchor: m.from, head: m.to },
-          effects: EditorView.scrollIntoView(m.from, { y: "center" }),
-        });
-      }
-    },
-    [findMatches],
+  const source = activeTab && (
+    <Suspense fallback={<div className="p-4">加载编辑器…</div>}>
+      <MonacoSource
+        editorRef={editorRef}
+        buffers={buffers}
+        cacheKey={cacheKey}
+        path={activeTab.path}
+        text={editorText}
+        filtered={Boolean(filteredLogInfo)}
+        readOnly={Boolean(filteredLogInfo) || isTabReadOnly(activeTab)}
+        wrap={lineWrap}
+        pendingLine={activeTab.pendingLine}
+        onJump={() => patchActiveTab({ pendingLine: null })}
+        onChange={updateActiveTabContent}
+        matches={findMatches}
+        matchIndex={findIndex}
+        query={findOpen ? findQuery : ""}
+        caseSensitive={findCaseSensitive}
+      />
+    </Suspense>
   );
-
-  // Jump to first match whenever query/case toggles with non-empty matches
-  useEffect(() => {
-    if (!findOpen || !findQuery || findMatches.length === 0) {
-      setFindIndex(0);
-      return;
-    }
-    setFindIndex(0);
-    const m = findMatches[0];
-    const view = cmRef.current?.view;
-    if (view && m.to <= view.state.doc.length) {
-      view.dispatch({
-        selection: { anchor: m.from, head: m.to },
-        effects: EditorView.scrollIntoView(m.from, { y: "center" }),
-      });
-    }
-  }, [findOpen, findQuery, findCaseSensitive, activeTab?.path]);
 
   // Global/panel keyboard shortcuts: Cmd/Ctrl+S to save, Cmd/Ctrl+F for in-file search
   const saveFileRef = useRef(saveFile);
@@ -2073,6 +1914,7 @@ export const FileWorkbenchPanel: React.FC<{
           mountedPanelDirty.size === 1 && !isEditableElement(activeEl);
         if (insidePanel || singleUnfocusedSave) {
           e.preventDefault();
+          e.stopPropagation();
           if (st.dirty && !st.saving) {
             void saveFileRef.current(false);
           }
@@ -2084,8 +1926,9 @@ export const FileWorkbenchPanel: React.FC<{
         const insidePanel = Boolean(
           panelRef.current && document.activeElement && panelRef.current.contains(document.activeElement),
         );
-        if (st.fullScreen || insidePanel) {
+        if (insidePanel || (st.fullScreen && !isEditableElement(document.activeElement))) {
           e.preventDefault();
+          e.stopPropagation();
           setFindOpen(true);
           requestAnimationFrame(() => {
             findInputRef.current?.focus();
@@ -2094,8 +1937,8 @@ export const FileWorkbenchPanel: React.FC<{
         }
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, []);
 
   const openFolderFromBreadcrumb = (dirPath: string) => {
@@ -2132,7 +1975,7 @@ export const FileWorkbenchPanel: React.FC<{
             } else if (e.key === "Escape") {
               e.preventDefault();
               setFindOpen(false);
-              cmRef.current?.view?.focus();
+              editorRef.current?.focus();
             }
           }}
           placeholder="页内查找..."
@@ -2189,7 +2032,7 @@ export const FileWorkbenchPanel: React.FC<{
           type="button"
           onClick={() => {
             setFindOpen(false);
-            cmRef.current?.view?.focus();
+            editorRef.current?.focus();
           }}
           className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
           title="关闭查找 (Esc)"
@@ -2232,7 +2075,7 @@ export const FileWorkbenchPanel: React.FC<{
   }
 
   return (
-    <div ref={panelRef} className="flex h-full flex-col text-xs">
+    <div ref={panelRef} className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden text-xs">
       {/* Multi-file tab bar + finder toggle + full-screen toggle */}
       <div
         className="stage-toolbar flex items-center gap-1.5 border-b px-2.5 py-1.5"
@@ -2271,7 +2114,7 @@ export const FileWorkbenchPanel: React.FC<{
                   type="button"
                   onClick={() => {
                     if (!isTabDirty(t)) {
-                      const sharedDirty = getWorkspaceDirtyTab(workspace, t.path);
+                      const sharedDirty = getWorkspaceDirtyTab(cacheKey, t.path);
                       if (sharedDirty && isTabDirty(sharedDirty)) {
                         setTabs((prev) =>
                           prev.map((tab) => (tab.path === t.path ? sharedDirty : tab)),
@@ -2717,10 +2560,10 @@ export const FileWorkbenchPanel: React.FC<{
                       const view =
                         !filteredLogInfo &&
                         (activeTab.mode === "source" || activeTab.mode === "split")
-                          ? cmRef.current?.view
+                          ? editorRef.current
                           : undefined;
                       const line = view
-                        ? view.state.doc.lineAt(view.state.selection.main.head).number
+                        ? view.getPosition()?.lineNumber
                         : (activeTab.pendingLine ?? undefined);
                       void desktopBridge
                         .openInEditor(fullPath, line ? { line } : undefined)
@@ -3058,8 +2901,8 @@ export const FileWorkbenchPanel: React.FC<{
 
           {/* Main File Body */}
           <div
-            className={`min-h-0 flex-1 p-2.5 ${
-              activeTab.mode === "preview" && isHtmlPath(activeTab.path)
+            className={`min-h-0 min-w-0 flex-1 p-2.5 ${
+              isCodeEditorVisible || (activeTab.mode === "preview" && isHtmlPath(activeTab.path))
                 ? "overflow-hidden"
                 : "overflow-auto"
             }`}
@@ -3214,29 +3057,10 @@ export const FileWorkbenchPanel: React.FC<{
                 onToggleCheckbox={isTabReadOnly(activeTab) ? undefined : toggleMdCheckbox}
               />
             ) : activeTab.mode === "split" && isMarkdownPath(activeTab.path) ? (
-              <div className="grid h-full min-h-0 grid-cols-1 gap-2 lg:grid-cols-2">
-                <div className="relative min-h-0 overflow-hidden rounded border" style={{ borderColor: "var(--border-subtle)" }}>
+              <div className="grid h-full min-h-0 grid-cols-1 grid-rows-2 gap-2 lg:grid-cols-2 lg:grid-rows-1">
+                <div className="relative min-h-0 min-w-0 overflow-hidden rounded border" style={{ borderColor: "var(--border-subtle)" }}>
                   {renderFindBar()}
-                  <CodeMirror
-                    key={activeTab.path}
-                    ref={cmRef}
-                    value={activeTab.content}
-                    readOnly={isTabReadOnly(activeTab)}
-                    theme={cmTheme}
-                    extensions={cmExtensions}
-                    onCreateEditor={handleCreateEditor}
-                    onUpdate={handleEditorUpdate}
-                    onChange={(val) => {
-                      if (!isTabReadOnly(activeTab)) updateActiveTabContent(val);
-                    }}
-                    height="100%"
-                    basicSetup={{
-                      lineNumbers: true,
-                      foldGutter: true,
-                      highlightActiveLine: true,
-                      searchKeymap: false,
-                    }}
-                  />
+                  {source}
                 </div>
                 <div className="min-h-0 overflow-y-auto rounded border p-3" style={{ borderColor: "var(--border-subtle)" }}>
                   <RichMarkdown
@@ -3271,7 +3095,7 @@ export const FileWorkbenchPanel: React.FC<{
             ) : activeTab.mode === "tree" && isJsonPath(activeTab.path) ? (
               <JsonTreeViewer key={activeTab.path} content={activeTab.content} />
             ) : (
-              <div className="flex h-full flex-col gap-2">
+              <div className="flex h-full min-h-0 min-w-0 flex-col gap-2">
                 {isLogPath(activeTab.path) && (
                   <div className="flex items-center gap-1.5">
                     <input
@@ -3306,26 +3130,7 @@ export const FileWorkbenchPanel: React.FC<{
                 )}
                 <div className="relative min-h-0 flex-1 overflow-hidden rounded border" style={{ borderColor: "var(--border-subtle)" }}>
                   {renderFindBar()}
-                  <CodeMirror
-                    key={filteredLogInfo ? `${activeTab.path}::filtered` : activeTab.path}
-                    ref={cmRef}
-                    value={filteredLogInfo ? filteredLogInfo.text : activeTab.content}
-                    readOnly={Boolean(filteredLogInfo) || isTabReadOnly(activeTab)}
-                    theme={cmTheme}
-                    extensions={cmExtensions}
-                    onCreateEditor={handleCreateEditor}
-                    onUpdate={handleEditorUpdate}
-                    onChange={(val) => {
-                      if (!filteredLogInfo && !isTabReadOnly(activeTab)) updateActiveTabContent(val);
-                    }}
-                    height="100%"
-                    basicSetup={{
-                      lineNumbers: true,
-                      foldGutter: true,
-                      highlightActiveLine: true,
-                      searchKeymap: false,
-                    }}
-                  />
+                  {source}
                 </div>
               </div>
             )}

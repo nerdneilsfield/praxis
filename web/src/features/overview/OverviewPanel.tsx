@@ -20,7 +20,7 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
-import { rpc } from "../../rpc/connection";
+import { rpc, useConnection } from "../../rpc/connection";
 import { newClientMsgId } from "../../rpc/client";
 import type {
   ControlOp,
@@ -31,6 +31,7 @@ import { copyText } from "@/utils/clipboard";
 import { PermissionControls, WorkspaceTrust } from "./Permissions";
 import {
   clearWorkspaceTabCache,
+  fileWorkspaceKey,
   hasUnsavedFileEditsForWorkspace,
 } from "../files/fileWorkbenchCache";
 import { PrStatusCard } from "./PrStatusCard";
@@ -143,6 +144,7 @@ export const OverviewPanel: React.FC<{
   sessionId: string;
   workspace: string;
 }> = ({ sessionId, workspace }) => {
+  const host = useConnection().key;
   const queryClient = useQueryClient();
   const pushToast = useAppStore((s) => s.pushToast);
   const setTerminalDockOpen = useAppStore((s) => s.setTerminalDockOpen);
@@ -393,7 +395,7 @@ export const OverviewPanel: React.FC<{
     void queryClient.invalidateQueries({ queryKey: ["session-show", sessionId] });
     if (worktreeWorkspace) {
       useAppStore.getState().replaceSessionWorkspacePath(worktreeWorkspace, worktreeProject);
-      clearWorkspaceTabCache(worktreeWorkspace);
+      clearWorkspaceTabCache(fileWorkspaceKey(host, worktreeWorkspace));
       const st = useAppStore.getState();
       const matchingTerminals = st.openTerminalTabs.filter(
         (t) => t.workspace === worktreeWorkspace,
@@ -425,7 +427,7 @@ export const OverviewPanel: React.FC<{
           : "");
     if (
       targetWorktreeWorkspace &&
-      hasUnsavedFileEditsForWorkspace(targetWorktreeWorkspace) &&
+      hasUnsavedFileEditsForWorkspace(fileWorkspaceKey(host, targetWorktreeWorkspace)) &&
       !window.confirm(
         "该 Worktree 目录下仍有未保存的文件编辑，移除后将丢失内存中的修改，确定要继续移除吗？",
       )

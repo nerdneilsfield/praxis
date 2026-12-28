@@ -132,7 +132,7 @@ pub(crate) fn queue_control(
                                 "failed to bind notify for queued delivery"
                             );
                         }
-                        let turn = Turn::new(next, !is_acp_session(&svc.state, id), message.depth);
+                        let turn = Turn::new(next, message_steerable(svc, id), message.depth);
                         guard.active = Some(turn.clone());
                         guard.working = true;
                         svc.notify_turn_change();

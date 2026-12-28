@@ -14,10 +14,10 @@ import {
   RefreshCw,
   Wrench,
 } from "lucide-react";
-import { rpc } from "../../rpc/connection";
+import { rpc, useConnection } from "../../rpc/connection";
 import type { PrCheckInfo, PrReviewComment } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
-import { hasUnsavedFileEditsForWorkspace } from "../files/fileWorkbenchCache";
+import { fileWorkspaceKey, hasUnsavedFileEditsForWorkspace } from "../files/fileWorkbenchCache";
 
 export interface PrStatusCardProps {
   sessionId: string;
@@ -84,6 +84,7 @@ export const PrStatusCard: React.FC<PrStatusCardProps> = ({
   fallbackCompareUrl,
   onWorktreeRemoved,
 }) => {
+  const host = useConnection().key;
   const queryClient = useQueryClient();
   const pushToast = useAppStore((s) => s.pushToast);
 
@@ -274,7 +275,7 @@ export const PrStatusCard: React.FC<PrStatusCardProps> = ({
   const handleMergePr = async () => {
     if (!pr || busyAction) return;
     let removeWorktreeAfterMerge = isWorktree;
-    if (removeWorktreeAfterMerge && hasUnsavedFileEditsForWorkspace(workspace)) {
+    if (removeWorktreeAfterMerge && hasUnsavedFileEditsForWorkspace(fileWorkspaceKey(host, workspace))) {
       const keepWorktree = window.confirm(
         "该 Worktree 目录下仍有未保存的文件编辑。点「确定」仅合并 PR 并保留 Worktree 目录，点「取消」返回先保存。",
       );
