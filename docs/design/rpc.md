@@ -19,12 +19,12 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 连接后的第一个请求必须是 `initialize`：
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"client":{"name":"praxis-tui","version":"0.8.0"},"build":"<构建标识>"}}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"client":{"name":"praxis-tui","version":"0.8.1"},"build":"<构建标识>"}}
 ```
 
 `build` 对 Rust 客户端必填、对外部客户端可选（省略时 `build_match` 为 `true`）。构建标识由编译期源码信息确定，不依赖本地可执行文件的 inode 或修改时间，因此跨机器通过 SSH 连接同一源码构建时可以准确匹配。
 
-返回结果为 `{"protocol":2,"version":"0.8.0","build":"<构建标识>","build_match":true,"pid":1234}`（`PROTOCOL_VERSION = 2`，当前 Schema 导出 170 个方法与 10 个订阅）。`protocol` 不一致时客户端报错断开；`build_match` 为 `false` 时，本机客户端在空闲时按规则重启旧后台，远程客户端仅提示版本不一致并继续工作。在 `initialize` 之前调用任何其他方法返回 `-32600`（Invalid Request）。
+返回结果为 `{"protocol":2,"version":"0.8.1","build":"<构建标识>","build_match":true,"pid":1234}`（`PROTOCOL_VERSION = 2`，当前 Schema 导出 170 个方法与 10 个订阅）。`protocol` 不一致时客户端报错断开；`build_match` 为 `false` 时，本机客户端在空闲时按规则重启旧后台，远程客户端仅提示版本不一致并继续工作。在 `initialize` 之前调用任何其他方法返回 `-32600`（Invalid Request）。
 
 ## 方法
 
