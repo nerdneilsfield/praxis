@@ -1308,12 +1308,10 @@ fn write_sse_chunk(stream: &mut TcpStream, data: &str) -> Result<()> {
 }
 
 fn finish_sse(stream: &mut TcpStream, answer: &str) -> Result<()> {
-    write_sse_chunk(
-        stream,
-        &common::completed("rpc-test", &final_answer(answer), None),
-    )?;
-    write!(stream, "0\r\n\r\n")?;
-    stream.flush()?;
+    // The reader may close as soon as it sees response.completed. Send the
+    // terminating HTTP chunk in the same buffer, with no subsequent write.
+    let data = common::completed("rpc-test", &final_answer(answer), None);
+    stream.write_all(format!("{:x}\r\n{data}\r\n0\r\n\r\n", data.len()).as_bytes())?;
     Ok(())
 }
 
@@ -1418,10 +1416,6 @@ fn req_contains(req: &Value, needle: &str) -> bool {
 }
 
 #[tokio::test]
-#[cfg_attr(
-    target_os = "linux",
-    ignore = "concurrent gateway BrokenPipe flake on Linux CI"
-)]
 async fn rpc_btw_subscribe_isolates_concurrent_requests_and_keeps_main_stream_clean() -> Result<()>
 {
     let root = TempDir::new()?;
