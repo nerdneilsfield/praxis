@@ -14,7 +14,10 @@ import {
 import { ZoomLightbox } from "./ZoomLightbox";
 import { copyText } from "@/utils/clipboard";
 import { useHighlighter } from "@/utils/useHighlighter";
-import { isExternalWorkspacePath, normalizeWorkspacePath, parseWorkspaceLinkTarget } from "../utils/workspacePath";
+import {
+  isDrivePath, isExternalWorkspacePath, isRasterImagePath, isSvgPath,
+  normalizeWorkspacePath, parseWorkspaceLinkTarget, type ResolvedFileTarget,
+} from "../utils/workspacePath";
 
 const BARE_FILE_URL_RE = /(?:(?:file:\/\/(?:localhost)?)\/|(?<![^\s（(【：])(?:~|\.\.)?\/)[^\s<>[\]"`'，。、；：！？（）【】《》]+/gi;
 
@@ -929,6 +932,66 @@ const MarkdownImage: React.FC<
   );
 };
 
+// Code examples stay literal. Only treat a list of standalone local paths as images.
+function codeImagePaths(code: string, workspace: string, baseDir: string) {
+  const images = [];
+  for (const line of code.split("\n")) {
+    const label = line.trim();
+    if (!label) continue;
+    const quoted = /^(["'])(.+)\1$/.exec(label);
+    const source = quoted?.[2] ?? label;
+    if (!isRasterImagePath(source) && !isSvgPath(source)) return;
+    if (/^[/\\]{2}|[<>|;="]/.test(source)) return;
+    const fileUri = /^file:\/\/(?:localhost)?\/(?!\/)/i.test(source);
+    if (!fileUri && !isDrivePath(source) && /^[a-z][\w+.-]*:/i.test(source)) return;
+    // A bare word followed by whitespace is ambiguous with a shell command.
+    // Accept whitespace inside quotes or after an explicit directory prefix.
+    if (!quoted && /^[^/\\\s]+\s/.test(source)) return;
+    const path = normalizeWorkspacePath(source, workspace, baseDir, true);
+    if (/[\x00-\x1f]/.test(path) || (!isDrivePath(path) && /^[a-z][\w+.-]*:/i.test(path))) return;
+    images.push({ label, path });
+  }
+  return images.length ? images : undefined;
+}
+
+function CodeImage({ label, path, workspace, onOpen }: {
+  label: string;
+  path: string;
+  workspace: string;
+  onOpen: () => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  const external = isExternalWorkspacePath(path);
+  const name = path.split("/").pop()!;
+  return (
+    <span className="my-2 block max-w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-code)] p-2">
+      {!external && !failed && (
+        <MarkdownImage
+          src={rawWorkspaceFileUrl(workspace, path)}
+          alt={name}
+          className="mx-auto mb-1 block max-h-[min(50dvh,420px)] object-contain"
+          downloadUrl={rawWorkspaceFileUrl(workspace, path, true)}
+          downloadName={name}
+          onError={() => setFailed(true)}
+        />
+      )}
+      <span className="flex items-center gap-2 text-xs">
+        <button type="button" onClick={onOpen} title="在文件工作台中打开"
+          className="mono min-w-0 flex-1 break-all text-left text-[var(--accent)] hover:underline">
+          {external && <span className="mr-1"><Eye size={14} className="mr-1 inline"/>只读预览</span>}
+          {failed && <span className="mr-1 text-[var(--text-muted)]">图片加载失败</span>}
+          {label}
+        </button>
+        <button type="button" className="shrink-0 rounded p-1.5 hover:bg-[var(--bg-hover)]"
+          title="复制图片路径" aria-label="复制图片路径" onClick={async () => {
+            const ok = await copyText(label);
+            useAppStore.getState().pushToast(ok ? "ok" : "warn", ok ? "已复制图片路径" : "无法写入剪贴板");
+          }}><Copy size={14}/></button>
+      </span>
+    </span>
+  );
+}
+
 export interface RichMarkdownProps {
   onAppendReply?: (value:string) => void;
   content: string;
@@ -955,10 +1018,12 @@ const SingleMarkdownBlock: React.FC<{
       ? katexRehypePlugins
       : EMPTY_REHYPE_PLUGINS;
 
-  const openFileTarget = (rawTarget: string) => {
+  const openFileTarget = (rawTarget: string | ResolvedFileTarget) => {
     const st = useAppStore.getState();
     const targetWs = workspace || st.selectedWorkspace || st.defaultWorkspace || "";
-    const target = parseWorkspaceLinkTarget(rawTarget, targetWs || undefined, baseDir, true);
+    const target = typeof rawTarget === "string"
+      ? parseWorkspaceLinkTarget(rawTarget, targetWs || undefined, baseDir, true)
+      : rawTarget;
     if (!target.path) return;
     if (onOpenWorkspaceLink) {
       onOpenWorkspaceLink(target.path, target.line);
@@ -980,11 +1045,24 @@ const SingleMarkdownBlock: React.FC<{
       rehypePlugins={rehypePlugins}
       urlTransform={praxisUrlTransform}
       components={{
-        code({ className, children, ...props }) {
+        code({ node, className, children, ...props }) {
           const isInlineMath = Boolean(className && /\bmath-inline\b/.test(className));
           const match = /language-([^\s]+)/.exec(className || "");
-          const raw = String(children).replace(/\n$/, "");
+          const text = String(children);
+          const raw = text.replace(/\n$/, "");
+          const lang = match?.[1]?.toLowerCase();
           const isBlock = !isInlineMath && (Boolean(match) || raw.includes("\n"));
+          // Fenced nodes get a trailing newline. Same-line triple backticks are code spans.
+          const offset = node?.position?.start.offset;
+          const fenced = text.endsWith("\n") || (offset != null && content.startsWith("```", offset));
+          if (workspace && !streaming && !isInlineMath && fenced &&
+              (!lang || /^(?:text|txt|plain|plaintext|paths?|images?|sh|bash|shell|console)$/.test(lang))) {
+            const images = codeImagePaths(raw, workspace, baseDir);
+            if (images) return images.map(({ label, path }, index) => (
+              <CodeImage key={`${index}:${path}`} label={label} path={path} workspace={workspace}
+                onOpen={() => openFileTarget({ path, line: null })} />
+            ));
+          }
           if (!isBlock) {
             const trimmedCode = raw.trim();
             if (/^(?:file:\/\/(?:localhost)?\/|~\/|\.\.\/|\/[^/]+[/.]).+/i.test(trimmedCode)) {
@@ -1021,7 +1099,6 @@ const SingleMarkdownBlock: React.FC<{
               </code>
             );
           }
-          const lang = match?.[1]?.toLowerCase();
           if (lang === "mermaid") {
             return <MermaidBlock code={raw} streaming={streaming} />;
           }

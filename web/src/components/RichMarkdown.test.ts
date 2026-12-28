@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
-import { hasChatMath, normalizeChatMath, splitMarkdownBlocks } from "./RichMarkdown";
+import { RichMarkdown, hasChatMath, normalizeChatMath, splitMarkdownBlocks } from "./RichMarkdown";
 
 test("closed formulas render in the active streaming block", () => {
   for (const source of [
@@ -56,4 +56,47 @@ test("list fences preserve shell variables next to math", () => {
   const unclosed = "- ~~~sh\n  echo $HOME\n$x$";
   expect(hasChatMath(unclosed)).toBe(true);
   expect(normalizeChatMath(unclosed)).toBe(unclosed);
+});
+
+function renderReply(content: string, props: Partial<React.ComponentProps<typeof RichMarkdown>> = {}) {
+  return renderToStaticMarkup(React.createElement(RichMarkdown, { content, workspace: "/project", ...props }));
+}
+
+test("fenced image paths resolve against the current workspace or Markdown directory", () => {
+  const html = renderReply([
+    "```", "/project/plots/trend 1.PNG", "```", "",
+    "```text", "../assets/对比.svg", "", '"./new file.webp"', "file:///project/a%20b.jpg", "```", "",
+    "结果 ```chart.gif```",
+  ].join("\n"), { filePath: "notes/report.md" });
+  expect(html.match(/<img /g)).toHaveLength(5);
+  for (const path of ["plots/trend 1.PNG", "assets/对比.svg", "notes/new file.webp", "a b.jpg", "notes/chart.gif"]) {
+    const query = new URLSearchParams({ workspace: "/project", path }).toString().replaceAll("&", "&amp;");
+    expect(html).toContain(`src="/api/files/raw?${query}"`);
+  }
+  expect(html).toContain("/project/plots/trend 1.PNG");
+});
+
+test("external images require opening the file, code and URLs stay literal", () => {
+  const external = renderReply("```\n/tmp/out.png\n../other.jpg\n~/test.svg\n```");
+  expect(external.match(/只读预览/g)).toHaveLength(3);
+  expect(external).not.toContain("/api/files/raw");
+  for (const content of [
+    "```sh\necho ./photo.png\n```", "```python\nchart.png\n```", "```\nnotes.txt\nchart.jpg\n```",
+    "```\nhttps://example.org/test.jpg\n```", "```\n//example.org/test.png\n```", "```\nfile://other/test.png\n```",
+    "`chart.png`", "```\nimage = chart.png\n```",
+  ]) {
+    expect(renderReply(content)).not.toContain("<img ");
+  }
+  expect(renderReply("```\nplot.png", { streaming: true })).not.toContain("<img ");
+  expect(renderReply("```\nplot.png\n```", { workspace: undefined })).not.toContain("<img ");
+});
+
+test("drive paths stay on their own volume, including local file URIs", () => {
+  const html = renderReply("```\nc:\\repo\\figures\\plot.png\nfile:///C:/repo/图.jpg\nD:\\other\\plot.png\n```", {
+    workspace: "C:\\repo", filePath: "docs/index.md",
+  });
+  expect(html.match(/<img /g)).toHaveLength(2);
+  expect(html).toContain("path=figures%2Fplot.png");
+  expect(html).toContain("path=%E5%9B%BE.jpg");
+  expect(html).toContain("只读预览");
 });

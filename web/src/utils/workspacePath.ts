@@ -27,15 +27,20 @@ function stripFileScheme(raw: string): string {
   return raw;
 }
 
+export function isDrivePath(path: string): boolean {
+  return /^[a-z]:[\\/]/i.test(path);
+}
+
 function normalizeAbsolutePath(absPath: string): string {
-  const parts = normalizeSlashes(absPath).split("/");
+  const drive = isDrivePath(absPath) ? absPath.slice(0, 2).toUpperCase() : "";
+  const parts = normalizeSlashes(absPath.slice(drive.length)).split("/");
   const out: string[] = [];
   for (const p of parts) {
     if (!p || p === ".") continue;
     if (p === "..") out.pop();
     else out.push(p);
   }
-  return `/${out.join("/")}`;
+  return `${drive}/${out.join("/")}`;
 }
 
 /**
@@ -44,7 +49,7 @@ function normalizeAbsolutePath(absPath: string): string {
  *
  * - Relative paths resolve against `baseDir` without adding a leading `/`.
  * - Absolute paths inside `workspace` are converted to workspace-relative paths.
- * - External `/` and `~/` paths keep their prefix so callers can pass them as read-only paths.
+ * - External drive, `/` and `~/` paths keep their prefix so callers can pass them as read-only paths.
  */
 export function normalizeWorkspacePath(
   raw: string,
@@ -62,6 +67,7 @@ export function normalizeWorkspacePath(
     s = safeDecodeUri(s);
   }
   s = normalizeSlashes(s);
+  if (hasFileScheme && /^\/[a-z]:\//i.test(s)) s = s.slice(1);
 
   if (s === "~" || s.startsWith("~/")) {
     const parts = s.slice(1).split("/");
@@ -78,17 +84,17 @@ export function normalizeWorkspacePath(
     return out.length > 0 ? `~/${out.join("/")}` : "~";
   }
 
-  if (s.startsWith("/")) {
+  if (s.startsWith("/") || isDrivePath(s)) {
     const abs = normalizeAbsolutePath(s);
     const ws = workspace ? normalizeAbsolutePath(workspace).replace(/\/+$/, "") : "";
-    if (ws && ws !== "/" && abs.startsWith(`${ws}/`)) {
+    if (workspace && abs.startsWith(`${ws}/`)) {
       return abs.slice(ws.length + 1);
     }
     return abs;
   }
 
   const joined = baseDir ? `${normalizeSlashes(baseDir)}/${s}` : s;
-  if (baseDir.startsWith("/") || baseDir.startsWith("~/")) {
+  if (baseDir.startsWith("/") || baseDir.startsWith("~/") || isDrivePath(baseDir)) {
     return normalizeWorkspacePath(joined, workspace);
   }
   const parts = joined.split("/");
@@ -105,9 +111,16 @@ export function normalizeWorkspacePath(
   return out.join("/");
 }
 
+export function isRasterImagePath(path: string): boolean {
+  return /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i.test(path);
+}
+export function isSvgPath(path: string): boolean {
+  return /\.svg$/i.test(path);
+}
+
 export function isExternalWorkspacePath(path: string): boolean {
   const p = path.trim();
-  return p.startsWith("/") || p === "~" || p.startsWith("~/") || p === ".." || p.startsWith("../");
+  return isDrivePath(p) || p.startsWith("/") || p === "~" || p.startsWith("~/") || p === ".." || p.startsWith("../");
 }
 
 /**

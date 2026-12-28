@@ -49,7 +49,7 @@ import { ZoomLightbox, useZoomPan } from "../../components/ZoomLightbox";
 import { JsonTreeViewer } from "./JsonTreeViewer";
 import { FileTree } from "./FileTree";
 import { copyText } from "@/utils/clipboard";
-import { isExternalWorkspacePath, normalizeWorkspacePath } from "../../utils/workspacePath";
+import { isDrivePath, isExternalWorkspacePath, isRasterImagePath, isSvgPath, normalizeWorkspacePath } from "../../utils/workspacePath";
 import {
   fileWorkspaceKey,
   clearWorkspaceDirtyTab,
@@ -589,12 +589,6 @@ function encodeUtf8Base64(
   return btoa(bin);
 }
 
-function isRasterImagePath(path: string): boolean {
-  return /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i.test(path);
-}
-function isSvgPath(path: string): boolean {
-  return /\.svg$/i.test(path);
-}
 function isMarkdownPath(path: string): boolean {
   return /\.(md|markdown|mdx)$/i.test(path);
 }
@@ -671,7 +665,7 @@ function resolveDesktopFilePath(workspace: string, filePath: string): string {
     filePath.startsWith("/") ||
     filePath === "~" ||
     filePath.startsWith("~/") ||
-    /^[a-zA-Z]:[\\/]/.test(filePath)
+    isDrivePath(filePath)
   ) {
     return filePath;
   }
