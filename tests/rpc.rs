@@ -1207,6 +1207,102 @@ fn finish_sse(stream: &mut TcpStream, answer: &str) -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn web_chat_subtitle_updates_without_renaming_or_blocking_answers() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = ConcurrentGateway::start()?;
+    let (ws, state, config, _guard) = setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let sock = daemon::socket_path(&state);
+    let client = RpcClient::connect_unix(&sock, "test", "1", None).await?;
+    let _: Value = client
+        .request("workspace/trust", json!({"workspace":ws,"set":true}))
+        .await?;
+    let created: SessionCreateResult = client
+        .request("session/create", json!({"workspace":ws,"base_url":gateway.base_url(),"model":"rpc-test","config":config}))
+        .await?;
+    let id = &created.session_id;
+    assert_eq!(created.name.unwrap().split('-').count(), 2);
+    let mut reader = BufReader::new(UnixStream::connect(&sock)?);
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut call = |method: &str, params: Value| -> Result<Value> {
+        writeln!(
+            reader.get_mut(),
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+        )?;
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let mut reply: Value = serde_json::from_str(&line)?;
+        assert!(reply["error"].is_null(), "{reply}");
+        Ok(reply["result"].take())
+    };
+    call(
+        "initialize",
+        json!({"client":{"name":"praxis-web","version":"1"},"surface":{"kind":"web"}}),
+    )?;
+    let mut sub = client.subscribe_session(id, 0).await?;
+    for (prompt, caption) in [
+        ("请查找崩溃原因", "定位应用崩溃"),
+        ("现在改做文档导出", "实现文档导出"),
+    ] {
+        let t = call(
+            "turn/start",
+            json!({"session_id":id,"workspace":ws,"config":config,"turn":{"message":prompt}}),
+        )?;
+        let a = gateway.next_request().await?;
+        let b = gateway.next_request().await?;
+        let (mut label, mut answer) = if a.0.to_string().contains("chat tab subtitle") {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        assert!(req_contains(&label.0, prompt));
+        assert!(!answer.0.to_string().contains("chat tab subtitle"));
+        assert!(!label.0.to_string().contains("PRAXIS_WEB_URL"));
+        if caption == "实现文档导出" {
+            assert!(req_contains(&label.0, "定位应用崩溃"));
+        }
+        start_sse(&mut answer.1)?;
+        finish_sse(&mut answer.1, "actual reply")?;
+        let finished = wait_turn_finished(&mut sub, t["turn_id"].as_str().unwrap()).await?;
+        assert_eq!(finished["text"], "actual reply");
+        call(
+            "session/name",
+            json!({"session_id":id,"name":"manual-label"}),
+        )?;
+        start_sse(&mut label.1)?;
+        finish_sse(&mut label.1, caption)?;
+        let timeout = tokio::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            if let SessionNotification::Event { kind, payload, .. } =
+                tokio::time::timeout_at(timeout, sub.next())
+                    .await?
+                    .ok_or("subtitle subscription ended")??
+                && kind == "session_subtitle"
+            {
+                assert_eq!(payload["text"], caption);
+                break;
+            }
+        }
+        let rows = call("sessions/list", json!({"all":true}))?;
+        assert_eq!(rows["sessions"][0]["title"], caption);
+        assert_eq!(rows["sessions"][0]["name"], "manual-label");
+    }
+    let usage = call("session/usage", json!({"session_id":id}))?;
+    assert_eq!(
+        usage["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["purpose"] == "subtitle")
+            .count(),
+        2
+    );
+    Ok(())
+}
+
 fn req_contains(req: &Value, needle: &str) -> bool {
     req["input"].to_string().contains(needle)
 }

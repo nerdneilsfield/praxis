@@ -2808,7 +2808,12 @@ export const App: React.FC = () => {
         <div className="session-tools" ref={toolsPanel} tabIndex={phoneTools ? -1 : undefined}
           role={phoneTools ? "region" : undefined} aria-label={phoneTools ? "工作区与已打开的标签" : undefined}>
           {phoneTools && <div className="tools-heading">
-            <strong>会话工具</strong>
+            <div className="min-w-0">
+              <strong>会话工具</strong>
+              {isChatStageActive && activeSummary?.title && activeSummary.name && activeSummary.title !== activeSummary.name && (
+                <div className="mt-1 line-clamp-2 break-words text-xs" style={{ color: "var(--text-secondary)" }}>{activeSummary.title}</div>
+              )}
+            </div>
             <button aria-label="收起会话工具" onClick={() => setPhoneTools(false)}><X size={18} /></button>
           </div>}
           <div className="phone-tabs flex min-w-0 flex-1">

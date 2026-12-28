@@ -1620,6 +1620,24 @@ mod tests {
     }
 
     #[test]
+    fn startup_names_only_missing_chats_and_keeps_their_handles() -> Result<()> {
+        let fx = fixture();
+        let fork = fx.history.fork()?;
+        fx.history.set_name("my-chat")?;
+        fx.history
+            .db
+            .execute("UPDATE sessions SET name=NULL WHERE id=?1", [&fork])?;
+        crate::nickname::fill_missing(&fx.state)?;
+        let copy = History::open(&fx.history.workspace, &fx.state, &fork, false)?;
+        let name = copy.name()?.unwrap();
+        assert_eq!(name.split('-').count(), 2);
+        crate::nickname::fill_missing(&fx.state)?;
+        assert_eq!(copy.name()?, Some(name));
+        assert_eq!(fx.history.name()?.as_deref(), Some("my-chat"));
+        Ok(())
+    }
+
+    #[test]
     fn a_full_pool_reclaims_the_least_active_nickname() {
         let fx = fixture();
         let parent = fx.history.session.clone();

@@ -1657,7 +1657,7 @@ pub enum AcpEvent {
         size: u64,
         cost_usd: Option<f64>,
     },
-    Notice(String),
+    Title(String),
     Permission(AcpPermissionRequest),
     Disconnected(String),
 }
@@ -3358,7 +3358,7 @@ fn translate_update(update: SessionUpdate, active_turn: bool) -> Option<AcpEvent
         }
         SessionUpdate::SessionInfoUpdate(info) => {
             let title = info.title.value().cloned();
-            title.map(|t| AcpEvent::Notice(format!("ACP session: {t}")))
+            title.map(AcpEvent::Title)
         }
         // Ignore UserMessageChunk replay and unknown future variants without failing the turn.
         SessionUpdate::UserMessageChunk(_) => None,

@@ -118,12 +118,7 @@ pub(crate) const PLANTS: &[&str] = &[
     "zinnia",
 ];
 
-/// A nickname that no session currently holds.
-/// A session with a parent that already has a name gets one more word.
-/// When every candidate is taken, the least recently active holder is cleared
-/// and its name is reused. Events have no timestamp; the last event's `rowid`
-/// is the write order `summaries` already sorts by, then the session's own `rowid`.
-pub(crate) fn allocate(tx: &Connection, parent: Option<&str>) -> Result<Option<String>> {
+fn available(tx: &Connection, parent: Option<&str>) -> Result<(Vec<String>, Vec<String>)> {
     let parent_name: Option<String> = match parent {
         Some(id) => tx
             .query_row("SELECT name FROM sessions WHERE id=?1", [id], |row| {
@@ -153,13 +148,22 @@ pub(crate) fn allocate(tx: &Connection, parent: Option<&str>) -> Result<Option<S
             })
             .collect(),
     };
-    let free: Vec<&String> = candidates
-        .iter()
-        .filter(|name| !taken.contains(name.as_str()))
-        .collect();
+    let (free, used) = candidates
+        .into_iter()
+        .partition(|name| !taken.contains(name));
+    Ok((free, used))
+}
+
+/// A nickname that no session currently holds.
+/// A session with a parent that already has a name gets one more word.
+/// When every candidate is taken, the least recently active holder is cleared
+/// and its name is reused. Events have no timestamp; the last event's `rowid`
+/// is the write order `summaries` already sorts by, then the session's own `rowid`.
+pub(crate) fn allocate(tx: &Connection, parent: Option<&str>) -> Result<Option<String>> {
+    let (mut free, candidates) = available(tx, parent)?;
     if !free.is_empty() {
         let index = (rand::random::<u64>() as usize) % free.len();
-        return Ok(Some(free[index].clone()));
+        return Ok(Some(free.swap_remove(index)));
     }
     let wanted: HashSet<&str> = candidates.iter().map(String::as_str).collect();
     let mut stmt = tx.prepare(
@@ -181,6 +185,25 @@ pub(crate) fn allocate(tx: &Connection, parent: Option<&str>) -> Result<Option<S
     let (id, name) = found.ok_or("nickname candidates are taken but no session holds one")?;
     tx.execute("UPDATE sessions SET name=NULL WHERE id=?1", [&id])?;
     Ok(Some(name))
+}
+
+/// Repair old imports and forks only while unused root names remain. Do not
+/// rotate an exhausted pool on every restart or touch explicitly named rows.
+pub(crate) fn fill_missing(state: &std::path::Path) -> Result<()> {
+    let mut db = crate::history::connect(state)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let missing=tx.prepare("SELECT id FROM sessions WHERE name IS NULL AND parent_session IS NULL AND bot_instructions IS NULL AND archived_at IS NULL ORDER BY rowid DESC")?
+        .query_map([],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    if !missing.is_empty() {
+        let mut free = available(&tx, None)?.0;
+        use rand::seq::SliceRandom;
+        free.shuffle(&mut rand::rng());
+        for (id, name) in missing.into_iter().zip(free) {
+            tx.execute("UPDATE sessions SET name=?2 WHERE id=?1", [id, name])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]

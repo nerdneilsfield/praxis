@@ -31,7 +31,10 @@ impl History {
         name: Option<&str>,
         restore: Option<Restore<'_>>,
     ) -> Result<SessionForkResult> {
-        let tx = self.db.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let result = self.prepare_fork(turn, requested, restore.is_some())?;
         self.insert_fork(&tx, &result, parent, btw_turns, name, restore)?;
         #[cfg(test)]
@@ -75,7 +78,10 @@ impl History {
         profile: &str,
         external_id: &str,
     ) -> Result<()> {
-        let tx = self.db.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let changed: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND seq>?2)",
             params![self.session, result.through_seq],
@@ -110,6 +116,12 @@ impl History {
         let target_workspace = &result.workspace;
         let project = &result.project;
         let session = &result.session_id;
+        let generated = if name.is_none() {
+            crate::nickname::allocate(tx, None)?
+        } else {
+            None
+        };
+        let name = name.or(generated.as_deref());
         let inserted = tx.execute(
             "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session,name) \
              SELECT ?1,?2,?3,config,snapshot_id,NULL,?5 FROM sessions WHERE id=?4 \
@@ -431,6 +443,10 @@ fn fork_normal_session_inherits_workspace_and_project() -> Result<()> {
     )?;
 
     let forked = h.fork_at(None, &[], None, None, None)?;
+    let copy = History::open(root.path(), &state, &forked.session_id, false)?;
+    let name = copy.name()?.unwrap();
+    assert_ne!(Some(&name), h.name()?.as_ref());
+    assert_eq!(name.split('-').count(), 2);
     assert_eq!(forked.workspace, src_workspace);
     assert_eq!(forked.project, src_project);
 

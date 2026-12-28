@@ -1101,15 +1101,22 @@ fn import_doc(
     let config_json = serde_json::to_string(&config.session())?;
     let snapshot = crate::context::assemble(config)?.to_value().to_string();
 
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO snapshots(id, session_id, body) VALUES (?1, ?2, ?3)",
         params![snapshot_id, session_id, snapshot],
     )?;
     tx.execute(
-        "INSERT INTO sessions(id, workspace, project, config, snapshot_id, parent_session)
-         VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-        params![session_id, ws_str, project_str, config_json, snapshot_id],
+        "INSERT INTO sessions(id, workspace, project, config, snapshot_id, parent_session,name)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL,?6)",
+        params![
+            session_id,
+            ws_str,
+            project_str,
+            config_json,
+            snapshot_id,
+            crate::nickname::allocate(&tx, None)?
+        ],
     )?;
 
     if let Some(profile) = profile {

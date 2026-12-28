@@ -728,6 +728,7 @@ export class SessionSyncManager {
       }
       if (ev.kind === "model_usage") {
         const usage = ev.payload as Record<string, unknown>;
+        if (usage.purpose === "subtitle") this.scheduleInvalidate([`session-usage:${sessionId}`]);
         const measured = usage.context_used ?? usage.input_tokens;
         // Only the active session's own turn requests measure its prompt.
         if (usage.purpose === "turn" && typeof measured === "number" &&

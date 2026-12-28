@@ -54,6 +54,7 @@ export type RpcSocket = Pick<WebSocket, "readyState" | "close" | "send"> & {
 };
 
 export class WsRpcClient {
+  onSessionCreated?: (session: RpcMethodMap["session/create"]["result"], workspace: string) => void;
   private ws: WebSocket | RpcSocket | null = null;
   socketFactory?: () => RpcSocket;
   private wsCreatedAt = 0;
@@ -163,7 +164,12 @@ export class WsRpcClient {
     options?: { timeoutMs?: number },
   ): Promise<RpcMethodMap[M]["result"]> {
     await this.ensureConnected();
-    return this.rawCall(method, params, options?.timeoutMs) as Promise<RpcMethodMap[M]["result"]>;
+    const result = await this.rawCall(method, params, options?.timeoutMs) as RpcMethodMap[M]["result"];
+    if (method === "session/create") {
+      this.onSessionCreated?.(result as RpcMethodMap["session/create"]["result"],
+        (params as RpcMethodMap["session/create"]["params"]).workspace);
+    }
+    return result;
   }
 
   async subscribe<S extends RpcSubscriptionName>(

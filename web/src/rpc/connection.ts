@@ -76,6 +76,22 @@ export class Connection implements ActiveConnection {
     if (options.socketFactory) this.client.socketFactory = options.socketFactory;
     this.store = createAppStore({ storage: this.storage, uploads: this.uploads });
     this.decisionSpace.getState().routes.add(this);
+    // The tab opens before the directory refetch. Keep the daemon's actual nickname
+    // on the originating host, including worktree and ACP creation.
+    this.client.onSessionCreated = (created, requested) => {
+      const workspace = created.workspace || requested;
+      this.queryClient.setQueryData<RpcMethodMap["sessions/list"]["result"]>(
+        ["sessions", "with-archived"], (directory) => {
+          if (!directory || directory.sessions.some(s => s.session_id === created.session_id)) return directory;
+          return {sessions: [...directory.sessions, {
+            session_id: created.session_id, name: created.name, backend: created.backend,
+            backend_profile: created.backend_profile, workspace, project: requested, title: "",
+            state: "idle", last_seq: 0, unread_count: 0, pending: 0, failed: false, children: 0,
+            waiting: false, depth: 0, unattended: 0, limited: false,
+          }]};
+        },
+      );
+    };
     this.client.onConnected(() => {
       if (this.canReply()) this.reconcileReplies();
     });

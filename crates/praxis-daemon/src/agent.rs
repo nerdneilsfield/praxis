@@ -535,6 +535,45 @@ fn push_user_message(input: &mut Vec<PromptItem>, mut user: Value, seq: i64, tur
     }
 }
 
+fn usage_payload(
+    response: &ProviderResponse,
+    purpose: &str,
+    model: &crate::config::SessionModel,
+) -> Value {
+    let usage = response.usage;
+    let pricing = response.pricing.unwrap_or(model.pricing);
+    let model_name = response.model.as_deref().or(model.name.as_deref());
+    let cost = usage.and_then(|u| {
+        pricing.cost(
+            u.input_tokens,
+            u.cached_input_tokens,
+            u.cache_creation_tokens.unwrap_or(0),
+            u.output_tokens,
+        )
+    });
+    json!({
+        "at":crate::schedule::now_millis(),
+        "model":model_name,
+        "purpose":purpose,
+        "input_tokens":usage.map(|u|u.input_tokens),
+        "cached_input_tokens":usage.and_then(|u|u.cached_input_tokens),
+        "cache_creation_tokens":usage.and_then(|u|u.cache_creation_tokens),
+        "output_tokens":usage.map(|u|u.output_tokens),
+        "cost_usd":cost,
+        "first_token_ms":response.first_token_ms,
+    })
+}
+
+pub(crate) fn subtitle(raw: &str) -> Option<String> {
+    let line = raw
+        .trim()
+        .lines()
+        .next()?
+        .trim_matches(['"', '“', '”', '`'])
+        .trim();
+    (!line.is_empty()).then(|| line.chars().take(60).collect())
+}
+
 type SummaryWithPinned = (context_budget::CompactedSummary, Vec<PromptItem>);
 
 impl Session {
@@ -2529,6 +2568,9 @@ impl Session {
         }
         attach_expanded_skills(&self.skills, prompt, source.is_none(), &mut user);
         self.history.event("user_message", &user)?;
+        if source.is_none() {
+            self.update_subtitle(prompt, self.history.written_seq());
+        }
         push_user_message(
             &mut input,
             user,
@@ -2615,6 +2657,7 @@ impl Session {
         input: &mut Vec<PromptItem>,
         steers: Vec<InboxMessage>,
     ) -> Result<()> {
+        let mut latest_user = None;
         for message in steers {
             if let Some(sender) = message.from.as_deref().filter(|s| s.starts_with("remote:"))
                 && !crate::history::delivery::claim_steer(
@@ -2679,12 +2722,18 @@ impl Session {
             }
             attach_expanded_skills(&self.skills, &message.text, from_user, &mut user);
             self.history.event("user_message", &user)?;
+            if from_user {
+                latest_user = Some((message.text, self.history.written_seq()));
+            }
             push_user_message(
                 input,
                 user,
                 self.history.written_seq(),
                 self.history.turn_id().to_owned(),
             );
+        }
+        if let Some((text, seq)) = latest_user {
+            self.update_subtitle(&text, seq);
         }
         Ok(())
     }
@@ -3924,31 +3973,7 @@ impl Session {
         purpose: &str,
         turn: Option<&str>,
     ) -> Result<()> {
-        let usage = response.usage;
-        let pricing = response.pricing.unwrap_or(self.fixed.model.pricing);
-        let model_name = response
-            .model
-            .as_deref()
-            .or(self.fixed.model.name.as_deref());
-        let cost = usage.and_then(|u| {
-            pricing.cost(
-                u.input_tokens,
-                u.cached_input_tokens,
-                u.cache_creation_tokens.unwrap_or(0),
-                u.output_tokens,
-            )
-        });
-        let mut payload = json!({
-            "at":crate::schedule::now_millis(),
-            "model":model_name,
-            "purpose":purpose,
-            "input_tokens":usage.map(|u|u.input_tokens),
-            "cached_input_tokens":usage.and_then(|u|u.cached_input_tokens),
-            "cache_creation_tokens":usage.and_then(|u|u.cache_creation_tokens),
-            "output_tokens":usage.map(|u|u.output_tokens),
-            "cost_usd":cost,
-            "first_token_ms":response.first_token_ms,
-        });
+        let mut payload = usage_payload(response, purpose, &self.fixed.model);
         if purpose == "turn"
             && let Some(m) = &self.measured
         {

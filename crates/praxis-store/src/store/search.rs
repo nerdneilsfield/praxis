@@ -229,7 +229,7 @@ fn search_conn(
             "(SELECT rowid FROM events WHERE session_id=s.id ORDER BY seq LIMIT 1)"
         };
         let subtitle = if wants("title") {
-            "CASE WHEN e.kind='user_message' THEN substr(rtrim(substr(e.payload->>'content',1,instr((e.payload->>'content')||char(10),char(10))-1),char(13)),1,60) END"
+            "concat_ws(char(10),(SELECT payload->>'text' FROM events WHERE session_id=s.id AND kind='session_subtitle' ORDER BY seq DESC LIMIT 1), CASE WHEN e.kind='user_message' THEN substr(rtrim(substr(e.payload->>'content',1,instr((e.payload->>'content')||char(10),char(10))-1),char(13)),1,60) END)"
         } else {
             "NULL"
         };
@@ -479,6 +479,21 @@ mod tests {
             results(vec!["other".into(), h.session.clone()])?.items[0].seq,
             4
         );
+        h.event_in(
+            "t2",
+            "session_subtitle",
+            &json!({"text":"修复附件预览", "source_seq":4}),
+        )?;
+        h.event_in("t3", "user_message", &json!({"content":"继续"}))?;
+        assert!(
+            h.event_in(
+                "t2",
+                "session_subtitle",
+                &json!({"text":"旧回复", "source_seq":4})
+            )
+            .is_err()
+        );
+        assert_eq!(find("kind:title 附件预览")?.items[0].kind, "title");
         assert_eq!(find("kind:title 首问标题")?.items[0].seq, 4);
         assert!(find("kind:title 第二行")?.items.is_empty());
         assert!(

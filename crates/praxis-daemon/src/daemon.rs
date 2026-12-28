@@ -1101,6 +1101,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     let replaced = prepare_socket(&state, &path)?;
     // Recovery runs before the socket exists, so a client that sees the
     // socket sees a history that is already closed.
+    crate::nickname::fill_missing(&state)?;
     history::delivery::recover(&state)?;
     for recovered in history::recover_detailed(&state)? {
         tracing::warn!(
@@ -2949,13 +2950,10 @@ fn drive_acp_prompt(
                     );
                 }
             }
-            crate::acp_client::AcpEvent::Notice(msg) => {
-                if !msg.trim().is_empty() {
-                    let _ = active.record_event_in(
-                        &turn.id,
-                        "session_notice",
-                        &json!({"text": msg, "level": "info"}),
-                    );
+            crate::acp_client::AcpEvent::Title(msg) => {
+                if let Some(text) = crate::agent::subtitle(&msg) {
+                    let _ =
+                        active.record_event_in(&turn.id, "session_subtitle", &json!({"text":text}));
                 }
             }
             crate::acp_client::AcpEvent::Permission(perm) => {

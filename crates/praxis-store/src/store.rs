@@ -94,6 +94,7 @@ pub const LIFECYCLE: &[&str] = &[
     "process_exited",
     "job_started",
     "job_exited",
+    "session_subtitle",
     "session_notice",
     "result_published",
     "ui_panel",
@@ -940,6 +941,15 @@ fn append_db(
     payload: &Value,
 ) -> Result<Event> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // A slow background subtitle must never replace a newer user's task.
+    if kind == "session_subtitle"
+        && let Some(source) = payload["source_seq"].as_i64()
+    {
+        let latest: Option<i64>=tx.query_row("SELECT max(seq) FROM events WHERE session_id=?1 AND kind='user_message' AND payload->>'from' IS NULL",[session],|r|r.get(0))?;
+        if latest != Some(source) {
+            return Err("subtitle superseded".into());
+        }
+    }
     if kind == "goal_done"
         && let Some(expected) = payload["goal_seq"].as_i64()
     {
@@ -4221,10 +4231,10 @@ pub fn mark_read(state: &Path, session: &str, through: i64) -> Result<(Option<i6
 fn brief_on(db: &Connection, session: &str, include_archived: bool) -> Result<Brief> {
     let first = db
         .prepare_cached(
-            "SELECT json_extract(payload,'$.content') FROM events
-             WHERE session_id=?1 AND kind='user_message'
-               AND json_extract(payload,'$.content') NOT LIKE 'Refine the % memory of this session.%'
-             ORDER BY seq LIMIT 1",
+            "SELECT coalesce(
+                (SELECT payload->>'text' FROM events WHERE session_id=?1 AND kind='session_subtitle' ORDER BY seq DESC LIMIT 1),
+                (SELECT payload->>'content' FROM events WHERE session_id=?1 AND kind='user_message'
+                 AND payload->>'content' NOT LIKE 'Refine the % memory of this session.%' ORDER BY seq LIMIT 1))",
         )?
         .query_row([session], |row| row.get::<_, Option<String>>(0))
         .ok()

@@ -1854,6 +1854,9 @@ pub fn session_row(info: &SessionInfo) -> PickerRow {
     if info.archived {
         spans.push(Span::styled("  [archived]", theme::muted()));
     }
+    if !info.title.is_empty() && info.title != shown {
+        spans.push(Span::styled(format!("  · {}", info.title), theme::muted()));
+    }
     PickerRow {
         id: info.id.clone(),
         search: format!(
