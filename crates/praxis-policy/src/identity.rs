@@ -28,7 +28,8 @@ impl Principal {
             // These use caller-only parameter types with no Bridge policy hook.
             Self::Bridge(_) => {
                 !method.starts_with("agent/")
-                    && !method.starts_with("bot/")
+                    && (!method.starts_with("bot/")
+                        || matches!(method, "bot/create" | "bot/update" | "bot/templates"))
                     && method != "relay/manage"
                     && method != "workspace/trustDefault"
                     && !matches!(
@@ -62,6 +63,8 @@ impl Principal {
                     | "forum/list"
                     | "forum/post"
                     | "forum/reply"
+                    | "tasks/list"
+                    | "tasks/change"
                     | "memory/create"
                     | "memory/delete"
                     | "memory/list"
@@ -117,6 +120,8 @@ impl Principal {
                     | "ports/close"
                     | "ports/forward"
                     | "ports/list"
+                    | "tasks/list"
+                    | "tasks/change"
                     | "schedule/add"
                     | "schedule/cancelWait"
                     | "schedule/list"

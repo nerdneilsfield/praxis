@@ -17,6 +17,27 @@ pub fn document() -> Value {
         );
     };
 
+    add(
+        "tasks/list",
+        generator
+            .subschema_for::<types::TaskListParams>()
+            .to_value(),
+        generator
+            .subschema_for::<types::TaskListResult>()
+            .to_value(),
+    );
+    add(
+        "tasks/change",
+        generator.subschema_for::<types::TaskChange>().to_value(),
+        generator.subschema_for::<types::SharedTask>().to_value(),
+    );
+    add(
+        "bot/templates",
+        generator
+            .subschema_for::<types::BotTemplatesParams>()
+            .to_value(),
+        generator.subschema_for::<types::BotTemplates>().to_value(),
+    );
     let p = generator
         .subschema_for::<types::InitializeParams>()
         .to_value();

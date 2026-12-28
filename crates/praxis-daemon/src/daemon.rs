@@ -3573,6 +3573,13 @@ pub(crate) fn admitted(svc: &Service) -> Vec<String> {
     };
     let known = if policy.trust_all {
         let mut roots = history::project_roots(&svc.state).unwrap_or_default();
+        // A bridge may create the first global bot before a session registers this directory.
+        let shared = svc.state.join("bots/shared");
+        if let Ok(path) = shared.canonicalize()
+            && let Ok(root) = crate::config::project_root(&path)
+        {
+            roots.push(root);
+        }
         roots.extend(
             read_custom_workspaces(&svc.state)
                 .into_iter()

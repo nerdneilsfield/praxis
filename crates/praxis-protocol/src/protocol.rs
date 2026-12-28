@@ -836,7 +836,10 @@ pub struct DecisionAnswerResult {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BotCreateParams {
-    /// A registered workspace. Omit for a global bot with its own directory.
+    #[serde(default)]
+    pub origin: Option<Origin>,
+    pub client_msg_id: Option<String>,
+    /// A registered workspace. Omit for the shared global Bot directory.
     #[serde(default)]
     pub workspace: Option<String>,
     pub name: String,
@@ -847,6 +850,8 @@ pub struct BotCreateParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BotUpdateParams {
+    #[serde(default)]
+    pub origin: Option<Origin>,
     pub session_id: String,
     pub name: String,
     pub instructions: String,
@@ -3865,4 +3870,90 @@ pub enum RelayManageResult {
     },
     Cancelled,
     Revoked,
+}
+
+/// Shared by the sessions of one daemon. `owner` denotes the human user.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SharedTask {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub title: String,
+    pub notes: String,
+    pub creator: String,
+    pub assignee: Option<String>,
+    pub status: TaskStatus,
+    pub start_date: Option<String>,
+    pub due_date: Option<String>,
+    pub version: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Pending,
+    InProgress,
+    Blocked,
+    Done,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct TaskListParams {
+    pub origin: Option<Origin>,
+    pub assignee: Option<String>,
+    pub status: Option<TaskStatus>,
+    pub parent_id: Option<i64>,
+    pub id: Option<i64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TaskListResult {
+    pub tasks: Vec<SharedTask>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskAction {
+    Create,
+    Update,
+    Claim,
+    Assign,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskChange {
+    pub client_msg_id: Option<String>,
+    pub origin: Option<Origin>,
+    pub action: TaskAction,
+    pub id: Option<i64>,
+    pub version: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub title: Option<String>,
+    pub notes: Option<String>,
+    /// An exact session, owner, self, or an empty string to unassign.
+    pub assignee: Option<String>,
+    pub status: Option<TaskStatus>,
+    /// Calendar dates in YYYY-MM-DD, empty to clear.
+    pub start_date: Option<String>,
+    pub due_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BotTemplateInfo {
+    pub name: String,
+    pub category: String,
+    pub instructions: String,
+    pub summary: String,
+    #[serde(rename = "firstTask")]
+    pub first_task: String,
+    pub output: String,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct BotTemplatesParams {
+    pub origin: Option<Origin>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BotTemplates {
+    pub templates: Vec<BotTemplateInfo>,
 }

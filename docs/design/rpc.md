@@ -24,7 +24,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 `build` 对 Rust 客户端必填、对外部客户端可选（省略时 `build_match` 为 `true`）。构建标识由编译期源码信息确定，不依赖本地可执行文件的 inode 或修改时间，因此跨机器通过 SSH 连接同一源码构建时可以准确匹配。
 
-返回结果为 `{"protocol":2,"version":"0.8.0","build":"<构建标识>","build_match":true,"pid":1234}`（`PROTOCOL_VERSION = 2`，当前 Schema 导出 165 个方法与 10 个订阅）。`protocol` 不一致时客户端报错断开；`build_match` 为 `false` 时，本机客户端在空闲时按规则重启旧后台，远程客户端仅提示版本不一致并继续工作。在 `initialize` 之前调用任何其他方法返回 `-32600`（Invalid Request）。
+返回结果为 `{"protocol":2,"version":"0.8.0","build":"<构建标识>","build_match":true,"pid":1234}`（`PROTOCOL_VERSION = 2`，当前 Schema 导出 168 个方法与 10 个订阅）。`protocol` 不一致时客户端报错断开；`build_match` 为 `false` 时，本机客户端在空闲时按规则重启旧后台，远程客户端仅提示版本不一致并继续工作。在 `initialize` 之前调用任何其他方法返回 `-32600`（Invalid Request）。
 
 ## 方法
 
@@ -32,9 +32,9 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 对话、工作区、配置、事件查询与会话管理方法接受可选的 `origin` 并按 [Bridge 信任模型](bridge.md#信任模型) 校验（`check_origin` / `authorize_session`）：
 
-- `Principal::Bridge` 在入口直接拦截全部 `bot/*`、`agent/*`、`relay/manage` 及宿主内部协作方法（`session/inbox`、`session/enqueue`、`session/peers`、`session/peerStatus`、`session/send`、`session/peerCancel`、`session/peerControl`、`session/events`、`session/arm_auto`、`session/ask`、`session/questionReply`、`session/watch`、`session/cancelDelivery`）。
-- 一律调用 `reject_remote` 拒绝远程 `origin` 的方法：`daemon/stop`、`daemon/logs`、`auth/use`、`auth/logout`、`workspace/trust`（传入 `set` 时）、`workspace/create`、`workspace/fileWrite`、`workspace/gitAction`、`session/markRead`、`session/askUser`、`session/revertPreview`、`session/revertFork`、`session/redoPreview`、`session/redo`、`schedule/runs`、`session/export`、`session/importPreview`、`session/import`、`external/list`、`external/read`、`external/import`、`memory/*`、`ports/*`、`notify/send`、`decision/answer` 携带 `remember=true`，以及全部 `terminal/*`（`terminal/create`、`terminal/list`、`terminal/write`、`terminal/resize`、`terminal/close`、`terminal/subscribe`）。此外 `jobs/start` 对任何远程 `origin` 直接返回 `denied`，`workspace/complete` 对远程 `origin` 禁止绝对路径，`session/peerHistory` 对远程 `origin` 仅允许 `calls=true` 且不含 `full`、`diff`、`view` 的预览查询。
-- 拒绝远程 `origin` 同时传入 `caller`（`reject_remote_caller`）的方法：`schedule/add`、`schedule/list`、`schedule/remove`、`jobs/list`、`jobs/get`、`jobs/read`、`jobs/stop`、`artifacts/list`、`artifacts/get`、`artifacts/read`、`session/webSearches`、`ui/panels`。
+- `Principal::Bridge` 在入口直接拦截`bot/delivery`、`agent/*`、`relay/manage` 及宿主内部协作方法（`session/inbox`、`session/enqueue`、`session/peers`、`session/peerStatus`、`session/send`、`session/peerCancel`、`session/peerControl`、`session/events`、`session/arm_auto`、`session/ask`、`session/questionReply`、`session/watch`、`session/cancelDelivery`）。
+- 一律调用 `reject_remote` 拒绝远程 `origin` 的方法：`daemon/stop`、`daemon/logs`、`auth/use`、`auth/logout`、`workspace/trust`（传入 `set` 时）、`workspace/create`、`workspace/fileWrite`、`workspace/gitAction`、`session/markRead`、`session/askUser`、`session/revertPreview`、`session/revertFork`、`session/redoPreview`、`session/redo`、`session/export`、`session/importPreview`、`session/import`、`external/list`、`external/read`、`external/import`、`memory/settings`、`memory/setSettings`、`ports/*`、`notify/send`、`decision/answer` 携带 `remember=true`，以及全部 `terminal/*`（`terminal/create`、`terminal/list`、`terminal/write`、`terminal/resize`、`terminal/close`、`terminal/subscribe`）。此外 `jobs/start` 对任何远程 `origin` 直接返回 `denied`，`workspace/complete` 对远程 `origin` 禁止绝对路径，`session/peerHistory` 对远程 `origin` 仅允许 `calls=true` 且不含 `full`、`diff`、`view` 的预览查询。
+- 拒绝远程 `origin` 同时传入 `caller`（`reject_remote_caller`）的方法：`schedule/add`、`schedule/update`、`schedule/list`、`schedule/runs`、`schedule/remove`、`jobs/list`、`jobs/get`、`jobs/read`、`jobs/stop`、`artifacts/list`、`artifacts/get`、`artifacts/read`、`session/webSearches`、`ui/panels`。
 - `daemon/status` 需要 `read` 权限；`daemon/status` 带 `origin` 时会话、计数与用量只覆盖已放行项目。
 - `session/revert`、`session/discard` 与 `session/archive` 需要 `control` 权限；`session/create` 请求 `backend="acp"` 或 `profile` 时需要 `control` 权限，普通原生会话需要 `message` 权限；`session/fork` 需要 `message` 权限（指定 `turn_id` 时还需 `read`）；`session/handoff` 需要 `message` 与 `read` 权限；`session/handoffRead` 需要 `read` 权限；`auth/status` 需要 `read` 权限；`forum/list` 与 `forum/get` 需要 `read` 权限并按已放行工作区过滤，`forum/post` 与 `forum/reply` 需要 `message` 权限（对远程 `origin` 强制归属为 `author_kind = "user"`、`author_session_id = null`、`author_name = "<channel>:<user>"` 并校验关联工作区），`forum/update` 与 `forum/delete` 需要 `control` 权限。
 - 带 `origin` 的请求一律使用 Daemon 启动时的配置，传入 `config`、`base_url`、`env` 或 `state_dir_cli` 返回 `denied`；`models/list`、`config/show`、`skills/list`、`skills/read`、`mcp/list`、`doctor/run`、`agents/profiles` 带 `origin` 时必须传入已放行的 `workspace`（省略返回 `invalid`，未放行返回 `denied`）。远程请求的拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`。
@@ -64,8 +64,11 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `relay/manage` | `op`（`list` \| `pair` \| `poll` \| `confirm` \| `cancel` \| `revoke`）及相关字段 | 仅限 Owner：列出 Relay 站点与已配对设备、为发起连接签发一次性配对邀请并核对指纹，或跨全部站点撤销设备 |
 | `bot/delivery` | 管理操作 `identity`、`grant`、`grants`、`revoke`、`bind` 或[投递与查询](python.md#跨主机投递与查询)中的 `op` 及相关字段 | 仅限 Owner：跨主机 Bot 投递密钥查询、目标授权与级联撤销、绑定、任务投递与状态查询 |
 | `session/review` | `session_id`、`turn_id`、`version`、`note`、`origin?` | 需 `message`。向指定版本的差异追加非空意见，快照失效后需先重新查看差异 |
-| `bot/create` | `name`、`instructions?`、`workspace?` | 省略目录创建全局 Bot，传入 `workspace/list` 中的目录创建工作区 Bot。返回 `SessionCreateResult`，含 `session_id` 和实际运行目录 `workspace`。名称须唯一、非空且为单行。省略职责时默认为空字符串。此方法不接受 `origin` |
-| `bot/update` | `session_id`、`name`、`instructions` | 返回 `{}`。同时替换名称与职责，保留范围与目录。目标不存在或为普通 Chat 时返回 `not_found`。此方法不接受 `origin` |
+| `tasks/list` | `id?`、`assignee?`、`parent_id?`、`status?`、`origin?` | 返回本机共享的 `tasks`，过滤条件取交集。`self` 表示调用者。远程需要 `read` |
+| `tasks/change` | `action`、`id?`、`title?`、`notes?`、`assignee?`、`parent_id?`、`start_date?`、`due_date?`、`status?`、`version?`、`client_msg_id?`、`origin?` | `create`、`claim`、`assign` 或 `update`，返回最新 `SharedTask`。日期按 `YYYY-MM-DD`，空字符串清除。认领和版本检查在同一写事务内完成。远程需要 `control` |
+| `bot/templates` | `origin?` | 返回与 Web 共用的 24 个内置模板，远程需要 `read` |
+| `bot/create` | `name`、`instructions?`、`workspace?`、`origin?`、`client_msg_id?` | 省略目录创建全局 Bot，传入 `workspace/list` 中的目录创建工作区 Bot。返回 `SessionCreateResult`，含 `session_id` 和实际运行目录 `workspace`。名称须唯一、非空且为单行。省略职责时默认为空字符串。远程创建需 `control` 和已授权目录 |
+| `bot/update` | `session_id`、`name`、`instructions`、`origin?` | 返回 `{}`。同时替换名称与职责，保留范围与目录。目标不存在或为普通 Chat 时返回 `not_found`。远程修改需 `control` 和目标目录授权 |
 | `session/create` | `workspace`、`model?`、`effort?`、`base_url?`、`config?`、`backend?`、`profile?`、`worktree?`、`branch?`、`origin?` | `{session_id, model, effort, name, backend?, backend_profile?, workspace?, branch?}`，原生会话需 `message`，请求 `backend="acp"` 或 `profile` 需 `control`。`name` 是创建时分配的绰号，没有则为 null |
 | `session/revert` | `session_id`、`workspace?`、`config?`、`origin?` | 写入 `decision_opened` 后挂起等待回答或超时，完成后返回 `{text}`，需 `control` |
 | `session/revertPreview`、`session/revertFork` | `session_id`、`turn_id`、`workspace?`、`origin?` | `reject_remote`；按指定回合预览文件撤销差异（`session/revertPreview`）或撤销并从该点分叉新会话（`session/revertFork`） |
@@ -103,7 +106,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `schedule/add` | `session_id`、`prompt`、`kind`（`at` \| `every` \| `cron`）、`spec`、`caller?`、`origin?` | `{id, session_id, prompt, kind, spec, next_at, created_by, created_at}`；远程需 `control` 且禁传 `caller` |
 | `schedule/update` | `id`、`version`、更新字段、`origin?` | 按乐观锁版本原子更新定时任务，版本不匹配返回冲突 |
 | `schedule/list` | `session_id?`、`caller?`、`origin?` | `{schedules: [...]}`；远程需 `read` 且禁传 `caller`（省略 `session_id` 时仅返回已放行项目） |
-| `schedule/runs` | `schedule_id?`、`session_id?`、`caller?`、`before?`、`limit?`、`origin?` | `{items: [{id, schedule_id, session_id, prompt, scheduled_at, queued_at, seq, delivered_at, turn_id, status, result, elapsed_seconds, tokens, cost_usd}], next_before}`；`reject_remote`。区分入队时间（`queued_at`）、实际交付（`delivered_at`/`turn_id`）与回合结果（`status` 取 `queued`/`retained`/`running`/`finished`/`failed`/`cancelled`） |
+| `schedule/runs` | `schedule_id?`、`session_id?`、`caller?`、`before?`、`limit?`、`origin?` | `{items: [{id, schedule_id, session_id, prompt, scheduled_at, queued_at, seq, delivered_at, turn_id, status, result, elapsed_seconds, tokens, cost_usd}], next_before}`；远程查询需 `read` 且必须指定获准的 `session_id`。区分入队时间（`queued_at`）、实际交付（`delivered_at`/`turn_id`）与回合结果（`status` 取 `queued`/`retained`/`running`/`finished`/`failed`/`cancelled`） |
 | `schedule/remove` | `id`、`caller?`、`origin?` | `{}`；远程需对应任务所属项目的 `control` 权限且禁传 `caller` |
 | `schedule/cancelWait` | `session_id`、`caller?`、`origin?` | 取消指定会话待触发的系统等待/限流恢复唤醒（`quota-park`），远程需 `control` 且禁传 `caller` |
 | `jobs/start` | `session_id`、`turn_id`、`command`、`name?`、`wake?`、`caller?`、`origin?` | `JobInfo`（见下文[观察回调与持久作业](#观察回调与持久作业)）；拒绝远程 `origin`；非空 `caller` 必须等于目标会话 |
@@ -180,7 +183,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `forum/update` | `post_id`、`title?`、`body?`、`category?`、`tags?`、`pinned?`、`status?`、`origin?` | `{post: ForumPostDetail}`，需 `control` |
 | `forum/delete` | `post_id`、`origin?` | `{deleted: bool}`，需 `control` |
 | `forum/favorite` | `workspace`、`post_id`、`favorite`、`origin?` | 收藏或取消收藏论坛帖子，需对应工作区的 `message` 权限 |
-| `memory/list`、`memory/get`、`memory/search`、`memory/create`、`memory/update`、`memory/delete`、`memory/digest`、`memory/settings`、`memory/setSettings` | 记忆范围、ID、查询、内容、模式（`auto`/`pinned`/`off`）与上限设置 | `reject_remote`；管理 Route A Markdown 持久记忆、单条读取、FTS5 检索、召回设置变更与阶段提炼 |
+| `memory/list`、`memory/get`、`memory/search`、`memory/create`、`memory/update`、`memory/delete`、`memory/digest`、`memory/settings`、`memory/setSettings` | 记忆范围、ID、查询、内容、模式（`auto`/`pinned`/`off`）与上限设置 | 远程读取与预览需 `read`，写入需 `control`，召回设置仅本地可用。管理 Route A Markdown 持久记忆、单条读取、FTS5 检索、召回设置变更与阶段提炼 |
 | `ports/forward`、`ports/list`、`ports/get`、`ports/close`、`ports/tunnelWrite`、`ports/tunnelClose` | 端口、标签、转发 ID、连接 ID 与隧道帧 | `reject_remote`；管理本机回环端口登记、单条查询、Web 反向代理隧道写入与关闭 |
 | `external/list`、`external/read`、`external/import` | `source`（`codex` \| `agy`）、会话 ID 与分页参数（`before?`、`limit?`） | `reject_remote`；列出、分页阅读或导入外部 Codex / Antigravity 会话（CLI `external open`/`resume` 分别调用 `external/read` 与 `external/import`） |
 | `notify/send` | `url`（`http://` \| `https://`）、通知负载、`origin?` | `reject_remote`；向配置的 Webhook 地址发送外部推送通知（用于 Web 侧一键推送） |

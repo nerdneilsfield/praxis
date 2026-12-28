@@ -800,7 +800,10 @@ fn bot_name(name: &str) -> std::result::Result<&str, ErrorObjectOwned> {
 pub(super) fn bot_create(
     svc: &Service,
     params: super::types::BotCreateParams,
+    _surface: Option<ClientSurfaceInfo>,
+    principal: &praxis_policy::identity::Principal,
 ) -> std::result::Result<SessionCreateResult, ErrorObjectOwned> {
+    check_origin(svc, params.origin.as_ref(), Permission::Control, None)?;
     let name = bot_name(&params.name)?;
     let local = params.workspace.is_some();
     let workspace = if let Some(path) = params.workspace {
@@ -822,6 +825,16 @@ pub(super) fn bot_create(
         std::fs::create_dir_all(&dir).map_err(|e| map_op_err(OpError::classify(e)))?;
         dir
     };
+    check_origin(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        Some(&workspace),
+    )?;
+    let (claim, cached) = claim_id(svc, principal, params.client_msg_id.as_deref())?;
+    if let Some(cached) = cached {
+        return decode_cached(cached);
+    }
     let config = Config::load_for(
         Options {
             state_dir: Some(svc.state.clone()),
@@ -835,13 +848,23 @@ pub(super) fn bot_create(
     let session =
         Session::create_with_bot(&config, Some((name, params.instructions.trim(), local)))
             .map_err(|e| map_op_err(OpError::classify(e)))?;
-    Ok(native_session_result(&session, Some(name.to_owned()), None))
+    let result = native_session_result(&session, Some(name.to_owned()), None);
+    daemon::answered(claim, &json!(result))
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(result)
 }
 
 pub(super) fn bot_update(
     svc: &Service,
     params: super::types::BotUpdateParams,
 ) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        &params.session_id,
+        None,
+    )?;
     let name = bot_name(&params.name)?;
     let db = history::open_state(&svc.state).map_err(|e| map_op_err(OpError::classify(e)))?;
     let changed = db.execute(
@@ -6001,7 +6024,17 @@ pub(super) fn schedule_runs(
     svc: &Service,
     params: ScheduleRunsParams,
 ) -> std::result::Result<ScheduleRunsResult, ErrorObjectOwned> {
-    reject_remote(params.origin.as_ref(), "schedule/runs")?;
+    reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
+    if let Some(origin) = params.origin.as_ref() {
+        let id = params
+            .session_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                rpc_error(RpcErrorCode::Invalid, "select a session for schedule runs")
+            })?;
+        authorize_session(svc, Some(origin), Permission::Read, id, None)?;
+    }
     history::schedule_runs(&svc.state, &params)
         .map_err(|e| map_op_err(daemon::OpError::classify(e)))
 }
@@ -8038,7 +8071,12 @@ pub(super) fn memory_list(
     svc: &Service,
     params: MemoryListParams,
 ) -> std::result::Result<MemoryListResult, ErrorObjectOwned> {
-    reject_remote(params.origin.as_ref(), "memory/list")?;
+    check_origin(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        params.workspace.as_deref().map(expand_path).as_deref(),
+    )?;
     let ctx = memory_context(svc, params.workspace.as_deref(), None);
     let filter = crate::memory::MemoryListFilter {
         scope: parse_opt_scope(params.scope.as_deref())?,
@@ -8072,7 +8110,12 @@ pub(super) fn memory_get(
     svc: &Service,
     params: MemoryIdParams,
 ) -> std::result::Result<MemoryInfo, ErrorObjectOwned> {
-    reject_remote(params.origin.as_ref(), "memory/get")?;
+    check_origin(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        params.workspace.as_deref().map(expand_path).as_deref(),
+    )?;
     let ctx = memory_context(svc, params.workspace.as_deref(), None);
     let record = crate::memory::get_memory(&ctx, &params.id).map_err(map_memory_err)?;
     Ok(memory_info(record))
@@ -8082,7 +8125,16 @@ pub(super) fn memory_create(
     svc: &Service,
     params: MemoryCreateParams,
 ) -> std::result::Result<MemoryInfo, ErrorObjectOwned> {
-    reject_remote(params.origin.as_ref(), "memory/create")?;
+    check_origin(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        params.workspace.as_deref().map(expand_path).as_deref(),
+    )?;
+    if let (Some(origin), Some(id)) = (params.origin.as_ref(), params.source_session_id.as_deref())
+    {
+        authorize_session(svc, Some(origin), Permission::Read, id, None)?;
+    }
     let ctx = memory_context(svc, params.workspace.as_deref(), None);
     let scope = params
         .scope
@@ -8122,7 +8174,12 @@ pub(super) fn memory_update(
     svc: &Service,
     params: MemoryUpdateParams,
 ) -> std::result::Result<MemoryInfo, ErrorObjectOwned> {
-    reject_remote(params.origin.as_ref(), "memory/update")?;
+    check_origin(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        params.workspace.as_deref().map(expand_path).as_deref(),
+    )?;
     let ctx = memory_context(svc, params.workspace.as_deref(), None);
     let existing = crate::memory::get_memory(&ctx, &params.id).map_err(map_memory_err)?;
     let parsed_scope = parse_opt_scope(params.scope.as_deref())?;
@@ -8161,7 +8218,12 @@ pub(super) fn memory_delete(
     svc: &Service,
     params: MemoryIdParams,
 ) -> std::result::Result<MemoryDeleteResult, ErrorObjectOwned> {
-    reject_remote(params.origin.as_ref(), "memory/delete")?;
+    check_origin(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        params.workspace.as_deref().map(expand_path).as_deref(),
+    )?;
     let ctx = memory_context(svc, params.workspace.as_deref(), None);
     let deleted = crate::memory::delete_memory(&ctx, &params.id).map_err(map_memory_err)?;
     Ok(MemoryDeleteResult { deleted })
@@ -8171,7 +8233,12 @@ pub(super) fn memory_search(
     svc: &Service,
     params: MemorySearchParams,
 ) -> std::result::Result<MemorySearchResult, ErrorObjectOwned> {
-    reject_remote(params.origin.as_ref(), "memory/search")?;
+    check_origin(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        params.workspace.as_deref().map(expand_path).as_deref(),
+    )?;
     let ctx = memory_context(svc, params.workspace.as_deref(), None);
     let filter = crate::memory::MemoryListFilter {
         scope: parse_opt_scope(params.scope.as_deref())?,
@@ -8231,7 +8298,25 @@ pub(super) fn memory_digest(
     svc: &Service,
     params: MemoryDigestParams,
 ) -> std::result::Result<MemoryDigestResult, ErrorObjectOwned> {
-    reject_remote(params.origin.as_ref(), "memory/digest")?;
+    check_origin(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        params.workspace.as_deref().map(expand_path).as_deref(),
+    )?;
+    if let Some(origin) = params.origin.as_ref() {
+        authorize_session(
+            svc,
+            Some(origin),
+            if params.save == Some(true) {
+                Permission::Control
+            } else {
+                Permission::Read
+            },
+            &params.session_id,
+            params.workspace.as_deref(),
+        )?;
+    }
     let explicit_ws = params
         .workspace
         .as_deref()
@@ -8494,6 +8579,77 @@ pub(super) async fn notify_send(
     let body: String = raw_body.chars().take(512).collect();
 
     Ok(NotifySendResult { ok, status, body })
+}
+
+use super::types::{
+    BotTemplates, BotTemplatesParams, SharedTask, TaskChange, TaskListParams, TaskListResult,
+};
+use praxis_policy::identity::Principal;
+
+pub(super) fn bot_templates(
+    svc: &Service,
+    p: BotTemplatesParams,
+    _: Option<ClientSurfaceInfo>,
+    _: &Principal,
+) -> std::result::Result<BotTemplates, ErrorObjectOwned> {
+    check_origin(svc, p.origin.as_ref(), Permission::Read, None)?;
+    let templates = serde_json::from_str(include_str!(
+        "../../../../web/src/features/bots/templates.json"
+    ))
+    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(BotTemplates { templates })
+}
+
+fn task_actor(principal: &Principal) -> &str {
+    match principal {
+        Principal::Agent { session, .. } => session,
+        _ => "owner",
+    }
+}
+
+pub(super) fn tasks_list(
+    svc: &Service,
+    mut p: TaskListParams,
+    _: Option<ClientSurfaceInfo>,
+    principal: &Principal,
+) -> std::result::Result<TaskListResult, ErrorObjectOwned> {
+    check_origin(svc, p.origin.as_ref(), Permission::Read, None)?;
+    if p.assignee.as_deref() == Some("self") {
+        p.assignee = Some(task_actor(principal).into());
+    }
+    let tasks =
+        history::tasks::list(&svc.state, &p).map_err(|e| map_op_err(OpError::classify(e)))?;
+    Ok(TaskListResult { tasks })
+}
+
+pub(super) fn tasks_change(
+    svc: &Service,
+    mut p: TaskChange,
+    _: Option<ClientSurfaceInfo>,
+    principal: &Principal,
+) -> std::result::Result<SharedTask, ErrorObjectOwned> {
+    check_origin(svc, p.origin.as_ref(), Permission::Control, None)?;
+    let actor = task_actor(principal);
+    if let Some(target) = p.assignee.as_mut() {
+        if target == "self" {
+            *target = actor.into();
+        }
+        if !target.is_empty() && target != "owner" {
+            *target =
+                daemon::caller_target_op(svc, if actor == "owner" { "" } else { actor }, target)
+                    .map_err(map_op_err)?;
+            authorize_session(svc, p.origin.as_ref(), Permission::Control, target, None)?;
+        }
+    }
+    let (claim, cached) = claim_id(svc, principal, p.client_msg_id.as_deref())?;
+    if let Some(cached) = cached {
+        return decode_cached(cached);
+    }
+    let task = history::tasks::change(&svc.state, actor, p)
+        .map_err(|e| rpc_error(RpcErrorCode::Conflict, e.to_string()))?;
+    daemon::answered(claim, &json!(task))
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(task)
 }
 
 #[cfg(test)]

@@ -314,6 +314,31 @@ pub(crate) fn capabilities(
             daemon
         ),
         entry(
+            "tasks.list",
+            "await praxis.tasks.list(assignee='self') — shared tasks, subtasks and dates",
+            daemon
+        ),
+        entry(
+            "tasks.create",
+            "await praxis.tasks.create(title, parent_id=id) — shared task or subtask",
+            daemon
+        ),
+        entry(
+            "tasks.claim",
+            "await praxis.tasks.claim(id) — atomically claim as this Bot or Agent",
+            daemon
+        ),
+        entry(
+            "tasks.assign",
+            "await praxis.tasks.assign(id, session_id) — assign without waking",
+            daemon
+        ),
+        entry(
+            "tasks.update",
+            "await praxis.tasks.update(id, status='done', notes=result)",
+            daemon
+        ),
+        entry(
             "todo.get",
             "await praxis.todo.get() — resume current tasks",
             None
@@ -964,6 +989,10 @@ pub enum Request {
     ImageShow {
         image: crate::rpc::types::ImageInput,
     },
+    #[serde(rename = "tasks.list")]
+    TasksList(crate::rpc::types::TaskListParams),
+    #[serde(rename = "tasks.change")]
+    TasksChange(crate::rpc::types::TaskChange),
     #[serde(rename = "todo.get")]
     TodoGet,
     #[serde(rename = "todo.set")]

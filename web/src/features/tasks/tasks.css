@@ -1,0 +1,143 @@
+.shared-tasks {
+  padding: 1rem;
+  font-size: 14px;
+  line-height: 1.5;
+  --task-color: var(--signal);
+}
+.shared-tasks [data-state="done"] {
+  --task-color: var(--ok);
+}
+.shared-tasks [data-state="blocked"] {
+  --task-color: var(--warn);
+}
+.shared-tasks :is([data-state="pending"], [data-state="cancelled"]) {
+  --task-color: var(--text-secondary);
+}
+.shared-tasks :is(button, input, textarea, select) {
+  max-width: 100%;
+  min-width: 0;
+  border-radius: 6px;
+  padding: 0.4rem 0.55rem;
+  color: inherit;
+  background: var(--bg-surface);
+}
+.shared-tasks :is(input, textarea, select) {
+  border: 1px solid var(--border-subtle);
+}
+.shared-tasks button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+.shared-tasks button:is(:hover, [aria-pressed="true"]) {
+  background: var(--bg-active);
+  color: var(--signal);
+}
+.shared-tasks button.task-primary {
+  margin-left: auto;
+  background: var(--signal);
+  color: var(--bg-surface);
+}
+.shared-tasks button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.shared-tasks form {
+  display: grid;
+  gap: 12px;
+  margin: auto;
+  max-width: 38rem;
+}
+.shared-tasks label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 10rem;
+}
+.shared-tasks small,
+.task-meta {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.shared-tasks p {
+  padding: 1rem 0;
+}
+.shared-tasks [role="alert"] {
+  color: var(--warn);
+}
+.task-line,
+.task-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-block: 6px;
+}
+.task-line > input {
+  flex: 1 1 11rem;
+}
+.task-line > select {
+  max-width: min(100%, 20rem);
+}
+.shared-tasks article {
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border-subtle);
+  border-inline-start: 3px solid var(--task-color);
+  border-radius: 7px;
+  margin-block: 8px;
+  background: var(--bg-surface);
+  overflow-wrap: anywhere;
+}
+.shared-tasks article .task-line {
+  font-size: 12px;
+  margin-bottom: 0;
+}
+.shared-tasks .task-title {
+  font-weight: 600;
+  padding: 0;
+  text-align: start;
+}
+.task-board,
+.task-gantt {
+  overflow: auto;
+  margin-top: 1rem;
+}
+.task-board {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+}
+.task-board > section {
+  flex: 1 0 14rem;
+  background: var(--bg-canvas);
+  padding: 10px;
+  border-radius: 8px;
+  min-height: 12rem;
+}
+.task-gantt > div {
+  display: grid;
+  grid-template-columns: 12rem 1fr;
+  min-width: 48rem;
+  align-items: center;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 0.55rem 0;
+  overflow-wrap: anywhere;
+}
+.task-scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.shared-tasks .task-bar {
+  display: block;
+  background: var(--task-color);
+  min-width: 4px;
+  height: 1.2rem;
+  padding: 0;
+}
+.shared-tasks .task-bar:hover {
+  background: var(--task-color);
+  opacity: 0.8;
+}

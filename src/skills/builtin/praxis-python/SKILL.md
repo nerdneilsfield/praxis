@@ -1,17 +1,53 @@
 ---
 name: praxis-python
-description: Read before discovering capabilities, starting persistent jobs, forwarding local ports, reading or writing memories, using todo lists, plan mode, goals, questions to the user, web fetch, schedules, history, context control, models or auto mode from Python (the `praxis` module).
+description: Read before discovering capabilities, starting persistent jobs, forwarding local ports, reading or writing memories, using shared tasks, processing PDF, Office or Markdown documents, using todo lists, plan mode, goals, questions to the user, web fetch, schedules, history, context control, models or auto mode from Python (the `praxis` module).
 ---
 
 # The `praxis` module
 
-Loaded in the python interpreter. Every function is async; use top-level `await`. Handles (`Agent`, `Session`, `Process`) keep only ids and work in later calls, but a call must finish inside the program that started it. Outside a running program calls raise `PraxisError`. Errors: `NotFound`, `Denied`, `Busy`, `LimitExceeded`, `AgentFailed`, `Cancelled`, `McpError`, `Declined`; bad arguments raise `ValueError`. `help(praxis)` lists everything.
+Loaded in the python interpreter. Use top-level `await` for host operations. `praxis.documents` runs synchronously in the Python sandbox. Handles (`Agent`, `Session`, `Process`) keep only ids and work in later calls, but a call must finish inside the program that started it. Outside a running program calls raise `PraxisError`. Errors: `NotFound`, `Denied`, `Busy`, `LimitExceeded`, `AgentFailed`, `Cancelled`, `McpError`, `Declined`; bad arguments raise `ValueError`. `help(praxis)` lists everything.
 
 A Python subprocess does not inherit the host channel unless you pass `pass_fds=[99]`, for example `subprocess.run(["praxis", "host", "skills", "list"], pass_fds=[99])`. Bash children inherit it.
 
 ## Choose the next operation
 
 Use `await praxis.capabilities("history")` or another topic to filter by name, usage or description. Check `available` and `reason` and use the returned Python signature where present. To resume a task, read `await praxis.goal.get()` and `await praxis.todo.get()`. For prior evidence, search the original session. For a recurring issue, check project memory and shared forum replies before repeating an investigation.
+
+## Shared tasks
+
+Use `praxis.todo` for the current session checklist. `praxis.tasks` shares work across Bot and Chat sessions on this daemon. Pass `owner` for the user, `self` for the caller, a session ID for a Bot or Chat, or an empty string to clear an assignment. After a claim conflict, refresh and respect the current assignee. Assignment alone does not start execution.
+
+```python
+root = await praxis.tasks.create('Review results', due_date='2030-03-10')
+item = await praxis.tasks.create('Check figures', parent_id=root.id)
+mine = await praxis.tasks.claim(item.id)
+# Perform and verify the work before reporting completion.
+await praxis.tasks.update(mine.id, status='done', notes='Figures verified', version=mine.version)
+print(await praxis.tasks.list(assignee='self'))
+```
+
+Use `await praxis.tasks.assign(id, session_id)` to delegate ownership. To wake a recipient when requested, send the task ID with `await praxis.session(session_id).send(...)`. Close children before the parent. States are `pending`, `in_progress`, `blocked`, `done` and `cancelled`.
+
+## PDF, Office and Markdown
+
+Check `await praxis.capabilities('documents')` and `praxis.documents.dependencies()`. When libraries are missing, `praxis.documents.setup()` uses uv, its cache or permitted network access to install them temporarily. HTML explainers require Node.js. Writers create new files by default.
+
+```python
+d = praxis.documents
+hits = d.pdf_search('paper.pdf', 'baseline', limit=5)
+if hits:
+    print(d.pdf_read('paper.pdf', hits[0]['page']))
+    d.pdf_render('paper.pdf', hits[0]['page'], 'evidence.png')
+d.pdf_write('notes.pdf', ['Page one', 'Page two'])
+d.word_write('notes.docx', [{'text':'Methods','style':'Heading 1'}, 'Evidence'])
+d.excel_write('results.xlsx', {'Metrics': [['Name', 'Value'], ['Count', 3]]})
+d.slides_write('talk.pptx', [{'title':'Results', 'bullets':['Three measurements']}])
+print(d.word_read('notes.docx'), d.excel_read('results.xlsx','Metrics',cells='A1:B2'), d.slides_read('talk.pptx',1))
+d.markdown_html('notes.html', '# Results')
+d.markdown_pdf('report.pdf', '# Results')
+```
+
+For a visual answer, read `answer-me-with-html` and use `d.answer_html`. Page and slide numbers are one-based. A scan may have no text. Inspect its rendered page before drawing conclusions.
 
 ## Code mode
 

@@ -3,7 +3,7 @@ import { newClientMsgId, RpcError, type WsRpcClient } from "./client";
 import type { RpcMethodMap } from "./types.generated";
 
 type WriteMethod =
-  "schedule/add" | "schedule/update" | "turn/start" | "inbox/queue" | "inbox/steer" | "inbox/redirect";
+  "tasks/change" | "schedule/add" | "schedule/update" | "turn/start" | "inbox/queue" | "inbox/steer" | "inbox/redirect";
 
 // Keep uncertain sends across reconnects and form remounts. The same session id on
 // another host is another queue: its acknowledgement says nothing about this one.
@@ -16,7 +16,7 @@ export async function sendWithReceipt<M extends WriteMethod>(
 ) {
   const key = JSON.stringify([
     getActiveConnection()?.key,
-    "id" in params ? params.id : params.session_id,
+    "id" in params ? params.id : "session_id" in params ? params.session_id : undefined,
     method,
     "replaces" in params && params.replaces,
   ]);

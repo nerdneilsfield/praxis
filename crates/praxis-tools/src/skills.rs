@@ -520,6 +520,7 @@ mod tests {
                 ("praxis-workflow", "builtin"),
                 ("praxis-acp", "builtin"),
                 ("praxis-forum", "builtin"),
+                ("answer-me-with-html", "builtin"),
                 ("alpha", "global"),
                 ("zeta", "global"),
             ]

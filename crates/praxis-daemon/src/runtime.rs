@@ -189,15 +189,47 @@ fn progress_snapshot<'a>(
 }
 
 fn install_praxis(state: &Path) -> Result<std::path::PathBuf> {
-    const SOURCE: &str = include_str!("../../../src/python/praxis/__init__.py");
-    static HASH: LazyLock<String> = LazyLock::new(|| crate::sha256_hex(SOURCE.as_bytes()));
+    const FILES: &[(&str, &str)] = &[
+        (
+            "__init__.py",
+            include_str!("../../../src/python/praxis/__init__.py"),
+        ),
+        (
+            "documents.py",
+            include_str!("../../../src/python/praxis/documents.py"),
+        ),
+        (
+            "am.mjs",
+            include_str!("../../../third_party/answer-me-with-html/am.mjs"),
+        ),
+        (
+            "LICENSE",
+            include_str!("../../../third_party/answer-me-with-html/LICENSE"),
+        ),
+        (
+            "OFL-Bangers.txt",
+            include_str!("../../../third_party/answer-me-with-html/OFL-Bangers.txt"),
+        ),
+    ];
+    static HASH: LazyLock<String> = LazyLock::new(|| {
+        crate::sha256_hex(
+            FILES
+                .iter()
+                .map(|(_, source)| *source)
+                .collect::<String>()
+                .as_bytes(),
+        )
+    });
     let dir = state.join(HASH.as_str());
-    let file = dir.join("praxis").join("__init__.py");
-    if !file.is_file() {
-        let parent = file.parent().unwrap();
-        std::fs::create_dir_all(parent)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(SOURCE.as_bytes())?;
+    let parent = dir.join("praxis");
+    for (name, source) in FILES {
+        let file = parent.join(name);
+        if file.is_file() {
+            continue;
+        }
+        std::fs::create_dir_all(&parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
+        temp.write_all(source.as_bytes())?;
         if let Err(err) = temp.persist_noclobber(&file)
             && err.error.kind() != io::ErrorKind::AlreadyExists
         {
@@ -1410,6 +1442,8 @@ impl Kernels {
                                         history.event("tool_images",&json!({"images":[stored]}))?;
                                         json!(stored)
                                     }
+                                    Request::TasksList(params) => daemon_call::<_, Value>(history, "tasks/list", params)?,
+                                    Request::TasksChange(params) => daemon_call::<_, Value>(history, "tasks/change", params)?,
                                     Request::TodoGet => json!(history.todo_items()?),
                                     Request::TodoSet { items } => {
                                         let turn = history.turn_id().to_owned();

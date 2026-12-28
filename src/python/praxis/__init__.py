@@ -1,6 +1,6 @@
 """Praxis 宿主库。Python 解释器启动时已经导入，并放进全局名字 praxis。
 
-全部函数都是 async，每次调用读取 PRAXIS_HOST 和 PRAXIS_CALL_TOKEN。PRAXIS_HOST
+documents 在 Python 沙箱中同步处理文件。宿主操作均为 async，每次调用读取 PRAXIS_HOST 和 PRAXIS_CALL_TOKEN。PRAXIS_HOST
 形如 fd:N，是解释器从宿主继承的通道；每次调用新建一对 socket，把一端经通道发给
 宿主，在另一端收发。不要在导入时缓存这两个变量。句柄只保存 id，可以留给后面的代码块；
 调用本身必须发生在同一次执行里。
@@ -32,6 +32,8 @@ import socket
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
+
+from . import documents
 
 _OUTSIDE = "praxis 只能在执行中的程序里使用"
 _POLL_SECONDS = 0.05
@@ -1613,6 +1615,7 @@ async def capabilities(query=None):
     查看完整示例。对 await praxis.mcp.servers() 返回的名称调用 await praxis.mcp.tools(name)。
     """
     info = await _call("capabilities")
+    info['capabilities'].extend(documents._capabilities())
     if not query:
         return info
     import inspect
@@ -2460,3 +2463,50 @@ async def delegate(
         except Exception:
             pass
         raise
+
+
+@dataclass
+class SharedTask:
+    id: int
+    parent_id: int | None
+    title: str
+    notes: str
+    creator: str
+    assignee: str | None
+    status: str
+    start_date: str | None
+    due_date: str | None
+    version: int
+    updated_at: int
+
+
+class tasks:
+    """同一主机共享的任务。self 是当前会话，owner 是用户。日期使用 YYYY-MM-DD。"""
+
+    @staticmethod
+    async def list(*, assignee=None, status=None, parent_id=None, id=None):
+        """查全局任务，assignee='self' 查看自己的任务。"""
+        result = await _call('tasks.list', assignee=assignee, status=status, parent_id=parent_id, id=id)
+        return [_take(SharedTask, row) for row in result['tasks']]
+
+    @staticmethod
+    async def create(title, *, notes=None, parent_id=None, assignee=None, start_date=None, due_date=None, client_msg_id=None):
+        """创建任务或子任务，指定负责人不会自动启动模型。"""
+        return _take(SharedTask, await _call('tasks.change', action='create', title=title, notes=notes,
+            parent_id=parent_id, assignee=assignee, start_date=start_date, due_date=due_date, client_msg_id=client_msg_id))
+
+    @staticmethod
+    async def claim(id, *, version=None):
+        """以当前会话认领并开始任务，已有其他负责人时失败。"""
+        return _take(SharedTask, await _call('tasks.change', action='claim', id=id, version=version))
+
+    @staticmethod
+    async def assign(id, assignee, *, version=None):
+        """分配给会话 ID 或 owner，空字符串解除分配。需要唤醒时另用 session(id).send。"""
+        return _take(SharedTask, await _call('tasks.change', action='assign', id=id, assignee=assignee, version=version))
+
+    @staticmethod
+    async def update(id, *, title=None, status=None, notes=None, start_date=None, due_date=None, version=None):
+        """更新说明、日期或状态 pending / in_progress / blocked / done / cancelled。"""
+        return _take(SharedTask, await _call('tasks.change', action='update', id=id, title=title, notes=notes,
+            status=status, start_date=start_date, due_date=due_date, version=version))

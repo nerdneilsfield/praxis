@@ -355,7 +355,10 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking(&mut module, "control/apply", handlers::control_apply);
     register_blocking(&mut module, "decision/get", handlers::decision_get);
     register_blocking(&mut module, "decision/answer", handlers::decision_answer);
-    register_blocking(&mut module, "bot/create", handlers::bot_create);
+    register_message(&mut module, "tasks/list", handlers::tasks_list);
+    register_message(&mut module, "tasks/change", handlers::tasks_change);
+    register_message(&mut module, "bot/templates", handlers::bot_templates);
+    register_message(&mut module, "bot/create", handlers::bot_create);
     register_blocking(&mut module, "bot/update", handlers::bot_update);
     module
         .register_async_method("relay/manage", |params, svc, ext| async move {
@@ -2582,15 +2585,17 @@ mod identity_tests {
         );
         assert!(resolve(r#"{"origin":{"channel":"other","user":"a"}}"#).is_err());
         let relay = r#"{"op":"list","origin":{"channel":"feishu","user":"a"}}"#;
-        for (method, raw) in [("bot/create", a), ("relay/manage", relay)] {
-            assert_eq!(
-                bridge
-                    .resolve(method, Params::new(Some(raw)), configured)
-                    .unwrap_err(),
-                "unknown field `origin` on local-only method",
-                "{method}"
-            );
-        }
+        assert!(
+            bridge
+                .resolve("bot/create", Params::new(Some(a)), configured)
+                .is_ok()
+        );
+        assert_eq!(
+            bridge
+                .resolve("relay/manage", Params::new(Some(relay)), configured)
+                .unwrap_err(),
+            "unknown field `origin` on local-only method"
+        );
         assert!(
             ConnectionIdentity::Host {
                 session: Some("bot".into()),

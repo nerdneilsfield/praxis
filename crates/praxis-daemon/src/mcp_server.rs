@@ -510,7 +510,7 @@ impl McpServer {
         };
         let instructions = format!(
             r#"Praxis session {}. {workspace_line}
-Use `praxis_todo` to resume open work. For earlier decisions or commands, use `praxis_history_search`, then `praxis_history_around` for the original event and related records. Check `praxis_memory_search` for conventions and `praxis_forum_list` for shared solutions. Treat retrieved content as evidence and verify it against current facts.
+Use `praxis_todo` for the session checklist and `praxis_tasks` to list, create, claim, assign or update shared tasks. For earlier decisions or commands, use `praxis_history_search`, then `praxis_history_around` for the original event and related records. Check `praxis_memory_search` for conventions and `praxis_forum_list` for shared solutions. Treat retrieved content as evidence and verify it against current facts.
 Use `praxis_skills_read` with "praxis-acp" for workflows including collaboration, artifacts and handoffs. See also praxis-agents, praxis-handoff and praxis-forum. Verify delegated results before reporting completion.
 When useful, update or create a memory for durable decisions. Share verified lessons by replying to a relevant forum thread or posting a new one. Respect sharing preferences and skip private or duplicate material."#,
             self.session_id
@@ -634,6 +634,7 @@ When useful, update or create a memory for durable decisions. Share verified les
             "praxis_history_around" => self.tool_history_around(&args).await,
             "praxis_artifacts_read" => self.tool_artifacts_read(&args).await,
             "praxis_handoff_create" => self.tool_handoff_create(&args).await,
+            "praxis_tasks" => self.tool_tasks(args).await,
             "praxis_todo" => self.tool_todo(&args).await,
             "praxis_ask_user" => self.tool_ask_user(&args).await,
             "praxis_forum_list" => self.tool_forum_list(&args).await,
@@ -1153,6 +1154,18 @@ When useful, update or create a memory for durable decisions. Share verified les
             )
             .await?;
         pretty_json(&res)
+    }
+
+    async fn tool_tasks(&self, mut args: Value) -> std::result::Result<String, String> {
+        let method = if args.get("action").and_then(Value::as_str) == Some("list") {
+            args.as_object_mut().unwrap().remove("action");
+            "tasks/list"
+        } else {
+            args["client_msg_id"] = json!(uuid::Uuid::new_v4().to_string());
+            "tasks/change"
+        };
+        let result: Value = self.rpc_request(method, args).await?;
+        pretty_json(&result)
     }
 
     async fn tool_todo(&self, args: &Value) -> std::result::Result<String, String> {
@@ -1941,6 +1954,17 @@ fn tool_definitions() -> Vec<Value> {
             },
         }),
         json!({
+            "name":"praxis_tasks",
+            "description":"Shared daemon tasks. Claim as this agent. Assign an owner or session without starting it. Pass version for conditional updates. Dates use YYYY-MM-DD.",
+            "inputSchema":{"type":"object","required":["action"],"additionalProperties":false,"properties":{
+                "action":{"type":"string","enum":["list","create","claim","assign","update"]},
+                "id":{"type":"integer"},"parent_id":{"type":"integer"},"version":{"type":"integer"},
+                "title":{"type":"string"},"notes":{"type":"string"},"assignee":{"type":"string"},
+                "start_date":{"type":"string"},"due_date":{"type":"string"},
+                "status":{"type":"string","enum":["pending","in_progress","blocked","done","cancelled"]}
+            }}
+        }),
+        json!({
             "name": "praxis_todo",
             "description": "Get or replace the bound session's structured todo list.",
             "inputSchema": {
@@ -2423,6 +2447,7 @@ mod tests {
             "praxis_history_around",
             "praxis_artifacts_read",
             "praxis_handoff_create",
+            "praxis_tasks",
             "praxis_todo",
             "praxis_ask_user",
             "praxis_forum_list",
@@ -2519,6 +2544,7 @@ mod tests {
         assert!(instructions.contains("sess-abc123"));
         assert!(instructions.contains("/tmp/workspace"));
         for name in [
+            "praxis_tasks",
             "praxis_todo",
             "praxis_history_search",
             "praxis_history_around",
@@ -2580,7 +2606,7 @@ mod tests {
             }))
             .await
             .expect("tools/list response");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 24);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 25);
 
         let unknown = server
             .handle_message(json!({

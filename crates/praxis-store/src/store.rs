@@ -110,7 +110,7 @@ pub struct Watched {
 /// Serializes SQLite schema creation/migration inside this process.
 static MIGRATE: Mutex<()> = Mutex::new(());
 
-const SCHEMA_VERSION: i64 = 36;
+const SCHEMA_VERSION: i64 = 37;
 const MAX_POOLED_DBS: usize = 16;
 const MAX_IDLE_PER_DB: usize = 8;
 const MAX_MIGRATED_KEYS: usize = 128;
@@ -302,7 +302,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 34] = [
+const MIGRATIONS: [&str; 35] = [
     include_str!("../../../migrations/001.sql"),
     include_str!("../../../migrations/002.sql"),
     include_str!("../../../migrations/003.sql"),
@@ -337,6 +337,7 @@ const MIGRATIONS: [&str; 34] = [
     include_str!("../../../migrations/032.sql"),
     include_str!("../../../migrations/033.sql"),
     include_str!("../../../migrations/034.sql"),
+    include_str!("../../../migrations/035.sql"),
 ];
 
 fn open_configured(db_path: &Path) -> Result<Connection> {
@@ -1232,6 +1233,7 @@ pub fn call_artifact(state: &Path, session: &str, seq: i64) -> Result<PathBuf> {
 pub mod delivery;
 pub mod search;
 pub mod search_query;
+pub mod tasks;
 pub use search::search;
 pub use search_query::resolve_search;
 

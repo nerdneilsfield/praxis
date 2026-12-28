@@ -2,6 +2,16 @@
 // AUTO-GENERATED from `praxis daemon schema`. Run `bun run gen:types` to refresh.
 
 /**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TaskStatus".
+ */
+export type TaskStatus = "pending" | "in_progress" | "blocked" | "done" | "cancelled";
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TaskAction".
+ */
+export type TaskAction = "create" | "update" | "claim" | "assign";
+/**
  * Execution state of a supervised bridge process.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -512,6 +522,103 @@ export type RpcErrorCode =
   "not_found" | "busy" | "already_resolved" | "denied" | "limit" | "invalid" | "conflict" | "failed";
 
 /**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TaskListParams".
+ */
+export interface TaskListParams {
+  origin?: Origin | null;
+  assignee?: string | null;
+  status?: TaskStatus | null;
+  parent_id?: number | null;
+  id?: number | null;
+}
+/**
+ * Origin of a request from an external bridge or timeout.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "Origin".
+ */
+export interface Origin {
+  channel: string;
+  user: string;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TaskListResult".
+ */
+export interface TaskListResult {
+  tasks: SharedTask[];
+}
+/**
+ * Shared by the sessions of one daemon. `owner` denotes the human user.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SharedTask".
+ */
+export interface SharedTask {
+  id: number;
+  parent_id?: number | null;
+  title: string;
+  notes: string;
+  creator: string;
+  assignee?: string | null;
+  status: TaskStatus;
+  start_date?: string | null;
+  due_date?: string | null;
+  version: number;
+  updated_at: number;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TaskChange".
+ */
+export interface TaskChange {
+  client_msg_id?: string | null;
+  origin?: Origin | null;
+  action: TaskAction;
+  id?: number | null;
+  version?: number | null;
+  parent_id?: number | null;
+  title?: string | null;
+  notes?: string | null;
+  /**
+   * An exact session, owner, self, or an empty string to unassign.
+   */
+  assignee?: string | null;
+  status?: TaskStatus | null;
+  /**
+   * Calendar dates in YYYY-MM-DD, empty to clear.
+   */
+  start_date?: string | null;
+  due_date?: string | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "BotTemplatesParams".
+ */
+export interface BotTemplatesParams {
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "BotTemplates".
+ */
+export interface BotTemplates {
+  templates: BotTemplateInfo[];
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "BotTemplateInfo".
+ */
+export interface BotTemplateInfo {
+  name: string;
+  category: string;
+  instructions: string;
+  summary: string;
+  firstTask: string;
+  output: string;
+}
+/**
  * Parameters for `initialize`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -569,16 +676,6 @@ export interface InitializeResult {
  */
 export interface DaemonStatusParams {
   origin?: Origin | null;
-}
-/**
- * Origin of a request from an external bridge or timeout.
- *
- * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
- * via the `definition` "Origin".
- */
-export interface Origin {
-  channel: string;
-  user: string;
 }
 /**
  * Result for `daemon/status`.
@@ -1337,8 +1434,10 @@ export interface SessionCreateResult {
  * via the `definition` "BotCreateParams".
  */
 export interface BotCreateParams {
+  origin?: Origin | null;
+  client_msg_id?: string | null;
   /**
-   * A registered workspace. Omit for a global bot with its own directory.
+   * A registered workspace. Omit for the shared global Bot directory.
    */
   workspace?: string | null;
   name: string;
@@ -1349,6 +1448,7 @@ export interface BotCreateParams {
  * via the `definition` "BotUpdateParams".
  */
 export interface BotUpdateParams {
+  origin?: Origin | null;
   session_id: string;
   name: string;
   instructions: string;
@@ -4880,6 +4980,9 @@ export interface RpcErrorData {
 export const PRAXIS_PROTOCOL_VERSION = 2 as const;
 
 export interface RpcMethodMap {
+  "tasks/list": { params: TaskListParams; result: TaskListResult };
+  "tasks/change": { params: TaskChange; result: SharedTask };
+  "bot/templates": { params: BotTemplatesParams; result: BotTemplates };
   "initialize": { params: InitializeParams; result: InitializeResult };
   "daemon/status": { params: DaemonStatusParams; result: DaemonStatusResult };
   "relay/manage": { params: RelayManageParams; result: RelayManageResult };

@@ -296,9 +296,9 @@ G2 变更对比与冲突预览（`crates/praxis-daemon/src/undo.rs`，服务于 
 | `workspace_snapshot_unavailable` | 撤销异常 | `error` |
 | `hook_output` | 钩子 | `event`、`text`；回合结束时钩子的输出，或没有模型读取的钩子输出，只展示给用户 |
 
-### 状态库结构（v36）
+### 状态库结构（v37）
 
-`history::connect` 将 `history.db` 经 `migrations/001.sql`–`034.sql` 迁移至 `PRAGMA user_version = 36`，并在连接期幂等补齐运行期扩展列（如 `watches.inject`）。近期迁移 `migrations/012.sql`–`033.sql` 对应的表与列变更如下：
+`history::connect` 将 `history.db` 经 `migrations/001.sql`–`035.sql` 迁移至 `PRAGMA user_version = 37`，并在连接期幂等补齐运行期扩展列（如 `watches.inject`）。近期迁移 `migrations/012.sql`–`033.sql` 对应的表与列变更如下：
 
 | 版本 | 迁移文件 | 变更 |
 | --- | --- | --- |
@@ -325,6 +325,7 @@ G2 变更对比与冲突预览（`crates/praxis-daemon/src/undo.rs`，服务于 
 | 34 | `032.sql` | `delivery_*` 表新增 `target_version` 列，校验跨机目标版本一致性 |
 | 35 | `033.sql` | `delivery_grants` / `delivery_targets` / `delivery_outbox` 新增 `scopes`、`parent_grant`、`op` 与 `parent_id`，支持跨机引导、停止、审阅与子授权级联撤销 |
 | 36 | `034.sql` | 搜索迁移通过 Rust 回填历史 `execution_started` 的工具名和命令，不索引标准输出 |
+| 37 | `035.sql` | `tasks` 记录任务树、创建者、负责人、日期、状态和版本 |
 
 `crates/praxis-daemon/src/forum.rs` 提供跨会话、跨工作区共享的全局论坛存储层：支持 `open` / `resolved` / `archived` 状态流转、置顶、分类与标签过滤、关键词检索、唯一短前缀 ID 解析及楼层引用回复（`parent_reply_id`），作者类型区分 `user`、`agent` 与 `system`。`crates/praxis-daemon/src/history/recap.rs` 提供只读视图 `recap`（目标、Todo、各关键事件最新一条与最近活动时间）与 `compactions`（按 `seq < before` 取最近 `limit` 条 `context_compact`、`compact_failed`、`compact_skipped` 并按正序返回，`limit` 限 `1..=100`）；`crates/praxis-store/src/store/` 与 `crates/praxis-daemon/src/history.rs` 基于 `events_fts`（`unicode61 remove_diacritics 2` + `tokenize_for_fts`）在 `user_message`（`question`）、`turn_finished`（`answer`）、`agent_report`（`report`）、`turn_failed` 与 `execution_finished` 错误前 512 字符（`error`）上做全文检索，支持多词/短语/`-exclude`/行内过滤、BM25 相关性排序（`relevance`）与时间倒序（`recent`）及命中片段高亮，排除 `compact-*`，且不触发对端完成确认。
 

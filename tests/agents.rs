@@ -3929,6 +3929,13 @@ fn substantial_work_prompts_reuse_once_and_records_actual_writes() -> Result<()>
 assert caps['capabilities'][0]['signature'] == 'praxis.memory.get(id)', caps
 ops = {c['name']:c for c in (await praxis.capabilities('schedule.'))['capabilities']}
 assert all(ops[k]['available'] and ops[k]['signature'] for k in ('schedule.list','schedule.runs'))
+assert (await praxis.capabilities('documents.pdf_read'))['capabilities'][0]['signature'].startswith('praxis.documents.pdf_read')
+root = await praxis.tasks.create('Check evidence')
+child = await praxis.tasks.create('Gather data', parent_id=root.id)
+assert (await praxis.tasks.claim(child.id)).assignee == praxis.self.id
+assert (await praxis.tasks.list(assignee='self'))[0].id == child.id
+await praxis.tasks.update(child.id, status='done', notes='checked')
+await praxis.tasks.update(root.id, status='done')
 assert not (await praxis.schedule.list())
 await praxis.todo.set([dict(text=t, status='done') for t in ('inspect','fix','verify')])
 print('ready to finish')"#,

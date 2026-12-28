@@ -51,7 +51,7 @@ Daemon 同时核对渠道身份、操作权限和项目信任。请求的工作�
 
 带 `origin` 的请求只能使用 Daemon 启动时的配置：传入 `config`、`base_url`、`env` 或 `state_dir_cli` 一律返回 `denied`，否则只读来源就能让 Daemon 加载任意配置并执行其中的 `!cmd` 或 `[execution].shell`。需要加载配置的查询（`models/list`、`config/show`、`skills/list`、`skills/read`、`mcp/list`、`doctor/run`、`agents/profiles`）带 `origin` 时必须传入已放行的 `workspace`（省略返回 `invalid`，未放行返回 `denied`）。拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`，`workspace/complete` 对不存在或越出工作区的目录都返回空列表，`artifacts/get` 与 `artifacts/read` 在远程遇到跨会话 ID 歧义时只返回 `invalid` 而不泄漏候选会话 ID。
 
-下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/stop`、`daemon/logs`、`workspace/trustDefault`、`workspace/trust`（带 `set` 变更信任状态时）、`workspace/fileWrite`、`workspace/gitAction`、`session/markRead`、`session/askUser`、`schedule/runs`、`session/export`、`session/importPreview`、`session/import`、`jobs/start`、`terminal/*`（`create`、`list`、`write`、`resize`、`close`、`subscribe`）、`decision/answer` 的 `remember = true`，以及 `workspace/complete` 中传入绝对路径；此外 `Principal::Bridge` 在 RPC 入口直接拒绝全部 `bot/*`、`agent/*`、`relay/manage` 与宿主内部协作方法。`schedule/{add,list,remove}`、`jobs/{list,get,read,stop}`、`artifacts/{list,get,read}`、`session/webSearches` 与 `ui/panels` 同时拒绝远程 `origin` 传入 `caller`。`daemon/status` 带 `origin` 时返回的会话、计数与用量只覆盖该来源已放行的项目。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件（含 `group/send` 投递）、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
+下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/stop`、`daemon/logs`、`workspace/trustDefault`、`workspace/trust`（带 `set` 变更信任状态时）、`workspace/fileWrite`、`workspace/gitAction`、`session/markRead`、`session/askUser`、`memory/settings`、`memory/setSettings`、`session/export`、`session/importPreview`、`session/import`、`jobs/start`、`terminal/*`（`create`、`list`、`write`、`resize`、`close`、`subscribe`）、`decision/answer` 的 `remember = true`，以及 `workspace/complete` 中传入绝对路径；此外 `Principal::Bridge` 在 RPC 入口直接拒绝`bot/delivery`、`agent/*`、`relay/manage` 与宿主内部协作方法。`schedule/{add,update,list,runs,remove}`、`jobs/{list,get,read,stop}`、`artifacts/{list,get,read}`、`session/webSearches` 与 `ui/panels` 同时拒绝远程 `origin` 传入 `caller`。`daemon/status` 带 `origin` 时返回的会话、计数与用量只覆盖该来源已放行的项目。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件（含 `group/send` 投递）、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
 
 ## 从渠道选择 Bot
 
@@ -59,7 +59,9 @@ Daemon 同时核对渠道身份、操作权限和项目信任。请求的工作�
 
 工作区 Bot 沿用项目的信任设置。`/workspace` 选择目录后，`/bots` 同时列出全局 Bot 和路径完全匹配的工作区 Bot。绑定或归档工作区 Bot 后仍可在该目录用 `/new` 新建普通 Chat。
 
-同一主机的全局 Bot 共用 [bots/shared 工作目录](../bots.md)。目录继承主机默认信任，也可单项设置。它不作为普通工作区显示。绑定全局 Bot 后，先用 `/workspace` 回到项目再执行 `/new`。`bot/create` 与 `bot/update` 均不接受 `origin`，Bridge 不代用户创建 Bot 或配置长期职责。
+同一主机的全局 Bot 共用 [bots/shared 工作目录](../bots.md)。目录继承主机默认信任，也可单项设置。它不作为普通工作区显示。绑定全局 Bot 后，先用 `/workspace` 回到项目再执行 `/new`。Bridge 可用 `bot/templates` 读取模板。`bot/create` 与 `bot/update` 校验 `control` 和目标目录。`schedule/runs` 要求传入已授权的会话 ID。
+
+`tasks/list` 查看本机共享任务，`tasks/change` 接受创建、分配、认领和进度更新。Bridge 的「我」指机主。向其他会话派发工作单独调用 `inbox/queue`。记忆查询和会话提取预览需要 `read`，保存、修改和删除需要 `control`。项目记忆沿用目录信任。共享任务与全局记忆对这台主机上获准读取的渠道可见。
 
 ## Daemon 侧支撑能力
 

@@ -133,7 +133,7 @@
 
 ## 允许飞书或 Telegram 访问
 
-先按 [Bridge 信任模型](design/bridge.md#信任模型) 配置 `[[remote]]` 用户与权限。列出 Bot 需要 `read`，向 Bot 发送任务还需要 `message`。飞书与 Telegram 渠道不能调用 `bot/create` 或 `bot/update` 创建或修改 Bot。
+先按 [Bridge 信任模型](design/bridge.md#信任模型) 配置 `[[remote]]` 用户与权限。列出 Bot 需要 `read`，向 Bot 发送任务还需要 `message`。飞书与 Telegram 在 `/bots` 中可打开模板库、创建 Bot、编辑职责、设置任务与计划。修改需要 `control` 和目录授权。分配共享任务后可单独派发执行。
 
 工作区 Bot 沿用所属项目的信任设置：在聊天中先发送 `/workspace` 选择项目，再发送 `/bots`（同时列出已授权的全局 Bot）。绑定工作区 Bot 时，`/new` 会在同一目录创建普通 Chat；撤销项目信任会同时撤销该项目下普通 Chat 与工作区 Bot 的远程访问。
 

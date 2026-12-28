@@ -10,13 +10,13 @@
 
 库的源码 [`src/python/praxis/__init__.py`](../../src/python/praxis/__init__.py) 随二进制内嵌（`include_str!`）。Python 解释器启动时，宿主计算源码 SHA-256 并写入 `<state_dir>/<hash>/praxis/__init__.py`，将 `<hash>` 目录放入 `PRAXIS_PYTHON`，启动脚本把该目录插到 `sys.path` 最前面，导入 `praxis` 并放进全局命名空间。模型不需要 `import` 就能使用，也不依赖 `pip`。
 
-库只使用标准库。库文件与宿主由同一个二进制写出，Daemon 换了二进制会重启解释器，所以两侧的协议总是同一版本，不做版本协商。
+宿主调用只使用标准库。文件处理模块按需导入第三方库。库文件与宿主由同一个二进制写出，Daemon 换了二进制会重启解释器，所以两侧的协议总是同一版本，不做版本协商。
 
 Bash 解释器里通过 `praxis host agent spawn` 与 `wait` 组合调用子会话，Python 侧提供封装两步的 `praxis.delegate`，两者底层共用同一套宿主请求。
 
 ## 调用约定
 
-全部函数都是 `async def`。解释器已经支持顶层 `await`，模型直接写 `await praxis.delegate(...)`，并发时写 `asyncio.gather(...)`，限时用 `asyncio.timeout(...)`。库不提供同步版本：同步版本要么另开事件循环，要么占一个线程，维护两套接口的收益不足以抵消。
+宿主操作都是 `async def`。解释器已经支持顶层 `await`，模型直接写 `await praxis.delegate(...)`，并发时写 `asyncio.gather(...)`，限时用 `asyncio.timeout(...)`。库不提供同步版本：同步版本要么另开事件循环，要么占一个线程，维护两套接口的收益不足以抵消。
 
 宿主连接只在一次执行（一个代码块）期间有效：执行开始时写入 `PRAXIS_HOST`（形如 `fd:99`，解释器继承的宿主通道）和 `PRAXIS_CALL_TOKEN`，执行结束时清除，之后宿主不再处理这个凭据的请求。库在每次调用时读取这两个环境变量，不在导入时缓存。由此带来两条使用规则：
 
@@ -24,7 +24,17 @@ Bash 解释器里通过 `praxis host agent spawn` 与 `wait` 组合调用子会�
 
 等待必须在同一个代码块里完成。代码块结束时还没完成的协程和异步迭代器不会继续运行；下一个代码块里继续使用它们会抛出 `PraxisError`。需要跨代码块继续观测时，重新调用 `wait()` 或 `events(after=...)`。
 
-在常规执行之外调用库函数，抛出 `PraxisError("praxis 只能在执行中的程序里使用")`。
+在常规执行之外调用宿主函数，抛出 `PraxisError("praxis 只能在执行中的程序里使用")`。
+
+## 共享任务与文件处理
+
+`await praxis.tasks.list(assignee="self")` 返回分给当前会话的任务。Bot 和 Chat 可创建、认领、分配、更新任务。会话分叉不会复制任务。操作示例见[内置 Python 技能](../../src/skills/builtin/praxis-python/SKILL.md)。
+
+`praxis.documents` 在当前 Python 进程同步工作。用 `praxis.documents.dependencies()` 查看依赖。长期使用可在启动 Daemon 的 Python 环境安装 `pypdfium2`、`Pillow`、`python-docx`、`openpyxl`、`python-pptx`、`markdown-it-py` 和 `reportlab`。临时使用可调用 `praxis.documents.setup()`，它用 `uv` 把缺少的库安装到本次解释器的临时目录，需要可用的包缓存或网络。不会自动修改系统 Python。
+
+PDF 支持文本层抽取、字面查找、页面渲染和生成。扫描页需另行识别。生成时可传 `font` 指向覆盖所需字符的 TTF 字体。Markdown 转 PDF 处理标题、段落、列表、表格和代码，不加载外部图片。Office 接口处理 DOCX、XLSX、PPTX。读取公式默认返回公式字符串，`data_only=True` 读取已缓存的值。文档写入默认拒绝覆盖，显式传 `overwrite=True` 后才替换目标。
+
+普通 Markdown 用 `markdown_html`，解释页用 `answer_html`。后者通过 Node.js 运行[随程序提供的渲染器](../../third_party/answer-me-with-html/README.md)，支持 `sheet`、`doc` 两种布局，生成可离线打开的单文件。
 
 ## API
 

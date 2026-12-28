@@ -4,19 +4,24 @@ import { useSuspendNativeBrowser } from "../stores/app";
 import { HankoMark } from "./HankoMark";
 import { PairDevices } from "./PairDevices";
 
+const Tasks = lazy(() => import("../features/tasks/Tasks"));
 const Decisions = lazy(() => import("../features/decisions/DecisionPanel").then(m => ({ default: m.DecisionPanel })));
 
 function Inbox({ close }: { close(): void }) {
+  const [tasks,setTasks] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   useSuspendNativeBrowser(true);
   useEffect(() => { dialog.current?.showModal(); }, []);
   return <dialog ref={dialog} onCancel={close} aria-label="统一待办"
-    className="m-auto max-h-[85dvh] w-[min(94vw,40rem)] overflow-auto rounded-xl bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xl backdrop:bg-black/35">
+    className="m-auto max-h-[85dvh] w-[min(96vw,76rem)] overflow-auto rounded-xl bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xl backdrop:bg-black/35">
     <header className="sticky top-0 z-10 flex items-center justify-between bg-[var(--bg-surface)] border-b border-[var(--border-subtle)] px-4 py-2">
-      <h2 className="font-semibold">统一待办</h2>
+      <div className="flex gap-3 font-semibold text-sm">
+        <button className="py-2 aria-pressed:text-[var(--signal)]" aria-pressed={!tasks} onClick={()=>setTasks(false)}>待处理</button>
+        <button className="py-2 aria-pressed:text-[var(--signal)]" aria-pressed={tasks} onClick={()=>setTasks(true)}>共享任务</button>
+      </div>
       <button className="p-2" aria-label="关闭待办" onClick={close}><X size={16}/></button>
     </header>
-    <Suspense fallback="正在加载…"><Decisions onNavigate={close} /></Suspense>
+    <Suspense fallback="正在加载…">{tasks?<Tasks/>:<Decisions onNavigate={close} />}</Suspense>
   </dialog>;
 }
 

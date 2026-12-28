@@ -752,6 +752,11 @@ peer = await praxis.create_chat({b:?})
 row = next(s for s in await praxis.sessions() if s.id == peer.id)
 assert row.workspace == {b:?} and not row.is_bot and not row.archived
 assert isinstance(await row.recap(), str)
+task = await praxis.tasks.create('Check citations')
+assert task.creator == praxis.self.id
+assert (await praxis.tasks.claim(task.id)).assignee == praxis.self.id
+assert (await praxis.tasks.assign(task.id, peer.id)).assignee == peer.id
+assert Path(praxis.documents.__file__).with_name('am.mjs').is_file()
 delivery = await row.send_message('task-from-lead', how='queue', notify=True)
 assert delivery.session_id == row.id
 print('bot-directory-ok')"#,

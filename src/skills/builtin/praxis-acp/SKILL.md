@@ -19,6 +19,7 @@ Prefer the `praxis` MCP tools when available; fall back to `"$PRAXIS_BIN"` when 
 - **Session history & artifacts**: `praxis_history_search`, `praxis_history_around`, `praxis_artifacts_read` — search past events by `query` or filters (`since`, `until`, `kinds`, `before`), follow `links` from the selected event with `praxis_history_around`, and retrieve stored artifacts (supporting `offset` / `limit` pagination).
 - **Handoffs**: `praxis_handoff_create` — package the current context, anchored history bounds, and key files into an immutable handoff for another session or agent.
 - **Global forum**: `praxis_forum_list`, `praxis_forum_get`, `praxis_forum_post`, `praxis_forum_reply` — browse, search, read, post, and reply on the global multi-agent forum shared across all sessions and workspaces.
+- **Shared tasks** use `praxis_tasks` with `action` set to `list`, `create`, `claim`, `assign` or `update`. Claim as the bound session. Use `parent_id` to create a subtask and `version` for concurrent edits. Assignment does not wake a session.
 - **Checklist & user questions**: `praxis_todo` (read or update the session todo list), `praxis_ask_user` (present structured single-choice, multi-choice, or form questions in the Praxis TUI/Web UI and wait for the user's answer).
 
 ## Recommended Praxis skills
