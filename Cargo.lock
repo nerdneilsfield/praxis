@@ -3955,7 +3955,7 @@ dependencies = [
 
 [[package]]
 name = "praxis"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "agent-client-protocol",
  "axum",
@@ -3985,7 +3985,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-acp-backend"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "agent-client-protocol",
  "libc",
@@ -4000,7 +4000,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-client"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "jsonrpsee",
  "praxis-protocol",
@@ -4012,7 +4012,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-config"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",
@@ -4043,7 +4043,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-context"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "praxis-protocol",
  "serde_json",
@@ -4051,7 +4051,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-core"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "praxis-context",
  "serde",
@@ -4060,7 +4060,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-daemon"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "agent-client-protocol",
  "arboard",
@@ -4120,7 +4120,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-execution"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "clap",
  "landlock",
@@ -4141,7 +4141,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-logging"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "humantime",
@@ -4155,7 +4155,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-policy"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "praxis-protocol",
  "schemars 1.2.3",
@@ -4166,7 +4166,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-protocol"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "clap",
  "jsonrpsee-types",
@@ -4177,7 +4177,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-provider"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "backon",
  "chrono",
@@ -4222,7 +4222,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-runtime"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "libc",
  "praxis-config",
@@ -4235,7 +4235,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-schedule"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "croner",
@@ -4246,7 +4246,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-store"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "praxis-config",
@@ -4263,7 +4263,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tools"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "encoding_rs",
  "htmd",
@@ -4284,7 +4284,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-tui"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -4328,7 +4328,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-web"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -4354,7 +4354,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-workspace"
-version = "0.7.7"
+version = "0.8.0"
 dependencies = [
  "libc",
  "serde_json",
