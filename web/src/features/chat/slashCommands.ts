@@ -452,7 +452,7 @@ export async function executeSlashOrBang(
       return true;
     case "/prompts":
       if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("praxis:open-prompts"));
+        window.dispatchEvent(new CustomEvent("praxis:open-prompts", { detail: { sessionId: ctx.sessionId } }));
       }
       return true;
     case "/advisor":

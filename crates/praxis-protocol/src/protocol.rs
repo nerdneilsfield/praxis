@@ -964,6 +964,22 @@ pub struct BtwTurn {
     pub answer: String,
 }
 
+/// Rewrite supplied text in a single tool-free request, independent of the session context.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionRewriteParams {
+    pub session_id: String,
+    pub model: String,
+    pub instructions: String,
+    pub text: String,
+    pub request_id: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
 /// Parameters for `session/btw`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionBtwParams {

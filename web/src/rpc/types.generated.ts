@@ -1570,6 +1570,22 @@ export interface SessionBtwResult {
   text: string;
 }
 /**
+ * Rewrite supplied text in a single tool-free request, independent of the session context.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SessionRewriteParams".
+ */
+export interface SessionRewriteParams {
+  session_id: string;
+  model: string;
+  instructions: string;
+  text: string;
+  request_id: string;
+  workspace?: string | null;
+  config?: string | null;
+  origin?: Origin | null;
+}
+/**
  * Parameters for `session/btwCancel`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -5042,6 +5058,7 @@ export interface RpcMethodMap {
   "session/enqueue": { params: SessionEnqueueParams; result: EmptyResult };
   "session/arm_auto": { params: SessionIdParams; result: EmptyResult };
   "session/btw": { params: SessionBtwParams; result: SessionBtwResult };
+  "session/rewrite": { params: SessionRewriteParams; result: SessionBtwResult };
   "session/btwCancel": { params: SessionBtwCancelParams; result: EmptyResult };
   "sessions/list": { params: SessionsListParams; result: SessionsListResult };
   "session/diff": { params: SessionDiffParams; result: unknown };

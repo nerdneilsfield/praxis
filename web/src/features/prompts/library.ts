@@ -1,7 +1,44 @@
+import { enhancerTemplate } from "./enhancer";
 import type { PromptAppRecipe } from "./PromptAppsModal";
 
 type Recipe = [category: string, name: string, template: string];
 const catalog: Recipe[] = [
+  ["提示词设计", "提示词优化器", enhancerTemplate],
+  [
+    "提示词设计",
+    "从好样例提炼模板",
+    "阅读 {{输入和理想输出样例}}，为 {{同类任务}} 写一份可复用提示词。提取跨样例都成立的选择规则、格式和限制。将每次变化的值写成双花括号变量，样例里的专名和数字不得成为默认值。挑两个差异大的短例说明边界。只输出模板正文。",
+  ],
+  [
+    "提示词设计",
+    "用失败案例修订提示词",
+    "对照原提示词、失败案例和期望结果，找出导致偏差的最小歧义。只改相关指令，保留原有变量和已满足的约束。交付完整修订版，再给一条旧例回归检查和一个能暴露过度修正的新例。不要声称已运行这些检查。\n原提示词\n{{原始提示词}}\n实际输出\n{{失败案例}}\n期望输出\n{{期望结果}}",
+  ],
+  [
+    "提示词设计",
+    "提示词验收用例",
+    "为下面的提示词设计一组互不重复的测试输入，覆盖常规、缺字段、约束冲突和容易误解的边界。逐项列出可从输出直接核对的通过条件、不可接受的结果和验证依据。留一个未出现在示例里的输入作盲测。\n{{原始提示词}}\n必须满足\n{{验收标准}}",
+  ],
+  [
+    "提示词设计",
+    "两版提示词盲评",
+    "用 {{验收标准}} 逐项比较同一批输入的两组匿名输出。先列确凿错误与证据，再按样例给出胜负或平局。交换两组顺序复核争议项，标出仍缺证据的判断。最后只建议一处最值得验证的修改。\n{{输入与两组输出样例}}",
+  ],
+  [
+    "提示词设计",
+    "结构化提取指令",
+    "为 {{使用场景}} 写一份提取信息的提示词。按 {{字段和类型列表}} 定义输出对象、缺失值和多值规则。每条记录保留原文证据，不从示例补造数值。提供一个完整和一个缺字段的输入输出样例，输出必须可由 JSON 解析器读取。\n参考材料\n{{原文}}",
+  ],
+  [
+    "Bot 协作",
+    "编写 Bot 长期职责",
+    "将 {{职责描述}} 写成能反复使用的 Bot 指令。明确触发条件、数据来源、执行步骤、交付对象与结束条件。把 {{权限和限制}} 写成具体可判断的边界。遇到重复任务时说明如何识别已有结果，缺少关键数据时说明要记录什么。只输出长期指令。",
+  ],
+  [
+    "Bot 协作",
+    "交接与复核",
+    "根据 {{任务材料}} 给接手的 Bot 写交接说明。列出已经核实的事实和位置、已尝试且失败的做法、剩余工作与验收标准。另给复核方一项能推翻结论的独立检查。将可能过期的状态标注时间。",
+  ],
   [
     "汇报与沟通",
     "工作日报",
@@ -169,7 +206,10 @@ export const library: PromptAppRecipe[] = catalog.map(([category, name, template
   category,
   name,
   template,
-  description: template.replaceAll(/[{}]/g, ""),
+  description:
+    template === enhancerTemplate
+      ? "把原始提示词改成可验证的任务说明，附上 Writing rules。"
+      : template.replaceAll(/[{}]/g, ""),
   fields: inferFields(template),
 }));
 export function templateParts(template: string) {
@@ -192,7 +232,7 @@ export function inferFields(template: string) {
     key,
     label: key,
     required: true,
-    type: /材料|列表|原文|描述|条件|标准|需求|口径|证据/.test(key)
+    type: /材料|列表|原文|描述|条件|标准|需求|口径|证据|提示词|样例|案例|期望结果|限制/.test(key)
       ? ("textarea" as const)
       : ("text" as const),
   }));

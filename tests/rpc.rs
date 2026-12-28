@@ -916,6 +916,92 @@ print('workspace-bot-ok')"#
 }
 
 #[tokio::test]
+async fn rpc_rewrite_uses_only_the_requested_model_and_text() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    fs::write(
+        root.path.join("models.json"),
+        json!({"providers":{"local-edit":{
+            "baseUrl":gateway.base_url(),"api":"openai-responses","models":[{"id":"editor"}]
+        }}})
+        .to_string(),
+    )?;
+    let (workspace, state, config, _guard) = setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "rewrite-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let _: WorkspaceTrustResult = client
+        .request("workspace/trust", json!({"workspace":workspace,"set":true}))
+        .await?;
+    let created: SessionCreateResult = client
+        .request(
+            "session/create",
+            json!({
+                "workspace": workspace,
+                "config": config,
+                "model": "rpc-test",
+                "base_url": gateway.base_url()
+            }),
+        )
+        .await?;
+    let session_id = created.session_id;
+    let show = || client.request::<_, Value>("session/show", json!({"session_id":session_id}));
+    let before = show().await?;
+    assert_eq!(before["model"], "rpc-test");
+    let params = json!({
+        "session_id": session_id,
+        "workspace": workspace,
+        "config": config,
+        "model": "local-edit/editor",
+        "instructions": "Rewrite only.",
+        "text": "Original draft.",
+        "request_id": "edit-1"
+    });
+    let ask = client.request::<_, SessionBtwResult>("session/rewrite", params.clone());
+    let serve = async {
+        let request = gateway.next_request().await?;
+        gateway.respond(final_answer("Rewritten draft."))?;
+        Result::Ok(request)
+    };
+    let (result, request) = tokio::join!(ask, serve);
+    assert_eq!(result?.text, "Rewritten draft.");
+    let request = request?;
+    assert_eq!(request["model"], "editor");
+    assert_eq!(request["instructions"], "Rewrite only.");
+    assert_eq!(
+        request["input"],
+        json!([{"role":"user","content":"Original draft."}])
+    );
+    assert!(request["tools"].is_null() || request["tools"] == json!([]));
+    assert_eq!(show().await?["model"], before["model"]);
+    let history: SessionHistoryResult = client
+        .request(
+            "session/history",
+            json!({"session_id":session_id,"after":0}),
+        )
+        .await?;
+    assert!(
+        history
+            .events
+            .iter()
+            .any(|e| e.kind == "model_usage" && e.payload["purpose"] == "rewrite")
+    );
+    assert!(!serde_json::to_string(&history.events)?.contains("draft."));
+    let mut missing = params;
+    missing["model"] = json!("local-edit/removed");
+    let error = client
+        .request::<_, SessionBtwResult>("session/rewrite", missing)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("unknown model"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn rpc_btw_answers_during_a_turn_without_touching_history() -> Result<()> {
     let root = TempDir::new()?;
     let mut gateway = StubGateway::start()?;

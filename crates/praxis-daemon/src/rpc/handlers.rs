@@ -41,8 +41,8 @@ use super::{
         SessionImportPreviewResult, SessionImportResult, SessionNameParams, SessionNameResult,
         SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
         SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
-        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
-        SessionUnwatchParams, SessionUploadStatusParams, SessionUploadStatusResult,
+        SessionResolveResult, SessionRevertResult, SessionRewriteParams, SessionRunState,
+        SessionSummary, SessionUnwatchParams, SessionUploadStatusParams, SessionUploadStatusResult,
         SessionUploadWriteParams, SessionUploadWriteResult, SessionWatchInfo, SessionWatchParams,
         SessionWatchResult, SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
         SessionWebSearchesResult, SessionWorktreeRemoveParams, SessionsListParams,
@@ -1328,6 +1328,44 @@ pub(super) struct PreparedBtw {
     pub(super) _guard: daemon::BtwCancelGuard,
 }
 
+fn open_side_request(
+    svc: &Service,
+    ids: &SessionIdParams,
+) -> std::result::Result<Session, ErrorObjectOwned> {
+    let (config, mut view) = open_read_only_with_config(svc, ids)?;
+    authorize_session(
+        svc,
+        ids.origin.as_ref(),
+        Permission::Message,
+        &ids.session_id,
+        ids.workspace.as_deref(),
+    )?;
+    ensure_session_trust_not_revoked(&config, &view, &ids.session_id)?;
+    daemon::observe_reader(svc, &mut view)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(view)
+}
+
+pub(super) fn session_rewrite(
+    svc: &Service,
+    params: SessionRewriteParams,
+) -> std::result::Result<SessionBtwResult, ErrorObjectOwned> {
+    let ids = SessionIdParams {
+        session_id: params.session_id,
+        workspace: params.workspace,
+        config: params.config,
+        origin: params.origin,
+    };
+    let mut view = open_side_request(svc, &ids)?;
+    let (cancel, _guard) =
+        daemon::register_btw_cancel(svc, &ids.session_id, Some(params.request_id));
+    view.set_cancellation(cancel);
+    let text = view
+        .rewrite(&params.model, &params.instructions, &params.text)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(SessionBtwResult { text })
+}
+
 pub(super) fn prepare_btw(
     svc: &Service,
     session_id: &str,
@@ -1342,15 +1380,7 @@ pub(super) fn prepare_btw(
         config: config.map(str::to_owned),
         origin: origin.cloned(),
     };
-    let (config, mut view) = open_read_only_with_config(svc, &ids)?;
-    authorize_session(
-        svc,
-        ids.origin.as_ref(),
-        Permission::Message,
-        &ids.session_id,
-        ids.workspace.as_deref(),
-    )?;
-    ensure_session_trust_not_revoked(&config, &view, &ids.session_id)?;
+    let mut view = open_side_request(svc, &ids)?;
     if history::session_backend(&svc.state, &ids.session_id)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
         .0
@@ -1361,8 +1391,6 @@ pub(super) fn prepare_btw(
             "ACP sessions do not support /btw side questions",
         ));
     }
-    daemon::observe_reader(svc, &mut view)
-        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let (cancel, _guard) = daemon::register_btw_cancel(svc, &ids.session_id, request_id);
     view.set_cancellation(cancel.clone());
     let mut model = view

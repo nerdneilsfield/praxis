@@ -762,6 +762,7 @@ export const App: React.FC = () => {
   const hasGlobalBrowserSuspend = useAppStore((s) => s.nativeBrowserSuspendCount > 0);
   const [promptTarget,setPromptTarget]=useState<string|null>(null);
   const [promptAppsOpen, setPromptAppsOpen] = useState(false);
+  const [enhanceDraft, setEnhanceDraft] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const shortcutsOpenRef = useRef(shortcutsOpen);
   shortcutsOpenRef.current = shortcutsOpen;
@@ -1990,7 +1991,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onOpenPrompts = (event:Event) => {
       const state=conn.store.getState();
-      setPromptTarget((event as CustomEvent<{sessionId?:string}>).detail?.sessionId ?? (state.botRoute === undefined ? state.activeSessionId : state.botRoute));
+      const detail = (event as CustomEvent<{ sessionId?: string; enhance?: boolean }>).detail;
+      setPromptTarget(detail?.sessionId ?? (state.botRoute === undefined ? state.activeSessionId : state.botRoute));
+      setEnhanceDraft(!!detail?.enhance);
       setPromptAppsOpen(true);
     };
     const onOpenArena = () => setArenaOpen(true);
@@ -2606,6 +2609,9 @@ export const App: React.FC = () => {
         <Suspense fallback={null}>
           <PromptAppsModal
             open={promptAppsOpen}
+            sessionId={promptTarget}
+            workspace={promptWorkspace}
+            enhanceDraft={enhanceDraft}
             onClose={() => setPromptAppsOpen(false)}
             availableSkills={availablePromptSkills}
             onRun={(promptText, opts) => void handleRunPromptApp(promptText, opts)}
@@ -2679,7 +2685,7 @@ export const App: React.FC = () => {
         connectionState={connectionState} connColor={connColor} pinnedAppsCount={pinnedApps.length}
         onCommand={() => setActiveModal("palette")} onPair={() => setPairOpen(true)}
         onTerminal={() => void createStandaloneTerminal()}
-        onOpenPrompts={()=>{setPromptTarget(activeSessionId);setPromptAppsOpen(true)}} onOpenArena={() => setArenaOpen(true)}
+        onOpenPrompts={() => window.dispatchEvent(new CustomEvent("praxis:open-prompts"))} onOpenArena={() => setArenaOpen(true)}
         onOpenPinnedApps={() => setPinnedAppsOpen(true)} onOpenAutomations={() => setAutomationsOpen(true)}
         onOpenAuth={() => openStatusTab("auth")}
         onOpenStatus={() => setActiveModal("status")}

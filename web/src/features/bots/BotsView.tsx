@@ -1,3 +1,5 @@
+import { BotActions, BotTabs, botHref } from "./BotTabs";
+import { TabMenu, type MenuAnchor } from "../../components/TabInteractions";
 import { BotDelivery } from "./BotDelivery";
 import { BotTasks } from "./BotTasks";
 import { BotHistory } from "./BotHistory";
@@ -58,16 +60,16 @@ interface BotEditor {
   workspace?: string;
 }
 
-function botHref(sessionId: string) {
-  return `#/bots/${encodeURIComponent(sessionId)}`;
-}
-
 export function BotsView({ mobile, bots, chats, onJump, active, workspace, children }: BotsViewProps) {
   const queryClient = useQueryClient();
   const [panel, setPanel] = useState<
     "permissions" | "history" | "tasks" | "schedules" | "receive" | "deliver" | null
   >(null);
   const [query, setQuery] = useState("");
+  const tags = useAppStore((s) => s.sessionTags);
+  const setTags = useAppStore((s) => s.setSessionTagsFor);
+  const [tagEditor, setTagEditor] = useState<SessionSummary>();
+  const [botMenu, setBotMenu] = useState<MenuAnchor & { bot: SessionSummary }>();
   const [attentionOnly, setAttentionOnly] = useState(false);
   const remoteHost = useAppStore((s) => s.remoteHost);
   const pins = useAppStore((s) => s.pinnedSessions);
@@ -136,10 +138,14 @@ export function BotsView({ mobile, bots, chats, onJump, active, workspace, child
         Number(b.waiting) - Number(a.waiting),
     );
   const attention = available.filter(needsAttention);
-  const matches = (bot: SessionSummary) =>
-    [botName(bot), bot.bot_instructions, bot.session_id].some((v) =>
-      v?.toLowerCase().includes(query.toLowerCase().trim()),
+  const search = query.trim().toLowerCase();
+  const matches = (bot: SessionSummary) => {
+    const labels = tags[bot.session_id] ?? [];
+    if (search.startsWith("#")) return labels.some((tag) => tag.toLowerCase().includes(search.slice(1)));
+    return [botName(bot), bot.bot_instructions, bot.session_id, ...labels].some((v) =>
+      v?.toLowerCase().includes(search),
     );
+  };
   const listed = (attentionOnly ? attention : available).filter(matches);
   const archived = visibleBots.filter((bot) => bot.archived_at).filter(matches);
 
@@ -251,6 +257,10 @@ export function BotsView({ mobile, bots, chats, onJump, active, workspace, child
     });
   }
 
+  function duplicateBot(bot: SessionSummary) {
+    createBot({ name: `${botName(bot)} 副本`, instructions: bot.bot_instructions ?? "" }, bot);
+  }
+
   function editBot(bot: SessionSummary) {
     save.reset();
     setEditor({
@@ -290,40 +300,68 @@ export function BotsView({ mobile, bots, chats, onJump, active, workspace, child
     const selected = active?.session_id === bot.session_id;
 
     return (
-      <a
+      <div
         key={bot.session_id}
-        href={botHref(bot.session_id)}
-        aria-current={selected ? "page" : undefined}
-        className="flex min-w-0 items-start gap-2.5 rounded-lg px-2.5 py-2.5 transition-colors hover:bg-black/5 dark:hover:bg-white/5"
-        style={{
-          backgroundColor: selected ? "color-mix(in srgb, var(--signal) 12%, transparent)" : undefined,
-          color: selected ? "var(--signal)" : "inherit",
+        className="group flex min-w-0 items-center"
+        onContextMenu={(e) => {
+          if (bot.archived_at) return;
+          e.preventDefault();
+          setBotMenu({ bot, x: e.clientX, y: e.clientY, trigger: e.currentTarget.querySelector("a")! });
         }}
       >
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--signal-soft)] text-sm font-semibold text-[var(--signal)]">
-          {Array.from(botName(bot))[0]}
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-sm font-medium">
-            <span className="truncate">{botName(bot)}</span>
-            {pins.includes(bot.session_id) && <Pin size={12} aria-label="已置顶" />}
-            {bot.unread_count > 0 && (
-              <span className="ml-auto rounded-full bg-[var(--signal-soft)] px-1.5 text-xs text-[var(--signal)]">
-                {bot.unread_count} 未读
-              </span>
+        <a
+          href={botHref(bot.session_id)}
+          aria-current={selected ? "page" : undefined}
+          className="flex min-w-0 flex-1 items-start gap-2.5 rounded-lg px-2.5 py-2.5 transition-colors hover:bg-black/5 dark:hover:bg-white/5"
+          style={{
+            backgroundColor: selected ? "color-mix(in srgb, var(--signal) 12%, transparent)" : undefined,
+            color: selected ? "var(--signal)" : "inherit",
+          }}
+        >
+          <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-[var(--signal-soft)] text-sm font-semibold text-[var(--signal)]">
+            {Array.from(botName(bot))[0]}
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 text-sm font-medium">
+              <span className="truncate">{botName(bot)}</span>
+              {pins.includes(bot.session_id) && <Pin size={12} aria-label="已置顶" />}
+              {bot.unread_count > 0 && (
+                <span className="ml-auto rounded-full bg-[var(--signal-soft)] px-1.5 text-xs text-[var(--signal)]">
+                  {bot.unread_count} 未读
+                </span>
+              )}
+            </div>
+            <span
+              className={`text-xs ${bot.waiting ? "text-[var(--warn)]" : bot.failed || bot.blocked ? "text-[var(--danger)]" : bot.state === "running" ? "text-[var(--signal)]" : "text-[var(--text-muted)]"}`}
+            >
+              {status(bot)}
+              {bot.pending > 0 && ` · ${bot.pending} 排队`}
+            </span>
+            <div className="mt-0.5 truncate text-xs leading-5" style={{ color: "var(--text-muted)" }}>
+              {bot.bot_instructions?.trim() || "暂无长期指令"}
+            </div>
+            {tags[bot.session_id]?.length > 0 && (
+              <div className="mt-1 truncate text-xs text-[var(--signal)]">
+                {tags[bot.session_id].map((t) => `#${t}`).join(" ")}
+              </div>
             )}
           </div>
-          <span
-            className={`text-xs ${bot.waiting ? "text-[var(--warn)]" : bot.failed || bot.blocked ? "text-[var(--danger)]" : bot.state === "running" ? "text-[var(--signal)]" : "text-[var(--text-muted)]"}`}
+        </a>
+        {!bot.archived_at && (
+          <button
+            type="button"
+            aria-label={`管理 ${botName(bot)}`}
+            aria-haspopup="menu"
+            className="shrink-0 rounded-md p-2 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              setBotMenu({ bot, x: rect.left, y: rect.bottom, trigger: e.currentTarget });
+            }}
           >
-            {status(bot)}
-            {bot.pending > 0 && ` · ${bot.pending} 排队`}
-          </span>
-          <div className="mt-0.5 truncate text-xs leading-5" style={{ color: "var(--text-muted)" }}>
-            {bot.bot_instructions?.trim() || "暂无长期指令"}
-          </div>
-        </div>
-      </a>
+            <Ellipsis size={15} />
+          </button>
+        )}
+      </div>
     );
   }
 
@@ -403,7 +441,7 @@ export function BotsView({ mobile, bots, chats, onJump, active, workspace, child
             <input
               type="search"
               aria-label="搜索 Bot"
-              placeholder="搜索名称、职责或 ID"
+              placeholder="搜索名称、标签、职责或 ID"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               className="min-w-0 flex-1 py-2 text-base outline-none sm:text-sm"
@@ -462,6 +500,7 @@ export function BotsView({ mobile, bots, chats, onJump, active, workspace, child
 
       {active ? (
         <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <BotTabs bots={bots} active={active} edit={editBot} tag={setTagEditor} duplicate={duplicateBot} />
           <header
             className="bots-toolbar flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b px-2 py-1.5 md:px-4"
             style={{ borderColor: "var(--border-subtle)" }}
@@ -584,17 +623,8 @@ export function BotsView({ mobile, bots, chats, onJump, active, workspace, child
                     </>
                   )}
                 </button>
-                <button
-                  onClick={() =>
-                    createBot(
-                      {
-                        name: `${botName(active)} 副本`,
-                        instructions: active.bot_instructions ?? "",
-                      },
-                      active,
-                    )
-                  }
-                >
+                <button onClick={() => setTagEditor(active)}>编辑分类标签</button>
+                <button onClick={() => duplicateBot(active)}>
                   <Copy size={14} />
                   复制职责
                 </button>
@@ -715,6 +745,62 @@ export function BotsView({ mobile, bots, chats, onJump, active, workspace, child
         )
       )}
 
+      {botMenu && (
+        <TabMenu anchor={botMenu} label={botName(botMenu.bot)} dismiss={() => setBotMenu(undefined)}>
+          <BotActions bot={botMenu.bot} edit={editBot} tag={setTagEditor} duplicate={duplicateBot} />
+        </TabMenu>
+      )}
+      {tagEditor && (
+        <div
+          className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-3"
+          onClick={(e) => {
+            if (e.currentTarget === e.target) setTagEditor(undefined);
+          }}
+        >
+          <form
+            role="dialog"
+            aria-modal="true"
+            aria-label="编辑分类标签"
+            className="grid w-full min-w-0 max-w-sm gap-3 rounded-xl bg-[var(--bg-surface)] p-4 text-sm shadow-lg"
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setTagEditor(undefined);
+            }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              setTags(
+                tagEditor.session_id,
+                String(new FormData(e.currentTarget).get("tags"))
+                  .split(/[,，]/)
+                  .map((t) => t.trim().replace(/^#/, "")),
+              );
+              setTagEditor(undefined);
+            }}
+          >
+            <label htmlFor="bot-tags" className="truncate">
+              {botName(tagEditor)} · 分类标签
+            </label>
+            <input
+              autoFocus
+              id="bot-tags"
+              name="tags"
+              className="min-w-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-2 text-base"
+              defaultValue={tags[tagEditor.session_id]?.join("，")}
+              placeholder="开发，待复核"
+            />
+            <p className="text-xs text-[var(--text-muted)]">
+              多个标签用逗号分隔。留空清除，保存在当前浏览器的主机设置中。
+            </p>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="px-3" onClick={() => setTagEditor(undefined)}>
+                取消
+              </button>
+              <button className="rounded-lg bg-[var(--accent)] px-3 py-2 text-[var(--text-inverse)]">
+                保存标签
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
       {panel === "receive" && <BotDelivery chats={chats} onClose={() => setPanel(null)} />}
       {panel === "deliver" && active?.bot_scope === "global" && !active.archived_at && (
         <BotDelivery bot={active} chats={chats} onClose={() => setPanel(null)} />

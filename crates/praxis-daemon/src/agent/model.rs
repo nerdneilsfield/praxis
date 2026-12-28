@@ -32,6 +32,28 @@ impl Session {
         Ok(model)
     }
 
+    /// Consume the read-only view so the selected model cannot leak into a turn.
+    pub(crate) fn rewrite(mut self, model: &str, instructions: &str, text: &str) -> Result<String> {
+        use serde_json::json;
+        super::select_model_config(&mut self.fixed, &self.catalog, model)?;
+        let runtime = prepare_runtime(self.catalog.runtime(&self.fixed.model)?, self.id());
+        let mut chat = Chat::new(runtime, None)?;
+        chat.set_cancellation(self.cancellation.clone());
+        let response = chat.respond(json!({
+            "instructions": instructions,
+            "input": [{"role":"user", "content":text}],
+            "tools": [], "tool_choice":"none", "store":false, "stream":true,
+            "turn_id":"rewrite",
+        }))?;
+        self.record_response_usage(&response, "rewrite", Some("rewrite"))?;
+        self.cancellation.check()?;
+        let result = super::final_text(&response.output);
+        if response.output_limit || result.trim().is_empty() {
+            return Err("model returned an incomplete or empty rewrite".into());
+        }
+        Ok(result)
+    }
+
     pub(super) fn reconfigure_model(&self, model: &mut impl Provider) -> Result<()> {
         let runtime = prepare_runtime(self.catalog.runtime(&self.fixed.model)?, self.id());
         model.reconfigure(runtime, self.fixed.model.effort.clone())?;

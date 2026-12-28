@@ -394,6 +394,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking(&mut module, "session/enqueue", handlers::session_enqueue);
     register_blocking(&mut module, "session/arm_auto", handlers::session_arm_auto);
     register_blocking(&mut module, "session/btw", handlers::session_btw);
+    register_blocking(&mut module, "session/rewrite", handlers::session_rewrite);
     register_blocking(
         &mut module,
         "session/btwCancel",

@@ -1,3 +1,5 @@
+import { PromptEnhancer } from "./PromptEnhancer";
+import { enhancerTemplate } from "./enhancer";
 import { library, inferFields, templateParts } from "./library";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -29,6 +31,9 @@ export interface PromptAppRecipe {
 }
 
 export interface PromptAppsModalProps {
+  sessionId: string | null;
+  workspace: string;
+  enhanceDraft: boolean;
   open: boolean;
   onClose: () => void;
   onRun: (prompt: string, opts?: { model?: string; mode?: string; autoSend?: boolean }) => void;
@@ -241,6 +246,9 @@ function partsFor(recipe: PromptAppRecipe, values: Record<string, string>) {
 
 export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
   open,
+  sessionId,
+  workspace,
+  enhanceDraft,
   onClose,
   onRun,
   onInsert,
@@ -267,6 +275,10 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     initialValuesForRecipe(BUILTIN_RECIPES[0]),
   );
 
+  const [enhancing, setEnhancing] = useState(enhanceDraft);
+  const [enhancerInput, setEnhancerInput] = useState<{ id: number; text?: string } | null>(
+    enhanceDraft ? { id: 0 } : null,
+  );
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
   const [newDesc, setNewDesc] = useState("");
@@ -481,12 +493,33 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
       >
         {/* Header */}
         <div
-          className="flex shrink-0 items-center justify-between border-b px-4 py-3"
+          className="flex shrink-0 items-center justify-between gap-1 border-b px-2 py-2 sm:px-4"
           style={{ borderColor: "var(--border-subtle)" }}
         >
           <div className="flex items-center gap-2">
-            <Blocks size={16} style={{ color: "var(--accent)" }} />
-            <span className="text-sm font-semibold">提示词库 · 填空生成</span>
+            <button
+              type="button"
+              className="flex min-h-9 items-center gap-1 rounded-lg px-2 text-xs font-medium aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)] sm:text-sm"
+              aria-pressed={!enhancing}
+              onClick={() => setEnhancing(false)}
+            >
+              <Blocks size={15} />
+              提示词库
+            </button>
+            {sessionId && (
+              <button
+                type="button"
+                className="flex min-h-9 items-center gap-1 rounded-lg px-2 text-xs font-medium aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)] sm:text-sm"
+                aria-pressed={enhancing}
+                onClick={() => {
+                  setEnhancerInput((prev) => prev ?? { id: 0 });
+                  setEnhancing(true);
+                }}
+              >
+                <Sparkles size={15} />
+                提示词优化器
+              </button>
+            )}
           </div>
           <button
             type="button"
@@ -500,8 +533,30 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
           </button>
         </div>
 
-        {/* Body */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] md:grid-cols-[240px_1fr] md:grid-rows-none">
+        {sessionId && enhancerInput && (
+          <div className={enhancing ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+            <PromptEnhancer
+              key={enhancerInput.id}
+              sessionId={sessionId}
+              workspace={workspace}
+              initialText={enhancerInput.text}
+              onClose={onClose}
+              onSaveTemplate={(text) => {
+                setNewTemplate(text);
+                setNewFieldsRaw("");
+                setNewName("");
+                setNewDesc("");
+                setNewSkill("");
+                setNewMode("");
+                setCreating(true);
+                setEnhancing(false);
+              }}
+            />
+          </div>
+        )}
+        <div
+          className={`${enhancing && sessionId ? "hidden" : "grid"} min-h-0 flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] md:grid-cols-[240px_1fr] md:grid-rows-none`}
+        >
           {/* Left recipe list */}
           <div
             className="flex max-h-48 min-h-0 flex-col border-b md:max-h-none md:border-r md:border-b-0"
@@ -672,7 +727,8 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                 <div>
                   <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
                     高级选项 · 自定义字段标签（留空自动识别，每行一个{" "}
-                    <code className="mono">key:显示名称:text|textarea</code>，可选字段在末尾加 <code>:optional</code>）
+                    <code className="mono">key:显示名称:text|textarea</code>，可选字段在末尾加{" "}
+                    <code>:optional</code>）
                   </label>
                   <textarea
                     rows={3}
@@ -941,6 +997,26 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
 
                 {/* Footer actions */}
                 <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                  {sessionId && (
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] px-3 py-1.5 text-[var(--accent)]"
+                      onClick={() => {
+                        if (!validateRequiredFields()) return;
+                        setEnhancerInput((prev) => ({
+                          id: (prev?.id ?? 0) + 1,
+                          text:
+                            activeRecipe.template === enhancerTemplate
+                              ? values["原始提示词"]
+                              : renderedPrompt,
+                        }));
+                        setEnhancing(true);
+                      }}
+                    >
+                      <Sparkles size={13} />
+                      用优化器打开
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={onClose}
@@ -969,7 +1045,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                     style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
                   >
                     <Send size={13} />
-                    <span>直接发送</span>
+                    <span>{activeRecipe.template === enhancerTemplate ? "发送到当前会话" : "直接发送"}</span>
                   </button>
                 </div>
               </div>

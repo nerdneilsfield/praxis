@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
   BookOpenText,
+  WandSparkles,
   AlertTriangle,
   ArrowDown,
   ArrowUp,
@@ -2639,6 +2640,12 @@ export const Composer: React.FC<ComposerProps> = ({
               <Plus size={18} className={phoneOptions ? "rotate-45" : ""} />
             </button>
             {!isEditingQueue && <button type="button" title="提示词库 · 搜索并填空" aria-label="提示词库" className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--signal)]" onClick={()=>window.dispatchEvent(new CustomEvent("praxis:open-prompts",{detail:{sessionId}}))}><BookOpenText size={16}/></button>}
+            {!isEditingQueue && draft.text.trim() && (
+              <button type="button" aria-label="优化提示词" title="优化提示词" className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--signal)] hover:bg-[var(--signal-soft)]"
+                onClick={() => window.dispatchEvent(new CustomEvent("praxis:open-prompts", { detail: { sessionId, enhance: true } }))}>
+                <WandSparkles size={16}/>
+              </button>
+            )}
             <textarea
               ref={textareaRef}
               aria-label={isEditingQueue ? "编辑待交付消息" : "输入消息"}
