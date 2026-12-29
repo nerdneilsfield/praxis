@@ -326,7 +326,11 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 
 `wait`、`Agent.wait`、`Session.ask`、`Group.wait` 的 `timeout` 以秒计，传给宿主时四舍五入成毫秒。宿主返回 `timed_out: true` 时抛出内置 `TimeoutError`，但不取消仍在运行的子会话。`finished` 中状态为 `failed` 或 `cancelled` 时，分别抛出 `AgentFailed` 和 `Cancelled`，消息是 `reason`。`wait` 返回已经结束的 `Agent` 列表，顺序与宿主返回的 `finished` 一致。
 
-`plan.propose(summary)` 通过 `ask_user` 的同一套问题机制打开一个 `kind="question"` 事项，三个选项为“批准并执行”“继续修改”“留在 plan”，题目包含 `summary`。只在 plan 模式下可用，其他模式返回 `invalid`（Python 抛 `ValueError`）；`exec --foreground` 下返回 `denied`。选“批准并执行”时立即写入 `mode_changed` 切回 build 并返回 `"已批准，开始执行"`，当前回合继续执行，下一次程序执行按 build 的 sandbox 策略重建解释器；其他选择返回 `{"choice": ..., "text": ...}`。用户拒绝、超时或回合取消时抛出 `Declined`。`await praxis.mode()`（或 `await praxis.mode.get()`）返回当前会话模式 `build` 或 `plan`。模型可以调用 `await praxis.mode.set("plan")` 自行进入 plan 模式并写入 `mode_changed`，下一次模型请求和程序执行立即生效；尝试 `mode.set("build")` 返回 `denied`，离开 plan 仍必须通过 `plan.propose` 由用户批准。plan 模式下 sandbox 强制只读并禁用越权（`approval = "never"`），plan 规则通过请求末尾 note 注入。
+`plan.propose(summary)` 仅在 plan 模式下可用。其他模式返回 `invalid`（Python 抛 `ValueError`），`exec --foreground` 下返回 `denied`。请把它放在本次程序的最后一步，并在 `summary` 里写全目标、约束、步骤和验收方法。用户可以只带计划原文和置顶消息执行。
+
+用户选择“批准并执行”“压缩上下文后执行”或“仅带计划执行”时，函数返回 `"已批准，开始执行"`。下一次程序调用按用户选定的 build 权限运行。选择“继续修改”或“留在 plan”时返回 `{"choice": ..., "text": ...}`，模式和权限保持不变。用户拒绝、超时或回合取消时抛出 `Declined`。
+
+`await praxis.mode()`（或 `await praxis.mode.get()`）返回当前会话模式 `build` 或 `plan`。模型可以调用 `await praxis.mode.set("plan")` 自行进入 plan 模式并写入 `mode_changed`，下一次模型请求和程序执行立即生效；尝试 `mode.set("build")` 返回 `denied`，离开 plan 仍必须通过 `plan.propose` 由用户批准。plan 模式下 sandbox 强制只读并禁用越权（`approval = "never"`），plan 规则通过请求末尾 note 注入。
 
 `ask_user` 向用户提结构化问题，对应宿主请求 `user.ask {questions}`，只在 Daemon 托管的回合里可用；`exec --foreground` 下返回 `denied`。`questions` 是列表，每项为 `{"question": str, "header": str?, "options": [{"label": str, "description": str?}]?, "multi": bool = False}`，只传一个 dict 时库把它包成列表，空列表返回 `invalid`。Daemon 为这次提问打开 `kind="question"` 的待决定事项，`decision_opened` 带上 `questions`；用户在 TUI 里逐题作答。有选项的题目单选或多选（`multi`），界面总会多给一项“其他（自由输入）”；省略 `options` 或给空列表的题目是可换行的文本框，切到这道题就直接输入，Enter 确定，Shift+Enter 换行，Esc 拒绝回答。返回值与问题一一对应，每项为 `{"choices": [选中的 label], "text": str | None}`，`text` 是“其他”里输入的内容。用户拒绝、提问超时或回合取消时抛出 `Declined`；程序放弃等待（例如被 `asyncio.timeout` 取消或进程退出），或发出请求的这次执行已经结束（例如 `create_task` 之后没有等待）时，宿主按拒绝结案。等待期间同一程序的其他宿主请求照常处理。
 

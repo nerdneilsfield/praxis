@@ -1,3 +1,4 @@
+import { PlanReview } from "../decisions/PlanReview";
 import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -28,7 +29,7 @@ const InlineDecisionItem: React.FC<{
   const openRightTab = useAppStore((s) => s.openRightTab);
   const [showDiff, setShowDiff] = useState(false);
   const formId = React.useId();
-  const { questions, answers, setAnswers, countdown, submitting, submitAnswer, error } =
+  const { questions, isPlan, answers, setAnswers, countdown, submitting, submitAnswer, error } =
     useDecision(useConnection(), item, onRefreshSession);
 
   const isEscalate = item.kind === "escalate";
@@ -48,7 +49,7 @@ const InlineDecisionItem: React.FC<{
           ) : (
             <AlertTriangle size={13} style={{ color: "var(--warn)" }} />
           )}
-          <span>{KIND_LABELS[item.kind] ?? `待决定 (${item.kind})`}</span>
+          <span>{isPlan ? "计划审批" : KIND_LABELS[item.kind] ?? `待决定 (${item.kind})`}</span>
         </div>
         <div className="flex items-center gap-1.5">
           {countdown && (
@@ -92,7 +93,7 @@ const InlineDecisionItem: React.FC<{
         </div>
       </div>
 
-      {item.summary && (
+      {!isPlan && item.summary && (
         <p className="mb-2 whitespace-pre-wrap leading-relaxed" style={{ color: "var(--text-primary)" }}>
           {item.summary}
         </p>
@@ -144,7 +145,9 @@ const InlineDecisionItem: React.FC<{
         </div>
       )}
 
-      {item.kind === "question" && questions.length > 0 && (
+      {isPlan ? (
+        <PlanReview questions={questions} answers={answers} setAnswers={setAnswers} />
+      ) : item.kind === "question" && questions.length > 0 && (
         <div className="mb-2.5 space-y-2">
           {questions.map((q, qIdx) => {
             const ans = answers[qIdx] ?? { choices: [], text: "", values: {} };
@@ -325,13 +328,13 @@ const InlineDecisionItem: React.FC<{
       >
         <button
           type="button"
-          disabled={submitting}
+          disabled={submitting || (isPlan && !answers[0]?.choices?.length)}
           onClick={() => void submitAnswer(true)}
           className="inline-flex min-h-9 items-center gap-1 rounded-md px-3 text-xs font-medium disabled:opacity-45 sm:h-7 sm:min-h-0 sm:px-2.5"
           style={{ background: "var(--ok)", color: "var(--text-inverse)" }}
         >
           <Check size={12} />
-          <span>{item.kind === "question" ? "提交回答" : item.kind === "escalate" ? "允许一次" : "批准"}</span>
+          <span>{isPlan ? answers[0]?.choices?.[0] ?? "提交选择" : item.kind === "question" ? "提交回答" : item.kind === "escalate" ? "允许一次" : "批准"}</span>
         </button>
         {item.kind === "escalate" && (
           <button

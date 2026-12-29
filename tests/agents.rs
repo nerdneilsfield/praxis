@@ -4215,7 +4215,16 @@ fn plan_mode_blocks_writes_and_approved_proposal_switches_to_build() -> Result<(
         .iter()
         .map(|option| option["label"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(labels, ["批准并执行", "继续修改", "留在 plan"]);
+    assert_eq!(
+        labels,
+        [
+            "批准并执行",
+            "压缩上下文后执行",
+            "仅带计划执行",
+            "继续修改",
+            "留在 plan"
+        ]
+    );
     assert!(
         question["question"]
             .as_str()
@@ -4264,6 +4273,119 @@ fn plan_mode_blocks_writes_and_approved_proposal_switches_to_build() -> Result<(
     assert_eq!(modes[0]["mode"], "plan");
     assert_eq!(modes[1]["mode"], "build");
     drop(daemon);
+    Ok(())
+}
+
+#[test]
+fn plan_execution_replaces_planning_context_and_replays_the_approved_text() -> Result<()> {
+    let layout = Layout::outside_tmp()?;
+    let mut gateway = Gateway::start()?;
+    let config = "[[remote]]\nchannel = \"feishu\"\nuser = \"reviewer\"\nallow = [\"decide\"]\n";
+    praxis::config::set_project_trust(&layout.state, &layout.workspace.canonicalize()?, true)?;
+    let _daemon = Daemon::configured(&layout.home, &layout.workspace, &layout.state, config)?;
+    for (choice, permission, reason) in [
+        ("压缩上下文后执行", "自动", "plan_execution"),
+        ("仅带计划执行", "只读", "plan_fresh"),
+        ("继续修改", "完全访问", ""),
+    ] {
+        let session = settle(&layout, &mut gateway, "before planning")?;
+        let control = |control: Value| {
+            rpc_request(
+                &layout.state,
+                "control/apply",
+                json!({"session_id":session, "control":control}),
+            )
+        };
+        control(
+            json!({"set_permissions":{"sandbox":"workspace-write", "approval":"on-request", "network":false, "writable_roots":["/tmp/planning"]}}),
+        )?;
+        control(json!({"set_mode":"plan"}))?;
+        rpc_request(
+            &layout.state,
+            "turn/start",
+            json!({"workspace":layout.workspace,"session_id":session,"model":"reconnect-test","base_url":gateway.base_url(),"turn":{"message":"investigate"}}),
+        )?;
+        let timeout = Duration::from_secs(10);
+        gateway.request(timeout)?;
+        gateway.respond(python("print('investigation-output' * 500)"))?;
+        gateway.request(timeout)?;
+        let mut calls = python("print(await praxis.plan.propose('approved step 42'))");
+        if !reason.is_empty() {
+            let mut extra = python("from pathlib import Path\nPath('premature').touch()")[0].take();
+            extra["call_id"] = json!("pending");
+            calls.as_array_mut().unwrap().push(extra);
+        }
+        gateway.respond(calls)?;
+        let opened = wait_payload(&layout.state, &session, "decision_opened")?;
+        assert_eq!(
+            opened["questions"][1]["options"][0]["label"],
+            "沿用会话权限"
+        );
+        let answer = json!({"session_id":session, "decision_id": opened["decision_id"], "accepted":true,
+            "answers":[{"choices":[choice], "text":"also verify"}, {"choices":[permission]}]});
+        if reason == "plan_execution" {
+            let mut denied = answer.clone();
+            denied["origin"] = json!({"channel":"feishu","user":"reviewer"});
+            let err = rpc_failure(&layout.state, "decision/answer", denied)?;
+            assert!(err.contains("requires control"), "{err}");
+            let mut invalid = answer.clone();
+            invalid["answers"][1]["choices"] = json!(["只读", "完全访问"]);
+            assert!(rpc_failure(&layout.state, "decision/answer", invalid)?.contains("invalid"));
+        }
+        rpc_request(&layout.state, "decision/answer", answer)?;
+        if reason == "plan_execution" {
+            let summary = gateway.request(timeout)?;
+            assert_eq!(summary["tool_choice"], "none");
+            assert!(tool_blob(&summary).contains("investigation-output"));
+            gateway.respond(final_answer("preserved research"))?;
+        }
+        let next = gateway.request(timeout)?;
+        let permissions = payloads(&layout.state, &session, "sandbox_changed")?;
+        if reason.is_empty() {
+            assert!(next["input"].to_string().contains("Plan mode is active"));
+            assert!(tool_blob(&next).contains("also verify"));
+            assert_eq!(permissions.len(), 1);
+            assert!(payloads(&layout.state, &session, "plan_approved")?.is_empty());
+        } else {
+            assert_eq!(permissions.len(), 2);
+            assert_eq!(permissions[1]["writable_roots"], json!(["/tmp/planning"]));
+            assert_eq!(permissions[1]["network"], false);
+            assert!(!layout.workspace.join("premature").exists());
+            assert_eq!(
+                payloads(&layout.state, &session, "context_compact")?[0]["reason"],
+                reason
+            );
+            let check = |request: &Value| {
+                let input = request["input"].to_string();
+                assert!(!input.contains("investigation-output"));
+                assert!(!input.contains("Plan mode is active"));
+                assert!(
+                    input.contains("approved step 42") && input.contains("also verify"),
+                    "{input}"
+                );
+                assert_eq!(
+                    input.contains("preserved research"),
+                    reason == "plan_execution"
+                );
+                if reason == "plan_fresh" {
+                    assert!(!input.contains("before planning") && !input.contains("investigate"));
+                    assert!(input.contains("read-only and approval is on-request"));
+                } else {
+                    assert!(input.contains("workspace-write and approval is auto"));
+                }
+            };
+            check(&next);
+            gateway.respond(final_answer("executed"))?;
+            wait_idle(&layout.state, &session)?;
+            let proc = resume(&layout, &gateway.base_url(), &session, "verify again")?;
+            check(&gateway.request(timeout)?);
+            gateway.respond(final_answer("verified"))?;
+            finish(proc)?;
+            continue;
+        }
+        gateway.respond(final_answer("revising"))?;
+        wait_idle(&layout.state, &session)?;
+    }
     Ok(())
 }
 

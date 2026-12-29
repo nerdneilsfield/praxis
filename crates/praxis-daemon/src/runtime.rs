@@ -8,7 +8,7 @@ use crate::{
     history::{self, History, TurnWatch, text_of},
     host::{self, Request},
     mcp::Mcp,
-    mode::Mode,
+    mode::{Mode, plan},
     rpc::types::{
         AgentCallerParams, AgentListResult, AgentSendParams, AgentSendResult, AgentSpawnParams,
         AgentSpawnResult, AgentStatusResult, AgentTargetParams, CallOutputParams,
@@ -320,7 +320,7 @@ impl Kernels {
         let mut crawls: Vec<(UnixStream, mpsc::Receiver<crate::web::WebCrawlResult>)> = Vec::new();
         let mut searches: Vec<(UnixStream, mpsc::Receiver<WebSearchUpdate>)> = Vec::new();
         type AskReply = std::result::Result<Option<Value>, String>;
-        let mut proposals: Vec<mpsc::Receiver<(UnixStream, AskReply)>> = Vec::new();
+        let mut proposals: Vec<mpsc::Receiver<(UnixStream, AskReply, String)>> = Vec::new();
         // Set when this execution ends: a `user.ask` it left waiting is over.
         let ended = Arc::new(AtomicBool::new(false));
         // Only foreground calls start with a recorded operation. Hooks share
@@ -486,22 +486,10 @@ impl Kernels {
                 }
                 for rx in std::mem::take(&mut proposals) {
                     match rx.try_recv() {
-                        Ok((stream, result)) => {
+                        Ok((stream, result, summary)) => {
                             activity = true;
-                            let reply = ask_value(result, "the user declined the plan").and_then(
-                                |answers| {
-                                    let first = &answers[0];
-                                    let choice =
-                                        first["choices"][0].as_str().unwrap_or_default().to_owned();
-                                    if choice == "批准并执行" {
-                                        let turn = history.turn_id().to_owned();
-                                        history.set_mode(&turn, Mode::Build)?;
-                                        Ok(json!("已批准，开始执行"))
-                                    } else {
-                                        Ok(json!({"choice": choice, "text": first["text"].clone()}))
-                                    }
-                                },
-                            );
+                            let reply = ask_value(result, "the user declined the plan")
+                                .and_then(|answers| plan::resolve(history, summary, answers));
                             host::respond(stream, reply);
                         }
                         Err(mpsc::TryRecvError::Empty) => proposals.push(rx),
@@ -614,16 +602,12 @@ impl Kernels {
                                     )),
                                 );
                             } else {
-                                let question = json!([{
-                                    "question": format!("Approve this plan?\n\n{summary}"),
-                                    "header": "计划审批",
-                                    "options": [
-                                        {"label": "批准并执行", "description": "切换到 build 模式并立即开始执行"},
-                                        {"label": "继续修改", "description": "留在 plan 模式继续修改计划"},
-                                        {"label": "留在 plan", "description": "留在 plan 模式，不开始执行"}
-                                    ],
-                                    "multi": false
-                                }]);
+                                let build = crate::agent::effective_permissions(
+                                    Mode::Build,
+                                    history.permissions()?,
+                                    stored_session(history)?.sandbox.permissions(),
+                                );
+                                let question = plan::questions(&summary, &build);
                                 let (tx, rx) = mpsc::channel();
                                 proposals.push(rx);
                                 spawn_ask(
@@ -634,7 +618,7 @@ impl Kernels {
                                     &ended,
                                     "plan.propose needs the daemon; this turn runs in the foreground",
                                     move |stream, result| {
-                                        let _ = tx.send((stream, result));
+                                        let _ = tx.send((stream, result, summary));
                                     },
                                 );
                             }

@@ -271,6 +271,7 @@ struct Subscriber {
 /// to a question, and the origin of whoever gave it.
 #[derive(Clone)]
 pub(crate) struct Reply {
+    pub(crate) can_control: bool,
     pub(crate) accepted: bool,
     pub(crate) remember: bool,
     pub(crate) answers: Option<Value>,
@@ -4077,7 +4078,7 @@ pub(crate) struct OpError {
 }
 
 impl OpError {
-    fn new(code: crate::rpc::types::RpcErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: crate::rpc::types::RpcErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -11292,6 +11293,16 @@ impl Decider<'_> {
                 )));
                 continue;
             }
+            if reply.accepted
+                && opened["questions"][0]["id"] == "plan_execution"
+                && let Err(error) = crate::mode::plan::validate(
+                    reply.answers.as_ref().unwrap_or(&Value::Null),
+                    reply.can_control,
+                )
+            {
+                let _ = receipt.send(Err(error));
+                continue;
+            }
             // ACP maps the first selected label back to its original option ID.
             if reply.origin.is_some()
                 && reply.accepted
@@ -11431,6 +11442,7 @@ impl Decider<'_> {
 
     fn rejected() -> Reply {
         Reply {
+            can_control: false,
             remember: false,
             accepted: false,
             answers: None,

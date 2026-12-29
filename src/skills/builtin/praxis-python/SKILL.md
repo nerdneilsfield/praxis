@@ -188,7 +188,7 @@ For multi-step work group the items into a few named phases with short names suc
 
 ## Plan mode
 
-`await praxis.mode()` returns `"build"` or `"plan"`; `await praxis.mode.set("plan")` enters plan mode. In plan mode programs run read-only. Write the steps with `todo.set`, then `await praxis.plan.propose(summary)`; the user approves (back to build mode) or answers otherwise (a dict with `choice` and `text`). Do not implement before approval.
+`await praxis.mode()` returns `"build"` or `"plan"`; `await praxis.mode.set("plan")` enters plan mode. In plan mode programs run read-only. Write the steps with `todo.set`, then call `await praxis.plan.propose(summary)` as the last operation in the program. Include the task, constraints, steps and checks in `summary`. The user chooses whether to keep the conversation, compact it or execute from the plan alone, and can set build permissions. Approval returns to build mode. Other answers return a dict with `choice` and `text`. Wait for approval before implementing.
 
 ## Web, output, history
 

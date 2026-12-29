@@ -365,6 +365,7 @@ pub struct Usage {
 enum CompactReason {
     Threshold,
     ModelRequest,
+    PlanExecution,
     ContextOverflow,
     Manual,
 }
@@ -374,6 +375,7 @@ impl CompactReason {
         match self {
             Self::Threshold => "threshold",
             Self::ModelRequest => "model_request",
+            Self::PlanExecution => "plan_execution",
             Self::ContextOverflow => "context_overflow",
             Self::Manual => "manual",
         }
@@ -2206,6 +2208,8 @@ impl Session {
         let mut stmt = self.history.db.prepare(
             "SELECT seq, payload->>'content' FROM events WHERE session_id=?1 AND seq<?2
              AND kind='user_message' AND payload->>'from' IS NULL AND length(payload->>'content')>0
+             AND seq > COALESCE((SELECT seq FROM events WHERE session_id=?1
+                AND kind='context_compact' AND payload->>'reason'='plan_fresh' ORDER BY seq DESC LIMIT 1), 0)
              ORDER BY seq DESC LIMIT 3",
         )?;
         let recent = stmt
@@ -2245,6 +2249,76 @@ impl Session {
         self.history.event_in(turn, "context_compact", &payload)
     }
 
+    /// All calls in the planning response are paired. Keep the approved text
+    /// outside the summary, before any user messages queued during approval.
+    fn execute_plan(
+        &mut self,
+        model: &mut impl Provider,
+        input: &mut Vec<PromptItem>,
+        execution: mode::plan::Execution,
+    ) -> Result<()> {
+        use mode::PlanContext;
+        self.cancellation.check()?;
+        let turn = self.history.turn_id().to_owned();
+        let note = format!(
+            "The user approved this plan. Execute it in build mode.\n{}\n\n{}",
+            permissions_note(&self.effective_config()?.sandbox),
+            execution.plan,
+        );
+        self.history
+            .event("plan_approved", &json!({"content": note}))?;
+        let approved = note_item(note, self.history.written_seq(), &turn);
+        let tail = checkpoint::PromptUnit {
+            turn,
+            items: vec![approved],
+        };
+        let (compacted, pinned) = match execution.context {
+            PlanContext::Keep => {
+                input.extend(tail.items);
+                return Ok(());
+            }
+            PlanContext::Compact => {
+                let before = checkpoint::turn_units(input);
+                let result = self.summarize(
+                    Some(model), input, &before, &tail,
+                    Some("Keep implementation constraints, relevant files and findings. The approved plan follows verbatim. Do not repeat it or ask for approval again."),
+                    Some((false, input)), CompactReason::PlanExecution,
+                )?;
+                let Some(result) = result else {
+                    input.extend(tail.items);
+                    return Ok(());
+                };
+                result
+            }
+            PlanContext::Fresh => {
+                let before = checkpoint::turn_units(input);
+                let pinned: Vec<_> = self
+                    .pinned()?
+                    .into_iter()
+                    .map(|(seq, msg)| pinned_item(seq, &msg))
+                    .collect();
+                let cached = self.cached_snapshot()?;
+                let compacted = context_budget::compacted_summary(
+                    &self.view(input)?,
+                    "Earlier conversation omitted at the user's request.".into(),
+                    &pinned,
+                    &tail,
+                    checkpoint::source_range(input, &before),
+                    &cached.instructions,
+                    &cached.tools,
+                );
+                let payload = json!({"reason": "plan_fresh", "auto": false, "emergency": false,
+                    "estimated_before": compacted.estimated_before, "estimated_after": compacted.estimated_after});
+                self.cancellation.clone().while_running(|| {
+                    self.record_compact(&tail.turn, &compacted, payload, false)
+                })?;
+                (compacted, pinned)
+            }
+        };
+        *input = self.compacted_input(compacted, pinned, tail);
+        Ok(())
+    }
+
     /// Compact before the next request of the open turn: the settled turns
     /// in `input` become a summary, the open turn stays as it is. Returns
     /// whether the context was rewritten.
@@ -2272,14 +2346,23 @@ impl Session {
         else {
             return Ok(false);
         };
+        *input = self.compacted_input(compacted, pinned, tail);
+        Ok(true)
+    }
+
+    fn compacted_input(
+        &self,
+        compacted: context_budget::CompactedSummary,
+        pinned: Vec<PromptItem>,
+        tail: checkpoint::PromptUnit,
+    ) -> Vec<PromptItem> {
         let summary = checkpoint::summary_item(
             compacted.summary,
             self.history.written_seq(),
             compacted.source_from_seq,
             compacted.source_to_seq,
         );
-        *input = checkpoint::compacted_input(summary, pinned, tail);
-        Ok(true)
+        checkpoint::compacted_input(summary, pinned, tail)
     }
 
     /// The instructions of the newest `praxis.context.compact()` of the open
@@ -3072,6 +3155,17 @@ impl Session {
             let mut deferred_steers = Vec::new();
             let mut mode_notes = Vec::new();
             while let Some(mut call) = turn.next_call(self.cancellation.is_cancelled())? {
+                // Calls queued by the planning model must not run with the newly granted permissions.
+                if self.history.knowledge.approved_plan.is_some()
+                    && let PlannedCall::Execute { call_id, program } = &call
+                {
+                    call = PlannedCall::Reject {
+                        call_id: call_id.clone(),
+                        name: if program.python { "python" } else { "shell" }.into(),
+                        error: "Plan approved. Resubmit this call in build mode.".into(),
+                        serializable: true,
+                    };
+                }
                 match &mut call {
                     PlannedCall::Execute { call_id, program } => {
                         if let Some(inbox) = &mut self.inbox {
@@ -3136,6 +3230,9 @@ impl Session {
             }
             // Notes follow every output of the response: a message between
             // two tool results breaks the pairing of Chat requests.
+            if let Some(execution) = self.history.knowledge.approved_plan.take() {
+                self.execute_plan(model, input, execution)?;
+            }
             self.flush_notes(input);
             for note in deferred_notes {
                 input.push(note_item(
@@ -4190,6 +4287,16 @@ impl Session {
                 flush(&mut input, &mut pending, &mut deferred_notes);
             }
             match event.kind.as_str() {
+                "plan_approved" => {
+                    flush(&mut input, &mut pending, &mut deferred_notes);
+                    input.push(note_item(
+                        event.payload["content"]
+                            .as_str()
+                            .ok_or("plan_approved has no content")?,
+                        event.seq,
+                        &event.turn,
+                    ));
+                }
                 "user_message" => {
                     flush(&mut input, &mut pending, &mut deferred_notes);
                     push_user_message(&mut input, event.payload, event.seq, event.turn);

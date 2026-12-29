@@ -1784,7 +1784,7 @@ fn ask_lines(
             ));
         }
     } else {
-        for index in 0..=item.options.len() {
+        for index in 0..=item.last_option() {
             // The text box is drawn under these rows, not as one of them.
             if box_height > 0 && index == item.options.len() {
                 continue;

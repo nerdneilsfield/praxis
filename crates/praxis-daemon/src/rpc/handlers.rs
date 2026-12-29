@@ -748,7 +748,8 @@ pub(super) fn decision_answer(
         &params.session_id,
         &params.decision_id,
         daemon::Reply {
-            can_control: check_origin(svc, params.origin.as_ref(), Permission::Control, None).is_ok(),
+            can_control: check_origin(svc, params.origin.as_ref(), Permission::Control, None)
+                .is_ok(),
             accepted: params.accepted,
             remember: params.remember,
             answers: params.answers.map(|answers| json!(answers)),

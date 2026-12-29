@@ -1597,8 +1597,9 @@ class plan:
     async def propose(summary):
         """提交计划并请用户批准；只在 plan 模式下可用。
 
-        用户选“批准并执行”时切回 build 模式并返回“已批准，开始执行”；
-        其他选择返回 {"choice": ..., "text": ...}。
+        summary 应包含完整步骤、用户约束和验收方法。用户可选择保留上下文、
+        先压缩或仅带计划执行，并指定会话权限。批准后切回 build 模式并返回
+        “已批准，开始执行”。修改或留在 plan 时返回 {"choice": ..., "text": ...}。
         """
         return await _call("plan.propose", summary=summary)
 

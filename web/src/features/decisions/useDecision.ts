@@ -41,8 +41,12 @@ export function useDecision(
 
   // State per question for `kind === "question"` (choice / text / form)
   const questions = item.questions ?? [];
+  const isPlan = questions[0]?.id === "plan_execution" && questions[1]?.id === "plan_permissions";
   const [defaults] = useState<QuestionAnswer[]>(() =>
     questions.map((q) => {
+      if (isPlan && q.id === "plan_permissions" && q.options?.length) {
+        return { choices: [q.options[0].label] };
+      }
       if (q.type === "form" && q.fields) {
         const vals: Record<string, unknown> = {};
         for (const f of q.fields) {
@@ -120,6 +124,7 @@ export function useDecision(
 
   return {
     questions,
+    isPlan,
     answers,
     setAnswers,
     countdown,

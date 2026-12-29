@@ -11,7 +11,7 @@ use crate::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error, warn_remote_mismatch},
         types::{
             ControlApplyParams, ControlApplyResult, DecisionAnswerParams, DecisionAnswerResult,
-            ImageInput, ModelsListParams, SessionCreateParams, SessionCreateResult,
+            ImageInput, ModelsListParams, QuestionAnswer, SessionCreateParams, SessionCreateResult,
             SessionDiscardResult, SessionIdParams, SessionNotification, SessionsListParams,
             TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
         },
@@ -832,7 +832,10 @@ async fn follow_turn(
                     }
                 };
                 // Ordinary forms have no ACP equivalent. Preserve native permission choosers.
-                let decision = if payload["kind"] == "question" && acp_choices(&payload).is_none() {
+                let decision = if payload["kind"] == "question"
+                    && !is_plan_review(&payload)
+                    && acp_choices(&payload).is_none()
+                {
                     Some(Ok((false, false, None)))
                 } else {
                     let mut confirm_fut =
@@ -958,6 +961,59 @@ fn acp_choices(payload: &Value) -> Option<&Vec<Value>> {
         .filter(|opts| !opts.is_empty() && opts.iter().all(|opt| opt["acp_id"].is_string()))
 }
 
+fn is_plan_review(payload: &Value) -> bool {
+    payload["kind"] == "question"
+        && payload["questions"][0]["id"] == "plan_execution"
+        && payload["questions"][1]["id"] == "plan_permissions"
+}
+
+// ACP supports one picker per request. Submit both choices as a single decision.
+async fn review_plan(
+    cx: &ConnectionTo<Client>,
+    id: &SessionId,
+    call_id: &str,
+    payload: &Value,
+) -> Option<Vec<QuestionAnswer>> {
+    let mut answers = Vec::new();
+    for q in payload["questions"].as_array()? {
+        let choices = q["options"].as_array()?;
+        let options = choices
+            .iter()
+            .enumerate()
+            .map(|(i, option)| {
+                let kind = if q["id"] == "plan_execution" && option["executes_plan"] != true {
+                    PermissionOptionKind::RejectOnce
+                } else {
+                    PermissionOptionKind::AllowOnce
+                };
+                let label = option["label"].as_str().unwrap_or_default();
+                let description = option["description"].as_str().unwrap_or_default();
+                PermissionOption::new(i.to_string(), format!("{label} · {description}"), kind)
+            })
+            .collect();
+        let title = format!("{}\n{}", q["header"].as_str()?, q["question"].as_str()?);
+        let request = RequestPermissionRequest::new(
+            id.clone(),
+            ToolCallUpdate::new(call_id.to_owned(), ToolCallUpdateFields::new().title(title)),
+            options,
+        );
+        let reply = cx.send_request(request).block_task().await.ok()?;
+        let RequestPermissionOutcome::Selected(selected) = reply.outcome else {
+            return None;
+        };
+        let option = choices.get(selected.option_id.0.parse::<usize>().ok()?)?;
+        answers.push(QuestionAnswer {
+            choices: vec![option["label"].as_str()?.to_owned()],
+            text: None,
+            values: None,
+        });
+        if option["executes_plan"] != true {
+            break;
+        }
+    }
+    Some(answers)
+}
+
 /// Ask the editor whether the file may be written. A failed request counts as
 /// a refusal, as a lost terminal does for the TUI.
 async fn confirm(
@@ -966,7 +1022,7 @@ async fn confirm(
     number: usize,
     payload: &Value,
     call_sent: &AtomicBool,
-) -> AcpResult<(bool, bool, Option<Vec<crate::rpc::types::QuestionAnswer>>)> {
+) -> AcpResult<(bool, bool, Option<Vec<QuestionAnswer>>)> {
     let call_id = format!("confirm-{number}");
     let path = payload["paths"][0].as_str().unwrap_or_default();
     let diff = payload["diff"].as_str().unwrap_or_default();
@@ -995,6 +1051,34 @@ async fn confirm(
         ),
     )?;
     call_sent.store(true, Ordering::Relaxed);
+    let (accepted, remember, answers) = if is_plan_review(payload) {
+        let answers = review_plan(cx, id, &call_id, payload).await;
+        (answers.is_some(), false, answers)
+    } else {
+        confirm_permission(cx, id, &call_id, payload).await
+    };
+    let status = if accepted {
+        ToolCallStatus::Completed
+    } else {
+        ToolCallStatus::Failed
+    };
+    notify(
+        cx,
+        id,
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            call_id,
+            ToolCallUpdateFields::new().status(status),
+        )),
+    )?;
+    Ok((accepted, remember, answers))
+}
+
+async fn confirm_permission(
+    cx: &ConnectionTo<Client>,
+    id: &SessionId,
+    call_id: &str,
+    payload: &Value,
+) -> (bool, bool, Option<Vec<QuestionAnswer>>) {
     let options = if let Some(choices) = acp_choices(payload) {
         choices
             .iter()
@@ -1033,7 +1117,7 @@ async fn confirm(
     };
     let request = RequestPermissionRequest::new(
         id.clone(),
-        ToolCallUpdate::new(call_id.clone(), ToolCallUpdateFields::new()),
+        ToolCallUpdate::new(call_id.to_owned(), ToolCallUpdateFields::new()),
         options,
     );
     let mut answers = None;
@@ -1047,7 +1131,7 @@ async fn confirm(
                         .find(|v| v["acp_id"] == *selected.option_id.0)
                         .and_then(|v| v["label"].as_str())
                         .map(|label| {
-                            vec![crate::rpc::types::QuestionAnswer {
+                            vec![QuestionAnswer {
                                 choices: vec![label.into()],
                                 text: None,
                                 values: None,
@@ -1078,20 +1162,7 @@ async fn confirm(
             false
         }
     };
-    let status = if accepted {
-        ToolCallStatus::Completed
-    } else {
-        ToolCallStatus::Failed
-    };
-    notify(
-        cx,
-        id,
-        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-            call_id,
-            ToolCallUpdateFields::new().status(status),
-        )),
-    )?;
-    Ok((accepted, remember, answers))
+    (accepted, remember, answers)
 }
 
 /// The editor is done with the session. Its work goes on in the daemon; a

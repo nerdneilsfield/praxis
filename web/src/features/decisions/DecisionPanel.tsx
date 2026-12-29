@@ -1,3 +1,4 @@
+import { PlanReview } from "./PlanReview";
 import React from "react";
 import { AlertTriangle, Check, Clock, ShieldAlert, X } from "lucide-react";
 import { KIND_LABELS, useDecision } from "./useDecision";
@@ -11,7 +12,7 @@ type DecisionNavigation = { onNavigate?: () => void };
 
 const DecisionCard: React.FC<DecisionNavigation & { conn: Connection; item: PendingDecisionItem }> = ({ conn, item, onNavigate }) => {
   const formId = React.useId();
-  const { questions, answers, setAnswers, countdown, submitting, submitAnswer, error } =
+  const { questions, isPlan, answers, setAnswers, countdown, submitting, submitAnswer, error } =
     useDecision(conn, item);
 
   return (
@@ -29,7 +30,7 @@ const DecisionCard: React.FC<DecisionNavigation & { conn: Connection; item: Pend
           ) : (
             <AlertTriangle size={14} style={{ color: "var(--warn)" }} />
           )}
-          <span>{KIND_LABELS[item.kind] ?? `待决定 (${item.kind})`}</span>
+          <span>{isPlan ? "计划审批" : KIND_LABELS[item.kind] ?? `待决定 (${item.kind})`}</span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {countdown && (
@@ -56,7 +57,7 @@ const DecisionCard: React.FC<DecisionNavigation & { conn: Connection; item: Pend
         </div>
       </div>
 
-      {item.summary && (
+      {!isPlan && item.summary && (
         <p className="mb-2 whitespace-pre-wrap text-xs" style={{ color: "var(--text-primary)" }}>
           {item.summary}
         </p>
@@ -92,7 +93,9 @@ const DecisionCard: React.FC<DecisionNavigation & { conn: Connection; item: Pend
       )}
 
       {/* Structured questions & forms */}
-      {item.kind === "question" && questions.length > 0 && (
+      {isPlan ? (
+        <PlanReview questions={questions} answers={answers} setAnswers={setAnswers} />
+      ) : item.kind === "question" && questions.length > 0 && (
         <div className="mb-3 space-y-3">
           {questions.map((q, qIdx) => {
             const ans = answers[qIdx] ?? { choices: [], text: "", values: {} };
@@ -262,13 +265,13 @@ const DecisionCard: React.FC<DecisionNavigation & { conn: Connection; item: Pend
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          disabled={submitting}
+          disabled={submitting || (isPlan && !answers[0]?.choices?.length)}
           onClick={() => void submitAnswer(true)}
           className="inline-flex min-h-9 items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-50 sm:min-h-0"
           style={{ background: "var(--ok)", color: "var(--text-inverse)" }}
         >
           <Check size={13} />
-          <span>{item.kind === "question" ? "提交回答" : item.kind === "escalate" ? "允许一次" : "批准"}</span>
+          <span>{isPlan ? answers[0]?.choices?.[0] ?? "提交选择" : item.kind === "question" ? "提交回答" : item.kind === "escalate" ? "允许一次" : "批准"}</span>
         </button>
         {item.kind === "escalate" && (
           <button

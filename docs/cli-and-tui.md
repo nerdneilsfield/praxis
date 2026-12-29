@@ -285,6 +285,7 @@ ACP 会话可以补全外部 Agent 声明的命令。与内置命令重名时，
 | 自主模式 | `/auto [unlimited] [turns=20\|0\|none] [time=1h\|0\|none] [cost=<美元>\|0\|none] [<goal>]`（开启或运行中原地更新预算；支持在参数中直接附带目标文本；允许 `sandbox = off` 下开启，且在配额暂停 `quota_park` 与 `/redirect` 期间保留 Auto 状态；目标没有检查命令时，当前目标之后的 Todo 全部完成即结束；遇到 `goal_blocked` 时自动暂停）、`/auto off`（关闭） |
 | Todo | `/todo` |
 | 模式 | `/plan [<任务>]`：无参时切换 build / plan 模式；带 `<任务>` 时直接切入 `plan` 模式并提交规划请求（支持中文等非 ASCII 无空格连写，如 `/plan重构认证`）；`plan` 模式下 sandbox 强制只读并禁用越权，回合进行中无参切换经 `mode_changed` 写入（已处于 `plan` 模式时带 `<任务>` 直接排队，处于 `build` 模式时等待回合结束后再切换） |
+| 计划审批 | “批准并执行”保留对话，“压缩上下文后执行”先总结调研，“仅带计划执行”跳过历史对话并保留置顶消息。批准时可沿用本会话的 build 权限，或选择只读、低权限模式、自动、完全访问。选定的权限持续到本会话再次调整，不改全局配置。选择“继续修改”或“留在 plan”会跳过权限选择。 |
 | 权限 | `/permissions`（别名 `/permission`，打开交互设置框，可调整预设与会话级 `network`/`gpu`/`writable_roots`）、`/permissions <只读\|低权限模式\|自动\|完全访问\|read-only\|low\|auto\|full-access> [--network\|--no-network] [--gpu\|--no-gpu] [--writable <DIR>]...`（直接设置）：`只读` 为 `read-only` + `on-request`，`低权限模式` 为 `workspace-write` + `on-request`，`自动` 为 `workspace-write` + `auto`，`完全访问` 为 `off`；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `sandbox_changed`，并追加当前有效策略说明 |
 | 默认超时设置 | `/settings`：在本机编辑全局 `config.toml` 中 ACP、Hook、Shell 与目标检查的默认超时（毫秒，`0` 关闭） |
 | 环境只读查询 | `/config`、`/skills`、`/mcp` |

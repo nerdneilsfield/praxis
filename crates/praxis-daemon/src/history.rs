@@ -86,6 +86,7 @@ impl ProcessEmitter {
 /// Signals from successful operations in this turn. Never inferred from command text.
 #[derive(Default)]
 pub(crate) struct TurnKnowledge {
+    pub approved_plan: Option<crate::mode::plan::Execution>,
     pub calls: usize,
     pub completed: bool,
     pub memory_saved: bool,

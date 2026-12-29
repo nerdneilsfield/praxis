@@ -6,9 +6,10 @@ use agent_client_protocol::{
     schema::ProtocolVersion,
     v1::schema::{
         CancelNotification, CloseSessionRequest, ContentBlock, InitializeRequest,
-        NewSessionRequest, PromptRequest, SessionConfigKind, SessionConfigOption, SessionId,
-        SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
-        ToolCallStatus, ToolKind,
+        NewSessionRequest, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+        RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind,
+        SessionConfigOption, SessionId, SessionNotification, SessionUpdate,
+        SetSessionConfigOptionRequest, StopReason, ToolCallStatus, ToolKind,
     },
 };
 use serde_json::{Value, json};
@@ -234,6 +235,27 @@ where
                     },
                     agent_client_protocol::on_receive_notification!(),
                 )
+                .on_receive_request(
+                    async |request: RequestPermissionRequest,
+                           responder: agent_client_protocol::v1::Responder<
+                        RequestPermissionResponse,
+                    >,
+                           _cx| {
+                        let option = request.options.iter().find(|option| {
+                            option.name.starts_with("仅带计划执行")
+                                || option.name.starts_with("低权限模式")
+                        });
+                        let outcome =
+                            option.map_or(RequestPermissionOutcome::Cancelled, |option| {
+                                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                                    option.option_id.clone(),
+                                ))
+                            });
+                        responder.respond(RequestPermissionResponse::new(outcome))?;
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
                 .connect_with(fixture.agent(), async move |cx| {
                     let init = cx
                         .send_request(InitializeRequest::new(ProtocolVersion::V1))
@@ -300,6 +322,38 @@ fn current(options: &[SessionConfigOption], id: &str) -> String {
         panic!("{id} is not a select");
     };
     select.current_value.0.to_string()
+}
+
+#[test]
+fn plan_review_selects_execution_and_permissions_before_resuming() -> Result<()> {
+    let propose = json!([{"type":"function_call", "name":"python", "call_id":"plan",
+        "arguments": json!({"code":"print(await praxis.plan.propose('inspect the workspace'))"}).to_string()}]);
+    let fixture = Fixture::start("plan", vec![propose, answer("done")])?;
+    let updates = drive(&fixture, async |cx, session, _| {
+        cx.send_request(SetSessionConfigOptionRequest::new(
+            session.clone(),
+            "mode",
+            "plan",
+        ))
+        .block_task()
+        .await?;
+        cx.send_request(PromptRequest::new(session, vec!["plan it".into()]))
+            .block_task()
+            .await?;
+        Ok(())
+    })?;
+    let updates = updates.lock().unwrap();
+    let options = updates
+        .iter()
+        .rev()
+        .find_map(|update| match update {
+            SessionUpdate::ConfigOptionUpdate(update) => Some(&update.config_options),
+            _ => None,
+        })
+        .expect("updated session options");
+    assert_eq!(current(options, "mode"), "build");
+    assert_eq!(current(options, "permissions"), "low");
+    Ok(())
 }
 
 #[test]

@@ -1958,6 +1958,25 @@ fn the_full_screen_layout_switches_tabs_on_a_click_and_copies_a_drag() {
 }
 
 #[test]
+fn plan_permissions_are_only_requested_for_execution() {
+    use super::popup::{Ask, Question};
+    let question = Question::opened(&json!({
+        "kind":"question", "questions":[
+            {"id":"plan_execution","options":[{"label":"压缩上下文后执行"},{"label":"继续修改"}]},
+            {"id":"plan_permissions","options":[{"label":"沿用会话权限"},{"label":"自动"}]}
+        ]
+    }));
+    let mut ask = Ask::new(question.clone());
+    assert!(ask.click(0).is_none());
+    assert_eq!(ask.item().last_option(), 1);
+    let answers = ask.click(1).unwrap().unwrap();
+    assert_eq!(answers[0].choices, ["压缩上下文后执行"]);
+    assert_eq!(answers[1].choices, ["自动"]);
+    let answers = Ask::new(question).click(1).unwrap().unwrap();
+    assert!(answers[1].choices.is_empty());
+}
+
+#[test]
 fn a_question_is_answered_by_click_space_and_typed_text() {
     let mut app = app();
     app.cfg.fullscreen = true;

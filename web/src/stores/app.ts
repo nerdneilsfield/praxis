@@ -319,7 +319,7 @@ export interface PendingDecisionItem {
     question: string;
     type?: string;
     multi_select?: boolean;
-    options?: Array<{ label: string; description?: string }>;
+    options?: Array<{ label: string; description?: string; executes_plan?: boolean }>;
     fields?: Array<{
       name: string;
       label?: string;

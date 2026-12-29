@@ -103,7 +103,11 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 当 `refine`、`distill`、`session/revert`、`praxis.auto.start`、`escalate` 越权、`praxis.ask_user` 或 `praxis.plan.propose` 需要人工确认时，会话写入者持久化 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，`question` 另带 `questions`，设定超时时另含 `expires_at` 与 `on_timeout`），订阅该会话的连接和匹配 `events/watch` 都会收到。任何有权限的客户端都可以调用 `decision/answer` 应答，先到者生效并写入 `decision_resolved`（附带回答者的 `origin`），其余客户端收到通知后关闭确认框，后到应答返回 `already_resolved`。发起请求的原终端断开连接不会关闭或拒绝待决定事项。
 
-`praxis.ask_user` 打开 `kind="question"` 的事项，`decision_opened` 带 `questions`，回答经 `decision/answer` 的 `answers` 交回 Python；只有 `accepted` 为真且带 `answers` 才算回答，其余都按拒绝交给程序。问题包含 `type="form"` 时，`decision/answer` 在 `accepted` 为真时先按字段定义校验 `answers`（必填非空 `text`、`number` 类型、`select` 合法选项，允许匹配选项字符串、`value` 或 `label`），校验失败返回 `invalid` 且不消耗待决定事项。`praxis.plan.propose` 复用同一 `question` 事项，三个选项为“批准并执行”“继续修改”“留在 plan”；批准时立即写入 `mode_changed` 切回 build 并返回“已批准，开始执行”，当前回合继续，下一次程序执行按新 sandbox 策略重建解释器。
+`praxis.ask_user` 打开 `kind="question"` 的事项，`decision_opened` 带 `questions`，回答经 `decision/answer` 的 `answers` 交回 Python；只有 `accepted` 为真且带 `answers` 才算回答，其余都按拒绝交给程序。问题包含 `type="form"` 时，`decision/answer` 在 `accepted` 为真时先按字段定义校验 `answers`（必填非空 `text`、`number` 类型、`select` 合法选项，允许匹配选项字符串、`value` 或 `label`），校验失败返回 `invalid` 且不消耗待决定事项。
+
+`praxis.plan.propose` 复用 `question` 事项。用户批准后，Daemon 先应用所选会话权限，再写入 `mode_changed` 切到 build。规划时同批排队的后续工具调用会收到重新提交的提示。全部调用与结果配对后，`plan_approved` 单独记录计划原文、用户反馈和执行权限说明，随后再处理排队的用户消息。
+
+直接执行保留对话。压缩执行会总结到本次审批为止的调研，计划原文留在摘要之后，摘要没有节省空间时保留原对话。仅带计划执行无需调用摘要模型，它用 `context_compact`（`reason=plan_fresh`）把回放起点移到获批计划并保留置顶消息。两种方式都保留会话 ID 和原始事件。
 
 无人应答时，事项按 Daemon 启动时加载的用户配置处理：`[decisions.write]`、`[decisions.undo]` 与 `[decisions.auto]` 配置了 `timeout` 则到期按 `on_timeout` 自动写入 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`，让用户事后能辨识哪些改动未经人工审批；`[decisions.auto]` 默认 `on_timeout = "deny"`）；`[decisions.question]` 只有 `timeout`，默认不超时，到期一律拒绝；`escalate` 越权确认不读取超时配置，也永不因超时自动放行，始终等待人工回答或所属回合取消（取消时记为拒绝）。工作区或项目配置文件无权覆盖这些规则，避免仓库自身内容替用户批准写入或越权。
 

@@ -54,6 +54,7 @@ pub struct FormField {
 /// One question of `praxis.ask_user` / `praxis.ui.select` / `praxis.ui.form`.
 #[derive(Clone)]
 pub struct Item {
+    pub plan_permissions: bool,
     pub question: String,
     pub header: Option<String>,
     /// Label and description of each option. "Other" comes after them.
@@ -64,6 +65,12 @@ pub struct Item {
 }
 
 impl Item {
+    pub fn last_option(&self) -> usize {
+        self.options
+            .len()
+            .saturating_sub(usize::from(self.plan_permissions))
+    }
+
     /// A question without options and without form fields is a text box: it opens typing.
     pub fn text_only(&self) -> bool {
         self.fields.is_empty() && self.options.is_empty()
@@ -160,6 +167,7 @@ impl Question {
                     Vec::new()
                 };
                 Item {
+                    plan_permissions: item["id"] == "plan_permissions",
                     question: text(&item["question"]),
                     header: item["header"].as_str().map(str::to_owned),
                     options: item["options"]
@@ -384,7 +392,7 @@ impl Ask {
             }
             return None;
         }
-        let last = self.item().options.len();
+        let last = self.item().last_option();
         let pages = self.picks.len();
         match key.code {
             KeyCode::Esc => return Some(None),
@@ -693,6 +701,22 @@ impl Ask {
     /// This question is answered: show the next one that is not, or answer
     /// them all.
     fn next(&mut self) -> Answered {
+        if self.page == 0
+            && self
+                .question
+                .items
+                .get(1)
+                .is_some_and(|q| q.plan_permissions)
+            && !self
+                .item()
+                .options
+                .iter()
+                .zip(&self.pick().picked)
+                .any(|((label, _), picked)| *picked && crate::mode::plan_context(label).is_some())
+        {
+            self.picks[1].picked.fill(false);
+            self.picks[1].done = true;
+        }
         self.picks[self.page].done = true;
         let pages = self.picks.len();
         let open = (1..pages)
@@ -1629,22 +1653,7 @@ pub fn trust_row(id: &str, label: &str) -> PickerRow {
     }
 }
 
-/// The permission presets: name, Chinese name and what the preset allows.
-/// The network follows the configuration in every preset.
-pub const PRESETS: [(&str, &str, &str); 4] = [
-    (
-        "read-only",
-        "只读",
-        "只能写临时目录 · 网络按配置 · 越权需确认",
-    ),
-    (
-        "low",
-        "低权限模式",
-        "可写工作区与临时目录 · 网络按配置 · 越权需确认",
-    ),
-    ("auto", "自动", "默认 · 需要在沙箱外运行时自动放行"),
-    ("full-access", "完全访问", "不隔离，可写任意位置 · 不询问"),
-];
+pub use crate::mode::PERMISSION_PRESETS as PRESETS;
 
 /// The Chinese name of a preset, or `sandbox <mode> · <approval>` for a pair
 /// that is none of them, plus any active capability grants.

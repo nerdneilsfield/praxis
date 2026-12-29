@@ -93,6 +93,8 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 
 当 `refine`、`distill`、`session/revert`、`praxis.auto.start`、`escalate` 越权或 `praxis.ask_user` / `praxis.ui.select` / `praxis.ui.form` / `praxis.plan.propose` 需要人工决定时，会话写入 `decision_opened`（`decision_id` 为小写连字符 UUID，含 `kind`、`summary`、`paths`、`diff`，`question` 另带 `questions`，配置了超时时含 `expires_at` 毫秒时间戳与 `on_timeout`）。所有订阅该会话的连接和匹配的 `events/watch` 都会收到通知，任何具备 `decide` 权限的客户端均可在独立请求中发起 `decision/answer`：先检查待决状态（非待决直接返回 `already_resolved`），对 `accepted=true` 且含 `type:"form"` 的提问经 `QuestionAnswer.values` 预校验全部字段（不合法返回 `invalid` 且不消费待决项），校验通过后先到的应答写入 `decision_resolved`（附回答者 `origin`，本机用户不带 `origin`）。发起确认的原始终端即使中途断开，待决定事项也不会关闭。
 
+计划审批含两道单选题。`plan_execution` 中标有 `executes_plan: true` 的选项表示批准执行，`text` 可填写补充要求。`plan_permissions` 可省略或选择“沿用会话权限”。远端指定其他预设需要同时具备 `decide` 和 `control`，否则返回 `denied` 并保持待决。选择修改或留在 plan 时忽略权限答案。Telegram 回复审批消息时每题写一行，飞书在同一张表单中提交。
+
 长时间无人值守任务通过 Daemon 启动时的用户配置 `[decisions.write]`、`[decisions.undo]` 与 `[decisions.auto]` 设定到期行为（如 `timeout = "20m"`、`on_timeout = "deny"`），`[decisions.question]` 可设置超时且到期一律拒绝。到期前以人工回答为准；到期时 Daemon 按规则自动记录 `decision_resolved`（`origin` 记为 `{"channel": "timeout"}`）；`escalate` 不设超时、永不因超时自动放行；未设超时则持续挂起直到人工回答或所属回合取消（取消时按拒绝结案）。工作区或项目配置无权修改决策规则，防止仓库内容替用户批准写入或越权。由于 JSON-RPC 连接并发派发，`decision/answer` 与其他写操作互不阻塞。
 
 ### 幂等 `client_msg_id`
