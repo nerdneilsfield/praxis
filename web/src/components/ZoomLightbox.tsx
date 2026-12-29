@@ -1,3 +1,4 @@
+import { downloadDragProps } from "../utils/fileDrag";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Download, RotateCcw, X, ZoomIn, ZoomOut } from "lucide-react";
@@ -386,6 +387,7 @@ export const ZoomLightbox: React.FC<ZoomLightboxProps> = ({
           {downloadUrl ? (
             <a
               href={downloadUrl}
+              {...downloadDragProps(downloadUrl, downloadName || "image")}
               download={downloadUrl.startsWith("/api/files/raw?") ? undefined : downloadName || true}
               rel="noopener noreferrer"
               onClick={(e) => void handleDownloadClick(e)}

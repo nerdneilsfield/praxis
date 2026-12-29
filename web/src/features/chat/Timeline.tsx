@@ -1,3 +1,4 @@
+import { artifactDrag, downloadDragProps, fileDrag } from "../../utils/fileDrag";
 import { CopyMessageId } from "./MessageReferenceActions";
 import { BotDraftDialog, BotDraftSource } from "./BotDraft";
 import { activityText } from "../../utils/activity";
@@ -245,7 +246,8 @@ export function TimelineMedia({ sessionId, media, onOpenLightbox }: {
       }
     };
     return (
-      <button type="button" onClick={download} title={`下载 ${id}`}
+      <button type="button" onClick={download} title={`下载 ${id} · 可拖出`}
+        {...artifactDrag(sessionId, id, id, mime)}
         className="mt-2 inline-flex max-w-full items-center gap-1 rounded border px-2 py-1 text-xs hover:bg-[var(--bg-hover)]"
         style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}>
         <Download size={12} className="shrink-0" />
@@ -1854,6 +1856,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                       >
                         <button
                           type="button"
+                          {...fileDrag(workspace, att.path, att.name)}
                           onClick={() => onOpenFile(att.path)}
                           className="inline-flex min-w-0 items-center gap-1.5 px-2 py-1 text-left hover:bg-[var(--bg-hover)]"
                           title={`打开 ${att.path}`}
@@ -1874,6 +1877,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                         <a
                           href={rawWorkspaceFileUrl(workspace, att.path, true)}
                           download={att.name}
+                          {...fileDrag(workspace, att.path, att.name)}
                           className="inline-flex shrink-0 items-center justify-center border-l px-1.5 py-1 hover:bg-[var(--bg-hover)]"
                           style={{
                             borderColor: "var(--border-subtle)",
@@ -1905,6 +1909,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                   >
                     <img
                       src={url}
+                      {...downloadDragProps(url, img.name || `image-${i + 1}.png`)}
                       alt={img.name || `image #${i + 1}`}
                       className="h-24 w-auto object-cover"
                       loading="lazy"

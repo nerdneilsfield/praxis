@@ -91,6 +91,7 @@ const bridge: PraxisDesktopBridge = {
     ipcRenderer.send("desktop:notify", payload);
   },
   pickDirectory: () => ipcRenderer.invoke("desktop:pickDirectory"),
+  startFileDrag: (targetPath) => ipcRenderer.invoke("desktop:startFileDrag", targetPath),
   revealInFolder: (targetPath: string) =>
     ipcRenderer.invoke("desktop:revealInFolder", targetPath),
   openInEditor: (targetPath: string, opts?: DesktopOpenOptions) =>

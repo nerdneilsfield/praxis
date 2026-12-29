@@ -112,6 +112,7 @@ test("binary archives offer explicit downloads without fetching or embedding fil
   ] }] });
   expect(html?.match(/<button/g)).toHaveLength(3);
   expect(html).toContain("下载 report");
+  expect(html?.match(/draggable="true"/g)).toHaveLength(3);
   expect(html).toContain("下载附件 · application/pdf");
   expect(html).toContain("application/octet-stream");
   expect(html).toContain("image/svg+xml");

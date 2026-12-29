@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useConnection } from "../../rpc/connection";
 import { rawWorkspaceFileUrl } from "../../rpc/auth";
+import { fileDrag } from "../../utils/fileDrag";
 import "./documents.css";
 
 type Grid = (string | number | boolean | null)[][];
@@ -134,7 +135,7 @@ export function DocumentPreview({
             ))}
           </select>
         )}
-        <a href={rawWorkspaceFileUrl(workspace, path, true)}>下载原件</a>
+        <a href={rawWorkspaceFileUrl(workspace, path, true)} {...fileDrag(workspace, path)}>下载原件</a>
       </div>
       <div className="document-body" key={`${page}:${sheet}:${column}`}>
         {error ? (

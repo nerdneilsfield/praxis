@@ -13,6 +13,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { rpc } from "../../rpc/connection";
+import { artifactDrag } from "../../utils/fileDrag";
 import { mintArtifactDownloadUrl } from "../../rpc/auth";
 import type { ScheduleKind } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
@@ -309,7 +310,9 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 font-medium">
                         <FileBox size={13} style={{ color: "var(--accent)" }} />
-                        <span className="truncate">{art.name || art.id.slice(0, 12)}</span>
+                        <span className="truncate" title="拖出产物文件" {...artifactDrag(sessionId, art.id, art.name || art.id, art.mime)}>
+                          {art.name || art.id.slice(0, 12)}
+                        </span>
                       </div>
                       <div className="mono tabular truncate text-[11px]" style={{ color: "var(--text-muted)" }}>
                         {art.mime || "application/octet-stream"} · {(art.size / 1024).toFixed(1)} KiB
@@ -329,6 +332,7 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
                       <button
                         type="button"
                         onClick={() => void downloadArtifact(art.id)}
+                        {...artifactDrag(sessionId, art.id, art.name || art.id, art.mime)}
                         className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
                         style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
                       >

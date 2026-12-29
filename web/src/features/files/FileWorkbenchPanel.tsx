@@ -49,7 +49,8 @@ import { ZoomLightbox, useZoomPan } from "../../components/ZoomLightbox";
 import { JsonTreeViewer } from "./JsonTreeViewer";
 import { FileTree } from "./FileTree";
 import { copyText } from "@/utils/clipboard";
-import { isDrivePath, isExternalWorkspacePath, isRasterImagePath, isSvgPath, normalizeWorkspacePath } from "../../utils/workspacePath";
+import { fileDrag, downloadDragProps, resolveDesktopFilePath } from "../../utils/fileDrag";
+import { isExternalWorkspacePath, isRasterImagePath, isSvgPath, normalizeWorkspacePath } from "../../utils/workspacePath";
 import {
   fileWorkspaceKey,
   clearWorkspaceDirtyTab,
@@ -660,19 +661,6 @@ function extractMarkdownHeadings(content: string): Array<{ level: number; text: 
   return headings;
 }
 
-function resolveDesktopFilePath(workspace: string, filePath: string): string {
-  if (
-    filePath.startsWith("/") ||
-    filePath === "~" ||
-    filePath.startsWith("~/") ||
-    isDrivePath(filePath)
-  ) {
-    return filePath;
-  }
-  const cleanWs = workspace.replace(/\/+$/, "");
-  return workspace ? `${cleanWs}/${filePath}` : filePath;
-}
-
 const InlineImagePreview: React.FC<{
   src: string;
   downloadUrl: string;
@@ -778,6 +766,7 @@ const InlineImagePreview: React.FC<{
           </button>
           <a
             href={downloadUrl}
+            {...downloadDragProps(downloadUrl, fileName)}
             className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
             style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
             title="下载原始图片"
@@ -2276,6 +2265,7 @@ export const FileWorkbenchPanel: React.FC<{
             style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
           >
             <FileTree
+              workspace={workspace}
               files={workspaceFiles}
               activePath={activePath}
               dirtyPaths={dirtyPaths}
@@ -2294,6 +2284,7 @@ export const FileWorkbenchPanel: React.FC<{
       {!fullScreen && showBrowser ? (
         <div className="flex min-h-0 flex-1 flex-col p-2.5">
           <FileTree
+            workspace={workspace}
             files={workspaceFiles}
             activePath={activePath}
             dirtyPaths={dirtyPaths}
@@ -2339,6 +2330,8 @@ export const FileWorkbenchPanel: React.FC<{
                           )}
                           {isLast || isExternal ? (
                             <span
+                              {...(isLast && fileDrag(workspace, activeTab.path))}
+                              title={isLast ? (dirty ? "拖出已保存的版本，不包含未保存的修改" : "拖出文件") : undefined}
                               className={`mono truncate ${isLast ? "font-medium" : ""}`}
                               style={{ color: isLast ? "var(--text-primary)" : "var(--text-muted)" }}
                             >
@@ -2712,9 +2705,10 @@ export const FileWorkbenchPanel: React.FC<{
 
               <a
                 href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
+                {...fileDrag(workspace, activeTab.path)}
                 className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
                 style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
-                title="下载当前文件"
+                title={dirty ? "点击下载或拖出磁盘版本，不包含未保存的修改" : "点击下载或拖出文件"}
               >
                 <Download size={11} />
                 <span>下载</span>
@@ -2933,6 +2927,7 @@ export const FileWorkbenchPanel: React.FC<{
               </span>
               <a
                 href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
+                {...fileDrag(workspace, activeTab.path)}
                 className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 font-medium hover:bg-[var(--bg-hover)]"
                 style={{
                   borderColor: "var(--border-default)",
@@ -3012,6 +3007,7 @@ export const FileWorkbenchPanel: React.FC<{
                   )}
                   <a
                     href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
+                    {...fileDrag(workspace, activeTab.path)}
                     className="text-[11px] underline"
                     style={{ color: "var(--accent)" }}
                   >
@@ -3028,6 +3024,7 @@ export const FileWorkbenchPanel: React.FC<{
                   <span className="mono truncate">{activeTab.path}</span>
                   <a
                     href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
+                    {...fileDrag(workspace, activeTab.path)}
                     className="underline"
                     style={{ color: "var(--accent)" }}
                   >
@@ -3061,6 +3058,7 @@ export const FileWorkbenchPanel: React.FC<{
                 <div className="mt-2">
                   <a
                     href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
+                    {...fileDrag(workspace, activeTab.path)}
                     className="underline"
                     style={{ color: "var(--accent)" }}
                   >

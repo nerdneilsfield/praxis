@@ -15,8 +15,10 @@ import {
   Search,
   X,
 } from "lucide-react";
+import { fileDrag } from "../../utils/fileDrag";
 
 export interface FileTreeProps {
+  workspace: string;
   files: string[];
   activePath: string | null;
   dirtyPaths: Set<string>;
@@ -241,6 +243,7 @@ function gitBadgeMeta(code: string): { label: string; color: string; title: stri
 }
 
 export const FileTree: React.FC<FileTreeProps> = ({
+  workspace,
   files,
   activePath,
   dirtyPaths,
@@ -398,7 +401,8 @@ export const FileTree: React.FC<FileTreeProps> = ({
                     if (node.kind === "dir") toggleDir(node.path);
                     else onSelectFile(node.path);
                   }}
-                  title={node.path}
+                  {...(node.kind === "file" && fileDrag(workspace, node.path))}
+                  title={isDirty ? `${node.path} · 拖出已保存的版本，不包含未保存的修改` : node.path}
                   className="group relative flex w-full items-center gap-1 rounded px-1.5 py-2 text-left text-[11px] hover:bg-[var(--bg-hover)] sm:py-1"
                   style={{
                     paddingLeft: `${depth * 13 + 6}px`,

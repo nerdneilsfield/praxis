@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { fileDrag } from "../../utils/fileDrag";
 import { DraftReferences } from "./MessageReferenceActions";
 import { messageSender } from "./chatMarkdown";
 import { createPortal } from "react-dom";
@@ -1932,6 +1933,7 @@ export const Composer: React.FC<ComposerProps> = ({
               <button
                 type="button"
                 disabled={!file.path}
+                {...(file.path && fileDrag(workspace, file.path, file.name))}
                 onClick={() => {
                   if (file.path) openWorkspaceFile({ workspace, path: file.path });
                 }}

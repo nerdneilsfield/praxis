@@ -19,6 +19,7 @@ import {
 import {
   assertLocalFileAccess,
   LOCAL_ONLY_ERROR,
+  localDragFile,
   openPathInAllowlistedEditor,
   resolveExternalPath,
 } from "./ipc";
@@ -72,6 +73,16 @@ afterEach(() => {
     const dir = tempDirs.pop();
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("native drag uses an existing file and never resolves a relative renderer path against cwd", () => {
+  const dir = makeTempDir();
+  const file = path.join(dir, "报告 #1.txt");
+  fs.writeFileSync(file, "hello");
+  expect(localDragFile(file)).toBe(file);
+  expect(() => localDragFile(dir)).toThrow();
+  expect(() => localDragFile("package.json")).toThrow();
+  expect(() => localDragFile(path.join(dir, "missing"))).toThrow();
 });
 
 describe("profiles & platform rules", () => {

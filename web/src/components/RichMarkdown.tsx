@@ -4,6 +4,7 @@ import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { Check, ChevronDown, ChevronUp, Code2, Copy, Download, Eye, Maximize2, Pin, X } from "lucide-react";
+import { fileDrag, downloadDragProps } from "../utils/fileDrag";
 import { rawWorkspaceFileUrl } from "../rpc/auth";
 import { useAppStore } from "../stores/app";
 import {
@@ -917,6 +918,7 @@ const MarkdownImage: React.FC<
         }}
         className={`${className ? `${className} ` : ""}cursor-zoom-in transition-opacity hover:opacity-90`}
         title="点击放大预览"
+        {...downloadDragProps(downloadUrl, downloadName)}
         {...props}
       />
       <ZoomLightbox
@@ -976,7 +978,7 @@ function CodeImage({ label, path, workspace, onOpen }: {
         />
       )}
       <span className="flex items-center gap-2 text-xs">
-        <button type="button" onClick={onOpen} title="在文件工作台中打开"
+        <button type="button" onClick={onOpen} {...fileDrag(workspace, path)} title="在文件工作台中打开"
           className="mono min-w-0 flex-1 break-all text-left text-[var(--accent)] hover:underline">
           {external && <span className="mr-1"><Eye size={14} className="mr-1 inline"/>只读预览</span>}
           {failed && <span className="mr-1 text-[var(--text-muted)]">图片加载失败</span>}
@@ -1017,6 +1019,12 @@ const SingleMarkdownBlock: React.FC<{
     katexReady && katexRehypePlugins
       ? katexRehypePlugins
       : EMPTY_REHYPE_PLUGINS;
+
+  const dragFileTarget = (href: string) => {
+    if (!workspace || /^(?!file:)[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith("//")) return {};
+    const { path } = parseWorkspaceLinkTarget(href, workspace, baseDir, true);
+    return path ? fileDrag(workspace, path) : {};
+  };
 
   const openFileTarget = (rawTarget: string | ResolvedFileTarget) => {
     const st = useAppStore.getState();
@@ -1073,6 +1081,7 @@ const SingleMarkdownBlock: React.FC<{
                 <code
                   role="link"
                   tabIndex={0}
+                  {...dragFileTarget(trimmedCode)}
                   onClick={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -1158,6 +1167,7 @@ const SingleMarkdownBlock: React.FC<{
             return (
               <a
                 href={href}
+                {...dragFileTarget(href)}
                 onClick={(e) => {
                   e.preventDefault();
                   openFileTarget(href);

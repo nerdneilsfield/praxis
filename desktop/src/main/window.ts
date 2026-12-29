@@ -562,7 +562,7 @@ function buildConnectingPageDataUrl(profile: ConnectionProfile): string {
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
-function iconPath(): string {
+export function iconPath(): string {
   return path.join(getElectron().app.getAppPath(), "assets", "icon.png");
 }
 

@@ -143,6 +143,7 @@ export interface PraxisDesktopBridge extends DesktopBridgeCapabilities {
   setBusyState(state: DesktopBusyState): void;
   notify(payload: { title: string; body: string; sessionId?: string }): void;
   pickDirectory(): Promise<string | null>;
+  startFileDrag(path: string): Promise<void>;
   revealInFolder(path: string): Promise<{ ok: boolean; error?: string }>;
   openInEditor(
     path: string,

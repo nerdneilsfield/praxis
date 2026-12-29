@@ -1,3 +1,6 @@
+import { statSync } from "node:fs";
+import path from "node:path";
+import { iconPath } from "./window";
 import { spawn } from "node:child_process";
 import type { IpcMainEvent, IpcMainInvokeEvent } from "electron";
 import type {
@@ -123,6 +126,15 @@ export async function openPathInAllowlistedEditor(
   // Fallback strictly to revealing in folder — never call shell.openPath.
   revealFallback(resolved);
   return { ok: true };
+}
+
+export function localDragFile(raw: unknown): string {
+  if (typeof raw !== "string" || !(path.isAbsolute(raw) || raw.startsWith("~/"))) {
+    throw new Error("拖出文件需要完整的本地路径");
+  }
+  const file = raw.startsWith("~/") ? resolveExternalPath(raw) : raw;
+  if (!statSync(file).isFile()) throw new Error("只能拖出文件");
+  return file;
 }
 
 export function registerIpcHandlers(
@@ -452,6 +464,14 @@ export function registerIpcHandlers(
       properties: ["openDirectory", "createDirectory"],
     });
     return result.canceled ? null : (result.filePaths[0] ?? null);
+  });
+
+  ipcMain.handle("desktop:startFileDrag", (event, rawPath: unknown) => {
+    const entry = resolveProfileEntry(event);
+    if (entry?.profile.kind !== "local") throw new Error(LOCAL_ONLY_ERROR);
+    const file = localDragFile(rawPath);
+    const icon = nativeImage.createFromPath(iconPath()).resize({ width: 32, height: 32 });
+    event.sender.startDrag({ file, icon });
   });
 
   ipcMain.handle("desktop:revealInFolder", (event, rawPath: unknown) => {
