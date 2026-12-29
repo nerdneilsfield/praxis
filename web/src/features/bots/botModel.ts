@@ -84,6 +84,16 @@ export function taskPrompt(task: TaskSetup) {
     .join("\n\n");
 }
 
+export function botHref(sessionId: string, sidebar = false) {
+  return `#/bots/${encodeURIComponent(sessionId)}${sidebar ? "?sidebar" : ""}`;
+}
+
+export function leaveSidebarBot() {
+  if (window.location.hash.startsWith("#/bots/") && window.location.hash.endsWith("?sidebar")) {
+    window.location.hash = "";
+  }
+}
+
 export function botName(bot: SessionSummary) {
   return bot.name || bot.title || "未命名 Bot";
 }

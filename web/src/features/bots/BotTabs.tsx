@@ -6,23 +6,21 @@ import type { SessionSummary } from "../../rpc/types.generated";
 import { loadStringArray, saveStringArrayPref, useAppStore } from "../../stores/app";
 import { moveInGroup } from "../../utils/tabOrder";
 import { copyText } from "../../utils/clipboard";
-import { botName, status } from "./botModel";
-
-export function botHref(sessionId: string) {
-  return `#/bots/${encodeURIComponent(sessionId)}`;
-}
+import { botHref, botName, status } from "./botModel";
 
 const tabKey = "praxis-open-bot-tabs";
 
 export function BotTabs({
   bots,
   active,
+  sidebar,
   edit,
   tag,
   duplicate,
 }: {
   bots: SessionSummary[];
   active: SessionSummary;
+  sidebar: boolean;
   edit: (bot: SessionSummary) => void;
   tag: (bot: SessionSummary) => void;
   duplicate: (bot: SessionSummary) => void;
@@ -34,7 +32,7 @@ export function BotTabs({
   const activeRow = useRef<HTMLDivElement>(null);
   const byId = new Map(bots.filter((b) => !b.archived_at).map((b) => [b.session_id, b]));
   const ids = open.filter((id) => byId.has(id));
-  if (!active.archived_at && !ids.includes(current) && window.location.hash === botHref(current))
+  if (!active.archived_at && !ids.includes(current) && window.location.hash === botHref(current, sidebar))
     ids.push(current);
   ids.sort((a, b) => Number(pins.includes(b)) - Number(pins.includes(a)));
   function save(next: string[]) {
@@ -65,11 +63,11 @@ export function BotTabs({
     const keep = ids.filter((id) => !closing.includes(id));
     if (closing.includes(current)) {
       const next = ids.slice(ids.indexOf(current) + 1).find((id) => keep.includes(id)) ?? keep.at(-1);
-      window.location.hash = next ? botHref(next) : "#/bots";
+      window.location.hash = next ? botHref(next, sidebar) : sidebar ? "" : "#/bots";
     }
     save(keep);
   }
-  if (!ids.length) return null;
+  if (!ids.length || (sidebar && ids.length === 1)) return null;
   return (
     <>
       <nav
@@ -102,7 +100,7 @@ export function BotTabs({
                 aria-current={id === current ? "page" : undefined}
                 title={`${name} · ${status(bot)} · ${bot.bot_scope === "workspace" ? bot.workspace : "全局"}`}
                 onClick={() => {
-                  window.location.hash = botHref(id);
+                  window.location.hash = botHref(id, sidebar);
                 }}
               >
                 {pins.includes(id) && <Pin size={12} className="shrink-0" />}

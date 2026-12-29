@@ -1,6 +1,7 @@
 import { workspaceUrl } from "@/rpc/workspaceUrl";
 import { contextMeter } from "./utils/contextMeter";
 import { BotWelcome } from "./features/bots/BotTasks";
+import { leaveSidebarBot } from "./features/bots/botModel";
 import { BotsView } from "./features/bots/BotsView";
 import { HankoMark } from "./components/HankoMark";
 import { PairDevices } from "./components/PairDevices";
@@ -1009,10 +1010,11 @@ export const App: React.FC = () => {
     window.addEventListener("hashchange", update);
     return () => window.removeEventListener("hashchange", update);
   }, []);
-  const botsRoute = /^#\/bots(?:\/([^/]+))?$/.exec(route);
+  const botsRoute = /^#\/bots(?:\/([^/?]+)(\?sidebar)?)?$/.exec(route);
   const activeBot = botsRoute?.[1]
     ? directory?.sessions.find((s) => s.session_id === botsRoute[1] && s.bot_instructions != null)
     : undefined;
+  const sidebarBot = Boolean(activeBot && botsRoute?.[2]);
   const botRoute = botsRoute ? activeBot?.session_id ?? null : undefined;
   React.useLayoutEffect(() => {
     conn.store.setState({ botRoute });
@@ -1123,7 +1125,9 @@ export const App: React.FC = () => {
       );
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
-      if (window.location.hash.startsWith("#/bots") || document.querySelector("dialog[open]")) return;
+      if (document.querySelector("dialog[open]")) return;
+      const toggleSidebar = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b";
+      if (window.location.hash.startsWith("#/bots") && !(sidebarBot && toggleSidebar)) return;
       if (shortcutsOpenRef.current) {
         if (
           e.key === "?" &&
@@ -1145,7 +1149,7 @@ export const App: React.FC = () => {
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         setActiveModal("search");
-      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
+      } else if (toggleSidebar) {
         e.preventDefault();
         const st = conn.store.getState();
         st.setSidebarOpen(window.innerWidth < 768 ? st.panelOverlay !== "left" : !st.sidebarOpen);
@@ -1245,7 +1249,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [cycleDetailLevel, setActiveModal, setViewMode, selectSession]);
+  }, [cycleDetailLevel, setActiveModal, setViewMode, selectSession, sidebarBot]);
 
   const remoteHost = storeRemoteHost || auth?.remote || null;
   useEffect(() => {
@@ -2417,7 +2421,7 @@ export const App: React.FC = () => {
 
   const sessionActionOpen = Boolean(activeModal || advisorState.open || handoffState.open || distillState.open ||
     sendImState.open || automationsOpen || promptAppsOpen || arenaOpen || pinnedAppsOpen || shortcutsOpen);
-  useEffect(closePhoneTools, [closePhoneTools, sessionActionOpen, splitSecondary, panelOverlay]);
+  useEffect(closePhoneTools, [closePhoneTools, sessionActionOpen, splitSecondary, panelOverlay, sidebarBot]);
 
   const isChatStageActive =
     Boolean(botsRoute?.[1]) || (!activeTerminalTab && viewMode === "chat" && Boolean(activeSessionId && activeLive));
@@ -2596,7 +2600,7 @@ export const App: React.FC = () => {
     (activeGitStatus?.untracked?.length ?? 0);
 
   const navigation = {
-    bots: Boolean(botsRoute),
+    bots: Boolean(botsRoute && !sidebarBot),
     host: profileName || (conn.key === "local" ? auth.remote || location.host : hostLabel || conn.label),
     count: decisionCount,
     gateway: !auth.no_auth && conn.key === "local",
@@ -2628,41 +2632,48 @@ export const App: React.FC = () => {
         </Suspense>
       );
 
-  if (botsRoute) {
-    const bots = directory?.sessions.filter((s) => s.bot_instructions != null) ?? [];
-    const active = activeBot;
+  const botView = botsRoute && (
+    <BotsView
+      sidebar={sidebarBot}
+      key={conn.key}
+      mobile={isMobile}
+      chats={sessionsData?.sessions ?? []}
+      onJump={(sid, seq) => void conn.sync.jumpWithinSession(sid, seq)}
+      bots={directory?.sessions.filter(s => s.bot_instructions != null) ?? []}
+      active={activeBot}
+      workspace={selectedWorkspace || activeWorkspace}
+    >
+      {(openPermissions) => activeBot && (
+        <SplitSecondarySessionPane
+          onOpenPermissions={openPermissions}
+          sessionId={activeBot.session_id}
+          fallbackWorkspace={activeBot.workspace}
+          summary={activeBot}
+          onLoadOlder={(sid) => void conn.sync.loadOlderPage(sid)}
+          onReloadLatest={(sid) => void conn.sync.reloadLatestPage(sid)}
+          onStartBtw={startBtwFor}
+          onCancelBtw={(sid, clear) => void cancelBtwFor(sid, clear)}
+          onJumpToSeq={(sid, seq) => void conn.sync.jumpWithinSession(sid, seq)}
+        />
+      )}
+    </BotsView>
+  );
+
+  if (botsRoute && !sidebarBot) {
     return (
       <div className="studio flex h-full min-h-0 flex-col">
         <WorkbenchNav {...navigation} />
         {promptLibrary}
-        <BotsView
-          key={conn.key}
-          mobile={isMobile}
-          chats={sessionsData?.sessions ?? []}
-          onJump={(sid, seq) => void conn.sync.jumpWithinSession(sid, seq)}
-          bots={bots}
-          active={active}
-          workspace={selectedWorkspace || activeWorkspace}
-        >
-          {(openPermissions) => active && (
-            <SplitSecondarySessionPane
-              onOpenPermissions={openPermissions}
-              sessionId={active.session_id}
-              fallbackWorkspace={active.workspace}
-              summary={active}
-              onLoadOlder={(sid) => void conn.sync.loadOlderPage(sid)}
-              onReloadLatest={(sid) => void conn.sync.reloadLatestPage(sid)}
-              onStartBtw={startBtwFor}
-              onCancelBtw={(sid, clear) => void cancelBtwFor(sid, clear)}
-              onJumpToSeq={(sid, seq) => void conn.sync.jumpWithinSession(sid, seq)}
-            />
-          )}
-        </BotsView>
+        {botView}
         <Toaster theme={theme} position={isMobile ? "bottom-center" : "bottom-right"} mobileOffset={{bottom: "calc(6rem + env(safe-area-inset-bottom))"}} />
       </div>
     );
   }
 
+  const selectStage = (mode: typeof viewMode) => {
+    leaveSidebarBot();
+    setViewMode(mode);
+  };
   const utilities = (
     <div className="workspace-utilities" role="group" aria-label="工作台工具">
       <NotificationCenter
@@ -2672,6 +2683,7 @@ export const App: React.FC = () => {
         unreadDone={unreadDone}
         activeSessionId={activeSessionId}
         onJumpToSession={(sid, openDecisions) => {
+          leaveSidebarBot();
           ensureWorkspaceVisibleForSession(sid);
           selectSession(sid);
           setViewMode("chat");
@@ -2683,11 +2695,11 @@ export const App: React.FC = () => {
 
       <WorkbenchMenu
         connectionState={connectionState} connColor={connColor} pinnedAppsCount={pinnedApps.length}
-        onCommand={() => setActiveModal("palette")} onPair={() => setPairOpen(true)}
-        onTerminal={() => void createStandaloneTerminal()}
+        onCommand={() => { leaveSidebarBot(); setActiveModal("palette"); }} onPair={() => setPairOpen(true)}
+        onTerminal={() => { leaveSidebarBot(); void createStandaloneTerminal(); }}
         onOpenPrompts={() => window.dispatchEvent(new CustomEvent("praxis:open-prompts"))} onOpenArena={() => setArenaOpen(true)}
         onOpenPinnedApps={() => setPinnedAppsOpen(true)} onOpenAutomations={() => setAutomationsOpen(true)}
-        onOpenAuth={() => openStatusTab("auth")}
+        onOpenAuth={() => { leaveSidebarBot(); openStatusTab("auth"); }}
         onOpenStatus={() => setActiveModal("status")}
         onOpenHelp={() => setShortcutsOpen(true)}
         onLogout={!auth.no_auth ? handleLogout : undefined}
@@ -2702,7 +2714,7 @@ export const App: React.FC = () => {
         s.bot_instructions != null && !s.archived_at ? count + s.unread_count : count, 0) ?? 0}
       forumUnreadCount={forumUnreadCount}
       gitDirtyCount={gitDirtyCount}
-      onSelectView={setViewMode}
+      onSelectView={selectStage}
     />
   );
 
@@ -2837,12 +2849,13 @@ export const App: React.FC = () => {
             <PanelLeft size={15} />
           </button>
 
-          <button type="button" ref={toolsTrigger} className="flex min-w-0 flex-1 items-center gap-1 text-sm font-medium lg:hidden"
+          {!sidebarBot && <button type="button" ref={toolsTrigger} className="flex min-w-0 flex-1 items-center gap-1 text-sm font-medium lg:hidden"
             aria-label="会话与工作区工具" aria-expanded={phoneTools} onClick={() => setPhoneTools(!phoneTools)}>
             <span className="truncate">{isChatStageActive ? activeSummary?.name || activeSummary?.title || "对话" : activeTerminalTab?.title || STAGE_VIEWS.find(v => v.id === viewMode)?.label}</span>
             <ChevronDown size={14} className={`shrink-0 ${phoneTools ? "rotate-180" : ""}`} />
-          </button>
+          </button>}
         </div>
+        {!sidebarBot && <>
         {phoneTools && <button className="tools-scrim" aria-label="关闭会话工具" onClick={() => setPhoneTools(false)} />}
         <div className="session-tools" ref={toolsPanel} tabIndex={phoneTools ? -1 : undefined}
           role={phoneTools ? "region" : undefined} aria-label={phoneTools ? "工作区与已打开的标签" : undefined}>
@@ -3133,6 +3146,7 @@ export const App: React.FC = () => {
         >
           <PanelRight size={14} />
         </button>
+        </>}
       </WorkbenchNav>
 
       {desktopBridge && gatewayStatus && (
@@ -3181,7 +3195,7 @@ export const App: React.FC = () => {
           </>
         )}
 
-        <main
+        {sidebarBot ? botView : <main
           className="praxis-stage-frame relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:border-x"
           style={{ borderColor: "var(--border-subtle)" }}
           onDragEnter={(e) => {
@@ -3798,10 +3812,10 @@ export const App: React.FC = () => {
               )}
             </>
           ))}
-        </main>
+        </main>}
 
         {/* Right Workbench Drawer (inline + resizable in chat desktop, overlay with backdrop otherwise) */}
-        {rightDrawerOpen && (
+        {!sidebarBot && rightDrawerOpen && (
           <>
             {!dockRight && <div
               data-drawer-overlay
@@ -4016,14 +4030,14 @@ export const App: React.FC = () => {
 
       <nav inert={phoneTools} aria-label="移动端视图切换" className="phone-stage grid shrink-0 grid-cols-6 lg:hidden">
         {STAGE_VIEWS.map(({ id, label }) => {
-          const active = id === (activeTerminalTab ? "terminal" : viewMode);
+          const active = !sidebarBot && id === (activeTerminalTab ? "terminal" : viewMode);
           const count = id === "forum" ? forumUnreadCount : id === "git" ? gitDirtyCount : 0;
           return (
             <button
               key={id}
               type="button"
               aria-current={active ? "page" : undefined}
-              onClick={() => setViewMode(id)}
+              onClick={() => selectStage(id)}
               className="relative flex min-w-0 flex-col items-center justify-center gap-1 rounded-lg sm:flex-row sm:gap-2"
             >
               {renderStageIcon(id, 17)}
@@ -4073,6 +4087,7 @@ export const App: React.FC = () => {
             activeSessionId={activeSessionId}
             sessions={sessionsData?.sessions ?? []}
             onJumpToSession={(sid) => {
+              leaveSidebarBot();
               selectSession(sid);
               setViewMode("chat");
             }}

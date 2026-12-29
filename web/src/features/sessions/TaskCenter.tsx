@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ListChecks } from "lucide-react";
 import { rpc } from "../../rpc/connection";
+import { leaveSidebarBot } from "../bots/botModel";
 import { newClientMsgId } from "../../rpc/client";
 import type { SessionSummary } from "../../rpc/types.generated";
 import { useAppStore, useSuspendNativeBrowser } from "../../stores/app";
@@ -79,6 +80,7 @@ export function TaskCenter({ sessions, waiting }: { sessions: Session[]; waiting
   const children = agents.filter(s => matches(s) && (!parent || s.parent === parent));
   function jump(s: Session) {
     dialog.current?.close();
+    leaveSidebarBot();
     selectSession(s.session_id, { workspace: s.workspace });
     const state = useAppStore.getState();
     state.setViewMode("chat");

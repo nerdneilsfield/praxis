@@ -1,4 +1,4 @@
-import { BotActions, BotTabs, botHref } from "./BotTabs";
+import { BotActions, BotTabs } from "./BotTabs";
 import { TabMenu, type MenuAnchor } from "../../components/TabInteractions";
 import { BotDelivery } from "./BotDelivery";
 import { BotTasks } from "./BotTasks";
@@ -6,6 +6,7 @@ import { BotHistory } from "./BotHistory";
 import { BotSchedules } from "./BotSchedules";
 import {
   activeBots,
+  botHref,
   botName,
   botScope,
   scopeLabel,
@@ -46,6 +47,7 @@ import { workspaceDotColor } from "../../components/TabBar";
 import type { ControlOp, SessionSummary } from "../../rpc/types.generated";
 
 interface BotsViewProps {
+  sidebar: boolean;
   mobile: boolean;
   bots: SessionSummary[];
   chats: SessionSummary[];
@@ -64,7 +66,7 @@ interface BotEditor {
   workspace?: string;
 }
 
-export function BotsView({ mobile, bots, chats, onJump, active, workspace, children }: BotsViewProps) {
+export function BotsView({ sidebar, mobile, bots, chats, onJump, active, workspace, children }: BotsViewProps) {
   const queryClient = useQueryClient();
   const [panel, setPanel] = useState<
     "permissions" | "history" | "tasks" | "schedules" | "receive" | "deliver" | null
@@ -152,7 +154,7 @@ export function BotsView({ mobile, bots, chats, onJump, active, workspace, child
   const previews = useQuery({
     queryKey: ["bot-previews", previewBots.map((bot) => [bot.session_id, bot.last_activity_at])],
     gcTime: 0,
-    enabled: previewBots.length > 0,
+    enabled: !sidebar && previewBots.length > 0,
     queryFn: async () => {
       const { items } = await rpc.call("session/search", {
         scope: { session_ids: previewBots.map((bot) => bot.session_id) },
@@ -254,7 +256,7 @@ export function BotsView({ mobile, bots, chats, onJump, active, workspace, child
       setEditor(null);
       setQuery("");
       setAttentionOnly(false);
-      window.location.hash = botHref(sessionId);
+      window.location.hash = botHref(sessionId, sidebar);
     },
   });
 
@@ -268,10 +270,10 @@ export function BotsView({ mobile, bots, chats, onJump, active, workspace, child
     onSuccess: async (_, { sessionId, archived }) => {
       await queryClient.invalidateQueries({ queryKey: ["sessions"] });
 
-      if (window.location.hash !== botHref(sessionId)) return;
+      if (window.location.hash !== botHref(sessionId, sidebar)) return;
 
       if (archived) {
-        window.location.hash = "#/bots";
+        window.location.hash = sidebar ? "" : "#/bots";
       }
     },
   });
@@ -431,139 +433,143 @@ export function BotsView({ mobile, bots, chats, onJump, active, workspace, child
     );
   }
 
-  return (
-    <div className="flex h-full min-h-0 w-full min-w-0 overflow-hidden bg-[var(--bg-shell)]">
-      <aside
-        className={`${active ? "hidden md:flex" : "flex"} bot-library min-h-0 w-full shrink-0 flex-col border-r bg-[var(--bg-shell)] md:w-64 lg:w-[272px]`}
-        style={{ borderColor: "var(--border-subtle)" }}
-      >
-        <div className="shrink-0 px-3 pb-2 pt-3">
-          <div className="flex items-center gap-1">
-            <select
-              aria-label="筛选 Bot 工作区"
-              title={scope === "global" ? "全局" : scope || "全部 Bot"}
-              value={scope}
-              onChange={(e) => selectScope(e.target.value)}
-              className="min-w-0 flex-1 truncate rounded-lg bg-transparent px-1 py-2 text-base font-semibold hover:bg-[var(--bg-hover)]"
-            >
-              <option value="">全部 Bot</option>
-              <option value="global">全局</option>
-              {paths.map((path) => (
-                <option key={path} value={path}>
-                  {scopeName(path)}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              aria-label="搜索 Bot"
-              title="搜索 Bot"
-              aria-expanded={searchOpen}
-              className="grid size-9 shrink-0 place-items-center rounded-full hover:bg-[var(--bg-hover)] aria-expanded:bg-[var(--accent-soft)]"
-              onClick={() => {
-                setSearchOpen(!searchOpen);
-                setQuery("");
-              }}
-            >
-              <Search size={17} />
-            </button>
-            <button
-              type="button"
-              aria-label="新建 Bot"
-              title="新建 Bot"
-              onClick={() => setLibraryOpen(true)}
-              className="grid size-9 shrink-0 place-items-center rounded-full bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]"
-            >
-              <Plus size={19} />
-            </button>
-          </div>
-          {searchOpen && (
-            <input
-              autoFocus
-              type="search"
-              aria-label="搜索 Bot"
-              placeholder="名称、工作区、职责或标签"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape" && !query) setSearchOpen(false);
-              }}
-              className="mt-2 w-full rounded-lg bg-[var(--bg-input)] px-3 py-2 text-sm"
-            />
-          )}
-          {(attention.length > 0 || attentionOnly) && (
-            <button
-              type="button"
-              aria-pressed={attentionOnly}
-              onClick={() => setAttentionOnly(!attentionOnly)}
-              className="mt-1 rounded-md px-2 py-1 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]"
-            >
-              {attentionOnly ? "显示全部" : `待关注 ${attention.length}`}
-            </button>
-          )}
-        </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
-          {mobile && !available.length && !query && !attentionOnly ? (
-            starters
-          ) : listed.length ? (
-            listed.map(renderBot)
-          ) : (
-            <p className="py-6 text-center text-sm text-[var(--text-muted)]">
-              {query ? "没有匹配的 Bot" : attentionOnly ? "没有待关注事项" : "暂无 Bot"}
-            </p>
-          )}
-          {archived.length > 0 && (
-            <div className="mt-4">
-              <button
-                type="button"
-                aria-expanded={showArchived || Boolean(active?.archived_at) || !!query}
-                onClick={() => setShowArchived((value) => !value)}
-                className="flex min-h-9 w-full items-center gap-1.5 rounded-md px-2 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/5"
-                style={{ color: "var(--text-muted)" }}
-              >
-                <Archive size={13} />
-                已归档
-                <span className="tabular ml-auto text-[11px]">{archived.length}</span>
-              </button>
-              {(showArchived || active?.archived_at || query) && (
-                <div className="mt-1 space-y-0.5">{archived.map(renderBot)}</div>
-              )}
-            </div>
-          )}
-          {mobile && !active && available.length > 0 && (
-            <details className="mt-2 border-t border-[var(--border-subtle)] px-2">
-              <summary className="cursor-pointer py-3 text-sm text-[var(--text-secondary)]">工作动态</summary>
-              {results}
-            </details>
-          )}
-        </div>
-        <footer className="flex items-center gap-1 border-t border-[var(--border-subtle)] px-3 py-2 text-xs text-[var(--text-muted)]">
+  const directory = !sidebar && (
+    <aside
+      className={`${active ? "hidden md:flex" : "flex"} bot-library min-h-0 w-full shrink-0 flex-col border-r bg-[var(--bg-shell)] md:w-64 lg:w-[272px]`}
+      style={{ borderColor: "var(--border-subtle)" }}
+    >
+      <div className="shrink-0 px-3 pb-2 pt-3">
+        <div className="flex items-center gap-1">
+          <select
+            aria-label="筛选 Bot 工作区"
+            title={scope === "global" ? "全局" : scope || "全部 Bot"}
+            value={scope}
+            onChange={(e) => selectScope(e.target.value)}
+            className="min-w-0 flex-1 truncate rounded-lg bg-transparent px-1 py-2 text-base font-semibold hover:bg-[var(--bg-hover)]"
+          >
+            <option value="">全部 Bot</option>
+            <option value="global">全局</option>
+            {paths.map((path) => (
+              <option key={path} value={path}>
+                {scopeName(path)}
+              </option>
+            ))}
+          </select>
           <button
             type="button"
-            onClick={() => setPanel("receive")}
-            className="flex min-h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 hover:bg-[var(--bg-hover)]"
+            aria-label="搜索 Bot"
+            title="搜索 Bot"
+            aria-expanded={searchOpen}
+            className="grid size-9 shrink-0 place-items-center rounded-full hover:bg-[var(--bg-hover)] aria-expanded:bg-[var(--accent-soft)]"
+            onClick={() => {
+              setSearchOpen(!searchOpen);
+              setQuery("");
+            }}
           >
-            <ArrowLeftRight size={14} /> 跨机接收
+            <Search size={17} />
           </button>
-          {remoteHost && (
-            <span className="ml-auto truncate" title={remoteHost}>
-              {remoteHost}
-            </span>
-          )}
-        </footer>
-      </aside>
+          <button
+            type="button"
+            aria-label="新建 Bot"
+            title="新建 Bot"
+            onClick={() => setLibraryOpen(true)}
+            className="grid size-9 shrink-0 place-items-center rounded-full bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]"
+          >
+            <Plus size={19} />
+          </button>
+        </div>
+        {searchOpen && (
+          <input
+            autoFocus
+            type="search"
+            aria-label="搜索 Bot"
+            placeholder="名称、工作区、职责或标签"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && !query) setSearchOpen(false);
+            }}
+            className="mt-2 w-full rounded-lg bg-[var(--bg-input)] px-3 py-2 text-sm"
+          />
+        )}
+        {(attention.length > 0 || attentionOnly) && (
+          <button
+            type="button"
+            aria-pressed={attentionOnly}
+            onClick={() => setAttentionOnly(!attentionOnly)}
+            className="mt-1 rounded-md px-2 py-1 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]"
+          >
+            {attentionOnly ? "显示全部" : `待关注 ${attention.length}`}
+          </button>
+        )}
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-4">
+        {mobile && !available.length && !query && !attentionOnly ? (
+          starters
+        ) : listed.length ? (
+          listed.map(renderBot)
+        ) : (
+          <p className="py-6 text-center text-sm text-[var(--text-muted)]">
+            {query ? "没有匹配的 Bot" : attentionOnly ? "没有待关注事项" : "暂无 Bot"}
+          </p>
+        )}
+        {archived.length > 0 && (
+          <div className="mt-4">
+            <button
+              type="button"
+              aria-expanded={showArchived || Boolean(active?.archived_at) || !!query}
+              onClick={() => setShowArchived((value) => !value)}
+              className="flex min-h-9 w-full items-center gap-1.5 rounded-md px-2 text-xs font-medium hover:bg-black/5 dark:hover:bg-white/5"
+              style={{ color: "var(--text-muted)" }}
+            >
+              <Archive size={13} />
+              已归档
+              <span className="tabular ml-auto text-[11px]">{archived.length}</span>
+            </button>
+            {(showArchived || active?.archived_at || query) && (
+              <div className="mt-1 space-y-0.5">{archived.map(renderBot)}</div>
+            )}
+          </div>
+        )}
+        {mobile && !active && available.length > 0 && (
+          <details className="mt-2 border-t border-[var(--border-subtle)] px-2">
+            <summary className="cursor-pointer py-3 text-sm text-[var(--text-secondary)]">工作动态</summary>
+            {results}
+          </details>
+        )}
+      </div>
+      <footer className="flex items-center gap-1 border-t border-[var(--border-subtle)] px-3 py-2 text-xs text-[var(--text-muted)]">
+        <button
+          type="button"
+          onClick={() => setPanel("receive")}
+          className="flex min-h-8 shrink-0 items-center gap-1.5 rounded-lg px-2 hover:bg-[var(--bg-hover)]"
+        >
+          <ArrowLeftRight size={14} /> 跨机接收
+        </button>
+        {remoteHost && (
+          <span className="ml-auto truncate" title={remoteHost}>
+            {remoteHost}
+          </span>
+        )}
+      </footer>
+    </aside>
+  );
+
+  return (
+    <div className="flex h-full min-h-0 w-full min-w-0 overflow-hidden bg-[var(--bg-shell)]">
+      {directory}
 
       {active ? (
         <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          <BotTabs bots={bots} active={active} edit={editBot} tag={setTagEditor} duplicate={duplicateBot} />
+          <BotTabs sidebar={sidebar} bots={bots} active={active} edit={editBot} tag={setTagEditor} duplicate={duplicateBot} />
           <header
             className="bots-toolbar flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b px-2 py-1.5 md:px-4"
             style={{ borderColor: "var(--border-subtle)" }}
           >
             <a
-              href="#/bots"
-              aria-label="返回 Bot 列表"
-              title="返回 Bot 列表"
+              href={sidebar ? "#" : "#/bots"}
+              aria-label={sidebar ? "返回工作台" : "返回 Bot 列表"}
+              title={sidebar ? "返回工作台" : "返回 Bot 列表"}
               className="inline-flex size-9 shrink-0 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
             >
               <ChevronLeft size={19} />

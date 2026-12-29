@@ -159,6 +159,7 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
   gitDirtyCount,
   onSelectView,
 }) => {
+  const inBot = useAppStore((s) => Boolean(s.botRoute));
   const stageNavExpanded = useAppStore((s) => s.stageNavExpanded);
   const setStageNavExpanded = useAppStore((s) => s.setStageNavExpanded);
 
@@ -174,7 +175,7 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
   return (
     <nav aria-label="主工作台视图切换" className="stage-rail hidden shrink-0 lg:flex" data-expanded={stageNavExpanded}>
       {STAGE_VIEWS.map(item => {
-        const active = item.id === (hasActiveTerminalTab ? "terminal" : viewMode);
+        const active = !inBot && item.id === (hasActiveTerminalTab ? "terminal" : viewMode);
         const badge = getBadge(item.id);
         return (
           <React.Fragment key={item.id}>
@@ -186,7 +187,7 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
               {badge > 0 && <span className="stage-count tabular">{badge > 99 ? "99+" : badge}</span>}
             </button>
             {item.id === "chat" && (
-              <button type="button" onClick={() => { window.location.hash = "/bots"; }}
+              <button type="button" aria-current={inBot ? "page" : undefined} onClick={() => { window.location.hash = "/bots"; }}
                 title={botUnreadCount ? `Bots · ${botUnreadCount} 条未读` : "Bots"} aria-label="Bots">
                 <Bot size={17} />
                 {stageNavExpanded && <span>Bots</span>}

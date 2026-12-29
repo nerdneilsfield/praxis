@@ -39,6 +39,7 @@ import {
   type SidebarSessionFilter,
   tabSession,
 } from "../../stores/app";
+import { activeBots, botHref, botName, botScope, leaveSidebarBot, needsAttention, scopeLabel } from "../bots/botModel";
 import { TaskCenter } from "./TaskCenter";
 import { workspaceDotColor } from "../../components/TabBar";
 import { copyText } from "../../utils/clipboard";
@@ -132,6 +133,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
       return out;
     }),
   );
+  const botRoute = useAppStore((s) => s.botRoute);
   const selectSession = useAppStore((s) => s.selectSession);
   const openTerminalTab = useAppStore((s) => s.openTerminalTab);
   const setSelectedWorkspace = useAppStore((s) => s.setSelectedWorkspace);
@@ -167,7 +169,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
   const [hiddenMatches, setHiddenMatches] = useState<string[]>([]);
   const searching = Boolean(filter.trim());
   const closed = new Set(searching ? hiddenMatches : collapsed);
-  function toggleWorkspace(path: string) {
+  function toggleGroup(path: string) {
     const next = new Set(closed);
     if (next.has(path)) next.delete(path);
     else next.add(path);
@@ -337,6 +339,14 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
   });
 
   const allSessions = useMemo(() => (sessionsData?.sessions ?? []).filter((s) => s.bot_instructions == null), [sessionsData]);
+  const shortcuts = useMemo(() => {
+    const bots = (sessionsData?.sessions ?? []).filter(s => s.bot_instructions != null && (
+      !selectedWorkspace || s.bot_scope === "global" || s.workspace === selectedWorkspace || s.session_id === botRoute
+    ));
+    const sorted = activeBots(bots, pinnedSessions, "");
+    const count = sorted.filter(s => pinnedSessions.includes(s.session_id)).length + 3;
+    return sorted.filter((s, index) => index < count || s.session_id === botRoute);
+  }, [sessionsData, selectedWorkspace, pinnedSessions, botRoute]);
   const sessionsById = useMemo(() => {
     const map = new Map<string, SessionSummary>();
     for (const s of allSessions) map.set(s.session_id, s);
@@ -724,6 +734,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
           ? { workspace: ws, worktree: true, branch: trimmedBranch }
           : { workspace: ws },
       );
+      leaveSidebarBot();
       selectSession(created.session_id, {
         workspace: created.workspace || ws,
       });
@@ -777,6 +788,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
         rows: 32,
       });
       const cleanShell = info.shell.replace(/\/+$/, "").split("/").pop() || info.shell || "shell";
+      leaveSidebarBot();
       openTerminalTab({
         id: info.terminal_id,
         title: info.title || cleanShell,
@@ -833,6 +845,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
         session_id: sessionId,
         workspace: sourceWorkspace,
       });
+      leaveSidebarBot();
       selectSession(res.session_id, {
         workspace: res.workspace || sourceWorkspace,
       });
@@ -1021,6 +1034,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                     : [...selected, s.session_id]);
                   return;
                 }
+                leaveSidebarBot();
                 selectSession(s.session_id, { workspace: s.workspace });
                 if (window.innerWidth < 768) setSidebarOpen(false);
               }}
@@ -1348,10 +1362,10 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
         </div>
       </div>
       {children}
-      <a href="#/bots" onClick={() => { if (window.innerWidth < 768) setSidebarOpen(false); }}
+      {!shortcuts.length && <a href="#/bots" onClick={() => { if (window.innerWidth < 768) setSidebarOpen(false); }}
         className="mx-3 flex min-h-9 items-center gap-2 rounded-lg px-2 text-sm hover:bg-[var(--bg-hover)] lg:hidden">
         <Bot size={16} /> Bots
-      </a>
+      </a>}
       <div className="library-actions">
         <div className="flex items-center gap-1">
           {/* Split New-Session Button + Worktree / ACP Popover */}
@@ -1532,6 +1546,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                   onClick={() => {
                     setNewMenuOpen(false);
                     setWorktreeOpen(false);
+                    leaveSidebarBot();
                     setActiveModal("external");
                     if (window.innerWidth < 768) setSidebarOpen(false);
                   }}
@@ -1545,6 +1560,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                   onClick={() => {
                     setNewMenuOpen(false);
                     setWorktreeOpen(false);
+                    leaveSidebarBot();
                     openNewAcpModal(createWorkspace || defaultTargetWorkspace || null);
                   }}
                   className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
@@ -1613,6 +1629,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
           <Search size={15} />
           <input type="search" value={filter} onChange={e => { setFilter(e.target.value); setHiddenMatches([]); }} placeholder="筛选会话" aria-label="筛选会话" />
           <button title="搜历史 (⌘ / Ctrl Shift F)" aria-label="搜历史" onClick={() => {
+            leaveSidebarBot();
             setActiveModal("search");
             if (window.innerWidth < 768) setSidebarOpen(false);
           }}><History size={16} /></button>
@@ -1685,6 +1702,35 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
           }
         }}
       >
+        {!selected && !searching && sidebarFilter === "all" && !group && shortcuts.length > 0 && (
+          <section aria-label="常用 Bot" className="mb-3">
+            <div className="mb-1 flex min-h-6 items-center gap-1 px-2 text-xs font-medium text-[var(--text-muted)]">
+              <button type="button" aria-expanded={!closed.has("bots")} onClick={() => toggleGroup("bots")}
+                className="flex min-h-6 flex-1 items-center gap-1 rounded hover:bg-[var(--bg-hover)]">
+                <ChevronRight size={13} className={closed.has("bots") ? "" : "rotate-90"} />常用 Bot
+              </button>
+              <a href="#/bots" onClick={() => { if (window.innerWidth < 768) setSidebarOpen(false); }}
+                className="flex min-h-6 items-center rounded px-1 hover:text-[var(--accent)]">全部 Bot<ChevronRight size={12} /></a>
+            </div>
+            {!closed.has("bots") && shortcuts.map(bot => {
+              const id = bot.session_id;
+              const current = id === botRoute;
+              const path = botScope(bot);
+              return (
+                <a key={id} href={botHref(id, true)} aria-current={current ? "page" : undefined}
+                  onClick={() => { if (window.innerWidth < 768) setSidebarOpen(false); }}
+                  className="session-row flex min-w-0 items-center gap-2 px-2 aria-[current=page]:bg-[var(--bg-active)]"
+                  title={`${botName(bot)} · ${path === "global" ? "全局" : path}`}>
+                  <Bot size={16} className="shrink-0" style={{ color: workspaceDotColor(id) }} />
+                  <span className="truncate">{botName(bot)}</span>
+                  {pinnedSessions.includes(id) && <Pin size={11} className="shrink-0 text-[var(--text-muted)]" />}
+                  <span className="ml-auto max-w-[40%] truncate text-[11px] text-[var(--text-muted)]">{scopeLabel(path)}</span>
+                  {needsAttention(bot) && <span className="size-1.5 shrink-0 rounded-full bg-[var(--accent)]" aria-label="待关注" />}
+                </a>
+              );
+            })}
+          </section>
+        )}
         {isLoading ? (
           <div className="space-y-2 p-2">
             {[1, 2, 3, 4].map((i) => (
@@ -1772,7 +1818,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                     type="button"
                     aria-expanded={!closed.has(proj)}
                     aria-label={`${closed.has(proj) ? "展开" : "收起"}工作区 ${shortDir(proj)}`}
-                    onClick={() => toggleWorkspace(proj)}
+                    onClick={() => toggleGroup(proj)}
                     className="flex min-h-8 min-w-0 flex-1 items-center gap-1 rounded pr-1 text-left hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] sm:min-h-6"
                   >
                     <ChevronRight size={13} className={`shrink-0 transition-transform ${closed.has(proj) ? "" : "rotate-90"}`} />
@@ -1793,7 +1839,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                     </button>
                     <button
                       type="button"
-                      onClick={() => openNewAcpModal(proj)}
+                      onClick={() => { leaveSidebarBot(); openNewAcpModal(proj); }}
                       className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
                       title={`在 ${shortDir(proj)} 新建 ACP 会话`}
                       aria-label={`在 ${shortDir(proj)} 新建 ACP 会话`}
