@@ -32,7 +32,7 @@ test("ACP progress replaces snapshots and replay keeps the plan between segments
   expect(buildTimelineItems(events, DETAIL_PRESETS.compact)[1]).toMatchObject({ running: true, output: "latest" });
   expect(buildTimelineItems([...events, end, finished], DETAIL_PRESETS.compact)).toMatchObject([
     { kind: "assistant", text: "A" }, { kind: "exec", running: false, output: "final" },
-    { kind: "notice", text: expect.stringContaining("check") }, { kind: "assistant", text: "B" },
+    { kind: "notice", text: expect.stringContaining("check") }, { kind: "assistant", text: "B", sourceSeqs: [8] },
   ]);
 });
 

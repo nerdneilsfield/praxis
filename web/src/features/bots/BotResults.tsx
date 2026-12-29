@@ -1,3 +1,4 @@
+import { CopyMessageId } from "../chat/MessageReferenceActions";
 import { useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { CalendarClock, ChevronRight, RefreshCw } from "lucide-react";
@@ -186,6 +187,7 @@ function Delivery({
             <a className={action} href={`#/bots/${hit.session_id}`}>
               打开对话
             </a>
+            <CopyMessageId sessionId={hit.session_id} seq={hit.seq} className={action} />
             <select
               className="min-w-0 max-w-full rounded border border-[var(--border-default)] bg-[var(--bg-input)] p-1.5"
               aria-label="跟进 Bot"

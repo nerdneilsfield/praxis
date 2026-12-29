@@ -45,7 +45,9 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import { rpc } from "../../rpc/connection";
+import { rpc, showConnectedSession, useConnection } from "../../rpc/connection";
+import { CopyMessageId } from "../chat/MessageReferenceActions";
+import { messageReferences, readMessage } from "../chat/messageReference";
 import type {
   McpTool,
   ForumPostSummary,
@@ -326,6 +328,7 @@ export const Modals: React.FC<{
   onRunSlashCommand: (cmdText: string) => void;
 }> = ({ onJumpToSeq, onRunSlashCommand }) => {
   const queryClient = useQueryClient();
+  const conn = useConnection();
   const activeModal = useAppStore((s) => s.activeModal);
   const newAcpWorkspace = useAppStore((s) => s.newAcpWorkspace);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
@@ -366,6 +369,7 @@ export const Modals: React.FC<{
   const [searchSort, setSearchSort] = useState<SearchSort>("relevance");
   const [excludeBots, setExcludeBots] = useState(false);
   const [searchKinds, setSearchKinds] = useState<string[]>([]);
+  const [reference, setReference] = useState<Awaited<ReturnType<typeof readMessage>>>();
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
   const [memoryHits, setMemoryHits] = useState<MemoryInfo[]>([]);
   const [forumHits, setForumHits] = useState<ForumPostSummary[]>([]);
@@ -581,6 +585,7 @@ export const Modals: React.FC<{
   const close = () => {
     searchReqIdRef.current += 1;
     setSearching(false);
+    setReference(undefined);
     setConfirmStopDaemon(false);
     setActiveModal(null);
   };
@@ -1233,6 +1238,7 @@ export const Modals: React.FC<{
       setSearching(false);
       setSubmittedSearchQuery("");
       setSearchHits([]);
+      setReference(undefined);
       setMemoryHits([]);
       setForumHits([]);
       setForumTotal(0);
@@ -1254,6 +1260,13 @@ export const Modals: React.FC<{
 
       setSearching(true);
       try {
+        const [ref] = messageReferences(q);
+        if (ref?.id === q) {
+          const message = await readMessage(conn, ref);
+          if (reqId !== searchReqIdRef.current) return;
+          setReference(message);
+          return;
+        }
         if (scopeMode === "forum") {
           const offset = append ? forumHits.length : 0;
           const forumRes = await rpc.call("forum/list", {
@@ -1369,7 +1382,7 @@ export const Modals: React.FC<{
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.nativeEvent.isComposing) void runSearch(false);
                 }}
-                placeholder='关键词、"短语"、-排除词、contains:子串、since:7d'
+                placeholder={searchScope === "all" ? "关键词或全局消息 ID" : '关键词、"短语"、-排除词、contains:子串、since:7d'}
                 className="w-full rounded-md border py-1.5 pl-8 pr-3 text-sm"
                 style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
               />
@@ -1484,7 +1497,21 @@ export const Modals: React.FC<{
         </div>
 
         <div className="divide-y p-2 text-xs" style={{ borderColor: "var(--border-subtle)" }}>
-          {!memoryHits.length && visibleForumHits.length === 0 && visibleSessionHits.length === 0 ? (
+          {reference ? (
+            <div className="space-y-2 p-2">
+              <p className="break-all text-[var(--text-muted)]">{reference.source.label} · {reference.event.at} · #{reference.event.seq}</p>
+              <div className="max-h-[45vh] overflow-y-auto whitespace-pre-wrap break-words text-sm">{reference.text || "此消息没有文字"}</div>
+              <button type="button" className="rounded bg-[var(--accent-soft)] px-3 py-2 text-[var(--accent)]" onClick={() => {
+                if (reference.source.client.getInitInfo() !== reference.auth ||
+                    !showConnectedSession(reference.source, reference.session_id)) {
+                  pushToast("error", "来源主机已断开");
+                  return;
+                }
+                close();
+                void reference.source.sync.jumpWithinSession(reference.session_id, reference.event.seq);
+              }}>打开原消息</button>
+            </div>
+          ) : !memoryHits.length && visibleForumHits.length === 0 && visibleSessionHits.length === 0 ? (
             <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
               {searching ? "正在搜索…" : submittedSearchQuery ? "没有找到匹配内容" : "输入关键词搜索历史、当前工作区与全局记忆、论坛和收藏。选择事件类型后可直接搜索。"}
             </div>
@@ -1672,6 +1699,8 @@ export const Modals: React.FC<{
                         {renderHighlightedSnippet(hit.snippet, hit.match_ranges)}
                       </div>
                     </button>
+                    {hit.kind !== "title" && <CopyMessageId sessionId={hit.session_id} seq={hit.seq}
+                      className="float-right px-2 py-1 text-xs text-[var(--accent)] hover:underline" />}
                     <HistoryEvidence hit={hit} jump={seq => {
                       close();
                       onJumpToSeq(hit.session_id, seq);

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
+import { CopyMessageId } from "../chat/MessageReferenceActions";
 import { X } from "lucide-react";
 import { rpc } from "../../rpc/connection";
 import type { SessionSummary } from "../../rpc/types.generated";
@@ -114,7 +115,8 @@ export function BotHistory({ bot, onClose, onJump }: BotHistoryProps) {
               <p className="mt-2 whitespace-pre-wrap leading-relaxed [overflow-wrap:anywhere]">
                 {hit.snippet}
               </p>
-              <div className="flex justify-end gap-2">
+              <div className="flex flex-wrap justify-end gap-2">
+                {hit.kind !== "title" && <CopyMessageId sessionId={hit.session_id} seq={hit.seq} className="min-h-9 px-1 text-xs" />}
                 <button
                   className="min-h-11 px-2"
                   onClick={() => {

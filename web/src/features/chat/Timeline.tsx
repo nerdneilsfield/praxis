@@ -1,3 +1,4 @@
+import { CopyMessageId } from "./MessageReferenceActions";
 import { BotDraftDialog, BotDraftSource } from "./BotDraft";
 import { activityText } from "../../utils/activity";
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -296,7 +297,7 @@ type TimelineItem =
       from?: string;
       at?: string;
     }
-  | { kind: "assistant"; seq: number; turnId: string; text: string; media?: AssistantMedia[]; reasoning?: string; at?: string }
+  | { kind: "assistant"; seq: number; sourceSeqs?: number[]; turnId: string; text: string; media?: AssistantMedia[]; reasoning?: string; at?: string }
   | ExecPair
   | { kind: "exec_group"; seq: number; at?: string; items: ExecPair[] }
   | {
@@ -479,7 +480,7 @@ function parseExecutionOutput(raw: unknown): {
 
 export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): TimelineItem[] {
   const raw: TimelineItem[] = [];
-  let lastAssistant: { turnId: string; text: string } | undefined;
+  let lastAssistant: Extract<TimelineItem, { kind: "assistant" }> | undefined;
   const startedMap = new Map<string, number>();
 
   interface PendingTurnChanges {
@@ -581,18 +582,19 @@ export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailCo
       case "model_output": {
         const { text: body, reasoning } = extractAssistantFromModelOutput(ev.payload);
         const text = body.trim() ? body : "";
-        if (text) lastAssistant = { turnId: ev.turn_id, text };
         const media = assistantMedia(Array.isArray(ev.payload) ? ev.payload : p.output);
         if (text || media.length || (reasoning && cfg.showThinking)) {
-          raw.push({
-            kind: "assistant",
+          const reply = {
+            kind: "assistant" as const,
             seq: ev.seq,
             turnId: ev.turn_id,
             text,
             media,
             reasoning,
             at: ev.at,
-          });
+          };
+          if (text) lastAssistant = reply;
+          raw.push(reply);
         }
         break;
       }
@@ -601,6 +603,7 @@ export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailCo
         // Timeline pages can contain only the summary, while subscriptions replay segments.
         const alreadyShown = lastAssistant?.turnId === ev.turn_id &&
           (p.acp === true || lastAssistant.text.trim() === text.trim());
+        if (alreadyShown && lastAssistant) lastAssistant.sourceSeqs = [ev.seq];
         if (text.trim() && !alreadyShown) {
           raw.push({ kind: "assistant", seq: ev.seq, turnId: ev.turn_id, text, at: ev.at });
         }
@@ -1738,7 +1741,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
       event.preventDefault();
       if (item.kind === "user" || item.kind === "assistant") onMenu(event, item);
     };
-    const exportActions = item.kind === "user" || (item.kind === "assistant" && item.text) ? (
+    const exportActions = item.kind === "user" || item.kind === "assistant" ? (
       <div className={`flex items-center gap-1 ${exportSelecting ? "" : "opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100"}`}>
         <button type="button" aria-label="更多消息操作" onMouseDown={(event) => event.preventDefault()} className="rounded px-1 hover:bg-[var(--bg-hover)]"
           onClick={(event) => onMenu(event, item)}>•••</button>
@@ -3390,8 +3393,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     const idx = items.findIndex(
       (it) =>
         ("seq" in it && it.seq === highlightSeq) ||
-        (it.kind === "workspace_changed" &&
-          Boolean(it.sourceSeqs?.includes(highlightSeq))),
+        ("sourceSeqs" in it && Boolean(it.sourceSeqs?.includes(highlightSeq))),
     );
     if (idx >= 0) {
       scrollToItemIndex(idx, "center");
@@ -3723,6 +3725,8 @@ export const Timeline: React.FC<TimelineProps> = ({
   });
   const [menu, setMenu] = useState<{ message: Message; selection: string; x: number; y: number }>();
   const [handoff, setHandoff] = useState<{ message: Message; selection: string }>();
+  const quoteText = menu?.selection || (menu?.message.kind === "user"
+    ? parseUserAttachments(menu.message.text).body : menu?.message.text);
   const inBot = useAppStore((s) => s.botRoute === sessionId);
   const [preview, setPreview] = useState<Preview>();
   useSuspendNativeBrowser(Boolean(menu || preview || handoff));
@@ -3822,6 +3826,9 @@ export const Timeline: React.FC<TimelineProps> = ({
               <button onClick={async () => {
                 if (!await copyText(menu.selection || menu.message.text)) pushToast("error", "复制失败");
               }}>{menu.selection ? "复制选区" : "复制"}</button>
+              <CopyMessageId sessionId={sessionId} seq={menu.message.seq} />
+              {quoteText?.trim() && <CopyMessageId sessionId={sessionId} seq={menu.message.seq}
+                text={quoteText} selection={Boolean(menu.selection)} />}
               {!inBot && <button onClick={() => setHandoff(menu)}>交给 Bot</button>}
               <button onClick={() => downloadChat(sessionId, [menu.message], true)}>导出 Markdown</button>
               <button onClick={() => selectExport(menu.message)}>{exportSelection.has(menu.message.seq) ? "取消选择" : "多选导出"}</button>
@@ -4071,8 +4078,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                 const isHighlighted = Boolean(
                   (highlightSeq &&
                     (("seq" in item && item.seq === highlightSeq) ||
-                      (item.kind === "workspace_changed" &&
-                        item.sourceSeqs?.includes(highlightSeq)))) ||
+                      ("sourceSeqs" in item && item.sourceSeqs?.includes(highlightSeq)))) ||
                     (tocHighlightSeq !== null && "seq" in item && item.seq === tocHighlightSeq),
                 );
                 const isSearchActiveMatch = searchOpen && vRow.index === activeMatchItemIndex;

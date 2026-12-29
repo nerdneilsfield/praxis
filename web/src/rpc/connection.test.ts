@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { memoryStorage, useAppStore } from "../stores/app";
+import { insertQuote, messageId, messageReferences, readMessage } from "../features/chat/messageReference";
 import { checkReply } from "./replies";
 import type { RpcSocket } from "./client";
 import {
@@ -71,6 +72,7 @@ class FakeSocket implements RpcSocket {
 /** A daemon that answers just enough of the protocol for the sync manager to attach. */
 class FakeHost {
   readonly sockets: FakeSocket[] = [];
+  identity = "same-host";
   identityFailures = 0;
   readonly history: Record<string, SessionEvent[]> = {};
   readonly hold = new Set<string>();
@@ -94,7 +96,7 @@ class FakeHost {
         if(this.identityFailures>0){
           this.identityFailures--;
           socket.onmessage?.({data:JSON.stringify({id,error:{code:-32000,message:"temporary"}})});
-        }else reply({public_key:"same-host"});
+        }else reply({public_key:this.identity});
         break;
       case "initialize":
         reply({ protocol: PRAXIS_PROTOCOL_VERSION });
@@ -104,6 +106,9 @@ class FakeHost {
         break;
       case "session/subscribe":
         reply(`session:${String(params.session_id)}`);
+        break;
+      case "session/historyAround":
+        reply({ session_id: params.session_id, events: this.history[String(params.session_id)] ?? [] });
         break;
       case "session/historyPage":
         reply({ events: this.history[String(params.session_id)] ?? [], has_more: false });
@@ -363,6 +368,35 @@ test("closing one instance leaves the other running, and uploads stay per instan
   expect(uploadB.signal.aborted).toBe(false);
 });
 
+
+test("a global message reference reads only the connected source and preserves the destination", async () => {
+  const hostA = new FakeHost();
+  const hostB = new FakeHost();
+  hostA.identity = "alpha_A-1";
+  hostB.identity = "beta";
+  hostA.history.same = [event(2, "adjacent"), event(3, "from A\nsecond line")];
+  hostB.history.same = [event(3, "from B")];
+  const a = openConnection({ key: "host-a", platform, socketFactory: () => hostA.socket() }, workbenchConnections);
+  const b = openConnection({ key: "host-b", platform, socketFactory: () => hostB.socket() }, workbenchConnections);
+  a.start();
+  b.start();
+  await until(() => a.instanceKey === hostA.identity && b.instanceKey === hostB.identity, "two host identities");
+  const id = await messageId(a, "same", 3);
+  expect(id).not.toBe(await messageId(b, "same", 3));
+  const draft = `比较 ${id} 和 ${id}0`;
+  const [ref] = messageReferences(draft);
+  const { source, text } = await readMessage(b, ref);
+  expect(source).toBe(a);
+  expect(text).toBe("from A\nsecond line");
+  const quoted = insertQuote(draft, ref, text);
+  expect(quoted).toContain(`> ${id}\n> from A\n> second line\n\n 和 ${id}0`);
+  expect(messageReferences(quoted).map(r => r.seq)).toEqual([30]);
+  expect(b.isPresented()).toBe(true);
+  await expect(readMessage(b, { ...ref, seq: 4 })).rejects.toThrow("未找到");
+  closeConnection(a.key);
+  await expect(readMessage(b, ref)).rejects.toThrow("来源主机未连接");
+  expect(hostB.sockets[0].count("session/historyAround")).toBe(0);
+});
 
 test("an attached owner answers and checks only the target even with identical decision IDs", async () => {
   const hostA = new FakeHost();

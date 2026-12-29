@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { DraftReferences } from "./MessageReferenceActions";
 import { messageSender } from "./chatMarkdown";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
@@ -604,7 +605,7 @@ export const Composer: React.FC<ComposerProps> = ({
   // `@file` workspace completion
   const atToken = useMemo(() => {
     const match = /(?:^|\s)@([^\s]*)$/.exec(activeInputText);
-    return match ? match[1] : null;
+    return match && !match[1].startsWith("message:") ? match[1] : null;
   }, [activeInputText]);
 
   useEffect(() => {
@@ -2639,6 +2640,7 @@ export const Composer: React.FC<ComposerProps> = ({
             </div>
           )}
 
+          {!isEditingQueue && <DraftReferences sessionId={sessionId} text={draft.text} />}
           {!isEditingQueue && renderAttachmentsRow("dock")}
           {!isEditingQueue && renderCommentChips("dock")}
 
@@ -3879,6 +3881,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 </div>
               )}
 
+              {!isEditingQueue && <DraftReferences sessionId={sessionId} text={draft.text} />}
               {/* Full-height multiline textarea */}
               <textarea
                 ref={expandedTextareaRef}
