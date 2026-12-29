@@ -19,7 +19,7 @@ runs:
     # A tag promotes only a green master run for this exact SHA. A test-only
     # master push can carry forward an unchanged archive from its predecessor.
     - name: Locate the tested CLI archive
-      if: github.ref_type == 'tag' || (github.ref == 'refs/heads/master' && github.event_name == 'push')
+      if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
       id: cli
       shell: bash
       env:
@@ -34,7 +34,11 @@ runs:
         source_sha=$GITHUB_SHA
         status=success
         if [[ $GITHUB_REF_TYPE == branch ]]; then
-          [[ $BEFORE =~ ^0+$ ]] && exit 0
+          # A manual prebuild has no push payload. Compare the first parent instead.
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            BEFORE=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha // empty')
+          fi
+          [[ -z $BEFORE || $BEFORE =~ ^0+$ ]] && exit 0
           git fetch --no-tags --depth=1 origin "$BEFORE"
           action=.github/actions/package-cli/action.yml
           git diff --quiet "$BEFORE" HEAD -- . ':!tests' ':!docs' ':!.github/workflows/ci.yml' ":!$action" || exit 0

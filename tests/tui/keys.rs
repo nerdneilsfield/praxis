@@ -175,9 +175,15 @@ fn the_command_menu_shows_the_selected_command_help() {
 fn typed_arguments_keep_the_command_help_visible() {
     let mut ui = Ui::new(90, 24);
     ui.start();
-    ui.send("/steer fix the test");
-    let screen = ui.wait("把补充内容或待交付消息并入正在运行的回合");
-    assert!(screen.contains("/steer fix the test"), "{screen}");
+    let command = "/steer fix the test";
+    ui.send(command);
+    // The menu can show help as soon as /steer arrives, before its arguments.
+    ui.wait_for(
+        |screen| {
+            screen.contains(command) && screen.contains("把补充内容或待交付消息并入正在运行的回合")
+        },
+        "the complete /steer command and its help together",
+    );
     ui.send("\x11");
     ui.wait_exit();
 }
