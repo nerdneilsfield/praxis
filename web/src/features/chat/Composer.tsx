@@ -2652,12 +2652,29 @@ export const Composer: React.FC<ComposerProps> = ({
             >
               <Plus size={18} className={phoneOptions ? "rotate-45" : ""} />
             </button>
-            {!isEditingQueue && <button type="button" title="提示词库 · 搜索并填空" aria-label="提示词库" className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--signal)]" onClick={()=>window.dispatchEvent(new CustomEvent("praxis:open-prompts",{detail:{sessionId}}))}><BookOpenText size={16}/></button>}
-            {!isEditingQueue && draft.text.trim() && (
-              <button type="button" aria-label="优化提示词" title="优化提示词" className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--signal)] hover:bg-[var(--signal-soft)]"
-                onClick={() => window.dispatchEvent(new CustomEvent("praxis:open-prompts", { detail: { sessionId, enhance: true } }))}>
-                <WandSparkles size={16}/>
-              </button>
+            {!isEditingQueue && (
+              <div className="flex shrink-0 flex-col items-center">
+                <button
+                  type="button"
+                  title="提示词库 · 搜索并填空"
+                  aria-label="提示词库"
+                  className="inline-flex size-8 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--signal)] pointer-fine:h-[26px]"
+                  onClick={() => window.dispatchEvent(new CustomEvent("praxis:open-prompts", { detail: { sessionId } }))}
+                >
+                  <BookOpenText size={16} />
+                </button>
+                {draft.text.trim() && (
+                  <button
+                    type="button"
+                    aria-label="优化提示词"
+                    title="优化提示词"
+                    className="inline-flex size-8 items-center justify-center rounded-full text-[var(--signal)] hover:bg-[var(--signal-soft)] pointer-fine:h-[26px]"
+                    onClick={() => window.dispatchEvent(new CustomEvent("praxis:open-prompts", { detail: { sessionId, enhance: true } }))}
+                  >
+                    <WandSparkles size={16} />
+                  </button>
+                )}
+              </div>
             )}
             <textarea
               ref={textareaRef}
