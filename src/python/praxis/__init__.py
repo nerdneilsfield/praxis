@@ -347,6 +347,7 @@ class Model:
     usable: bool
     accounts: list
     current: bool = False
+    fast: bool = False
 
 
 @dataclass
@@ -1639,7 +1640,7 @@ async def capabilities(query=None):
 
 
 async def models():
-    """返回用户 /models 看到的模型目录（含当前标记、上下文窗口、价格与可用账户）。"""
+    """返回用户 /models 看到的模型目录（含当前标记、Fast 设置、上下文窗口、价格与可用账户）。"""
     result = await _call("models.list")
     return [_take(Model, row) for row in result["models"]]
 

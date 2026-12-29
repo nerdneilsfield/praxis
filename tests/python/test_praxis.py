@@ -892,6 +892,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             "pricing": {"input": 1.0, "cached_input": 0.1, "cache_write": None, "output": 2.0},
             "usable": True,
             "accounts": ["default"],
+            "fast": True,
             "current": True,
         }
 
@@ -950,6 +951,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(models[0].accounts, ["default"])
         self.assertEqual(models[0].pricing["input"], 1.0)
         self.assertTrue(models[0].current)
+        self.assertTrue(models[0].fast)
         self.assertEqual(
             host.requests[2][1],
             {"op": "session.fork", "prompt": "go", "name": "worker"},

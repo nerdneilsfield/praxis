@@ -39,7 +39,7 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 
 同一 provider 支持保存多个账户。传入 `--account <NAME>`（非空且不含 `@` 与空白字符）会把凭据写入 `auth.json` 的 `<provider>@<NAME>` 键，省略时写入 `<provider>` 键。为保持 `auth.json` 与 Pi 凭据格式兼容，全局启用账户选择单独保存在同目录的 `active-accounts.json`（Unix 下同样设为 `0600`，未指定时默认使用 `<provider>` 键）。`praxis auth login` 完成后自动激活该账户，`praxis auth use <provider> [--account <NAME>]` 用于切换启用账户，OAuth 令牌刷新也会写回当时读取的账户条目。
 
-自定义 provider 可运行 `praxis auth login --custom [ID] [--base-url URL] [--api FORMAT]` 接入（`ID` 非空且不含 `/`、`@` 与空白字符，可与 `--account` 同用），或在 TUI 的 `/login` 选择框中选择 `custom provider`。未提供的参数会在终端交互提示输入；`--api` 支持 `openai-responses`、`openai-completions`、`anthropic-messages`、`google-generative-ai` 与 `google-interactions`。先请求 `GET <baseUrl>/models`（读取 `data[].id`、`display_name`，以及 provider 报告的上下文窗口 `context_length`、`context_window`、`max_model_len`、`max_input_tokens` 或 `max_context_length`；两种 Google 协议改读 `models[]`，以 `pageSize=1000` 请求，只取支持 `generateContent` 的模型，`name` 去掉 `models/` 前缀作为 `id`，`inputTokenLimit` 与 `outputTokenLimit` 作为上下文窗口与输出上限）同步模型列表，成功后再将密钥按 API key 账户写入 `auth.json` 并激活，`baseUrl`、`api` 与模型列表写入 `models.json`。运行 `praxis models --refresh` 会重新同步自定义 provider 的模型列表，并保留已有条目中手动填写的名称、上下文窗口、输出上限与价格字段。
+自定义 provider 可运行 `praxis auth login --custom [ID] [--base-url URL] [--api FORMAT]` 接入（`ID` 非空且不含 `/`、`@` 与空白字符，可与 `--account` 同用），或在 TUI 的 `/login` 选择框中选择 `custom provider`。未提供的参数会在终端交互提示输入；`--api` 支持 `openai-responses`、`openai-completions`、`anthropic-messages`、`google-generative-ai` 与 `google-interactions`。先请求 `GET <baseUrl>/models`（读取 `data[].id`、`display_name`，以及 provider 报告的上下文窗口 `context_length`、`context_window`、`max_model_len`、`max_input_tokens` 或 `max_context_length`；两种 Google 协议改读 `models[]`，以 `pageSize=1000` 请求，只取支持 `generateContent` 的模型，`name` 去掉 `models/` 前缀作为 `id`，`inputTokenLimit` 与 `outputTokenLimit` 作为上下文窗口与输出上限）同步模型列表，成功后再将密钥按 API key 账户写入 `auth.json` 并激活，`baseUrl`、`api` 与模型列表写入 `models.json`。运行 `praxis models --refresh` 会重新同步自定义 provider 的模型列表，并保留已有条目中手动填写的名称、`fast`、上下文窗口、输出上限与价格字段。
 
 ### OAuth 账户
 
@@ -347,7 +347,43 @@ command = "if ! git diff --quiet --check; then echo 'whitespace errors: run carg
 }
 ```
 
-目录中的模型统一以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时可直接传 `<id>`。每个 provider 支持配置 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv` 与 `headers`（为内置 provider 设置 `baseUrl` 时，该 provider 下未在 `models.json` 列出的内置模型也改用这个地址，密钥不会发往内置地址），单个模型条目可覆盖 `baseUrl` 与 `api`，并配置 `name`、`contextWindow`、`maxTokens` 与 `cost`；未配置时先按[模型元数据](#上下文窗口与价格的默认来源)补齐，仍无数据时 `contextWindow` 取 `128000`、`maxTokens` 取 `16384`、价格为未知；`api` 可取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"`、`"google-generative-ai"`（Gemini `generateContent`）、`"google-interactions"`（Gemini Interactions API）或 `"openai-codex-responses"`。
+目录中的模型统一以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时可直接传 `<id>`。每个 provider 支持配置 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv`、`fast` 与 `headers`（为内置 provider 设置 `baseUrl` 时，该 provider 下未在 `models.json` 列出的内置模型也改用这个地址，密钥不会发往内置地址），单个模型条目可覆盖 `baseUrl`、`api` 与 `fast`，并配置 `name`、`contextWindow`、`maxTokens` 与 `cost`；未配置时先按[模型元数据](#上下文窗口与价格的默认来源)补齐，仍无数据时 `contextWindow` 取 `128000`、`maxTokens` 取 `16384`、价格为未知；`api` 可取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"`、`"google-generative-ai"`（Gemini `generateContent`）、`"google-interactions"`（Gemini Interactions API）或 `"openai-codex-responses"`。
+
+### 为 provider 或单个模型开启 Fast
+
+在 `models.json` 中设置布尔字段 `fast`。模型条目优先，省略时继承 provider 的设置，两处都省略时关闭。只想加速一个模型时，直接在该模型的 `id` 旁加上 `"fast": true` 即可。内置 provider 的默认值也适用于未在文件中列出的模型。
+
+例如，下面的 `magpie` 默认请求 Fast，`group/standard` 单独关闭。把网关地址和模型 ID 换成实际值。已有配置时保留原来的 `baseUrl`、`api`、认证和模型清单，只补充 `fast`。
+
+```json
+{
+  "providers": {
+    "magpie": {
+      "baseUrl": "https://gateway.example/v1",
+      "api": "openai-responses",
+      "fast": true,
+      "models": [
+        { "id": "group/coding" },
+        { "id": "group/standard", "fast": false }
+      ]
+    }
+  }
+}
+```
+
+`praxis models` 在开启的条目旁显示 `· fast`。`praxis models --json` 与 `praxis.models()` 返回每个模型合并后的 `fast` 值。刷新自定义目录会保留仍在列表中的模型设置，新模型继承 provider 默认值。切换或故障转移到其他模型时，按目标模型自己的设置发送。
+
+Praxis 按 `api` 选择请求字段，保留原模型 ID 和推理强度。通过 magpie 等网关时，按 Praxis 连接网关所用的协议处理。
+
+| `api` | 开启 Fast 时追加的内容 |
+| --- | --- |
+| `openai-responses`、`openai-completions`、`openai-codex-responses`、`google-interactions` | 请求体 `"service_tier": "priority"` |
+| `anthropic-messages` | 请求体 `"speed": "fast"`，并在 `anthropic-beta` 请求头中保留已有值、追加 `fast-mode-2026-02-01` |
+| `google-generative-ai` | 请求体 `"serviceTier": "priority"` |
+
+`fast: false` 只让 Praxis 省略加速参数。网关仍可应用自己的默认策略。模型列表显示的是请求设置，实际档位、可用性、额外费用和限流由上游决定。费用估算沿用模型的 `cost`，不会自动套用加价倍数。
+
+### 密钥与请求头
 
 `apiKey` 与 `headers` 字段值支持 `$VAR` / `${VAR}` 与 `~` 展开，也支持以 `!` 开头通过 `/bin/sh -c <cmd>` 取值（如 `"!pass show api/openai"`，取标准输出并去除首尾空白）。`models.json` 引用到的环境变量名会自动加入子进程环境变量过滤清单，防止模型执行的命令或本地 MCP 服务读取用户密钥，展开后的凭据与请求头值也不会写入 `history.db`。`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
 

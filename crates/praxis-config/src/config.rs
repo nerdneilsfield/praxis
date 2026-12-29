@@ -1518,6 +1518,7 @@ pub struct ModelSpec {
     pub provider: Option<String>,
     pub display_name: Option<String>,
     pub api: ModelApi,
+    pub fast: bool,
     pub base_url: Option<String>,
     pub api_key_env: String,
     pub api_key_env_explicit: bool,
@@ -1556,6 +1557,7 @@ pub struct RuntimeModel {
     pub key: String,
     pub id: String,
     pub api: ModelApi,
+    pub fast: bool,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub max_tokens: usize,
@@ -2193,6 +2195,8 @@ struct ProviderEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     api: Option<ModelApi>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    fast: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     api_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     api_key_env: Option<String>,
@@ -2212,6 +2216,8 @@ struct ModelEntry {
     base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     api: Option<ModelApi>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fast: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context_window: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3876,6 +3882,7 @@ impl ModelCatalog {
                         .name
                         .or_else(|| existing.and_then(|model| model.display_name.clone())),
                     api,
+                    fast: mode == MergeMode::User && entry.fast.or(provider.fast).unwrap_or(false),
                     base_url: Some(base_url),
                     api_key_env,
                     api_key_env_explicit: false,
@@ -3915,16 +3922,19 @@ impl ModelCatalog {
             }
             self.models.insert(item.spec.key.clone(), item.spec);
         }
-        if mode == MergeMode::User
-            && let Some(url) = &provider_base_url
-        {
+        if mode == MergeMode::User && (provider_has_base_url || provider.fast.is_some()) {
             // A provider the user points elsewhere takes the models it did not list
             // along, so a built-in model never sends the user's key to the built-in host.
             for spec in self.models.values_mut().filter(|spec| {
                 spec.provider.as_deref() == Some(provider_id.as_str()) && !seen.contains(&spec.key)
             }) {
-                spec.base_url = Some(url.clone());
-                self.user_base_urls.insert(spec.key.clone());
+                if let Some(url) = &provider_base_url {
+                    spec.base_url = Some(url.clone());
+                    self.user_base_urls.insert(spec.key.clone());
+                }
+                if let Some(fast) = provider.fast {
+                    spec.fast = fast;
+                }
             }
         }
         let existing = self.providers.remove(&provider_id).unwrap_or_default();
@@ -4010,6 +4020,7 @@ impl ModelCatalog {
                 key: model.id.clone(),
                 id: model.id.clone(),
                 api: model.api,
+                fast: false,
                 base_url: model.base_url.clone(),
                 api_key,
                 max_tokens: model.reserve_output_tokens,
@@ -4109,6 +4120,7 @@ impl ModelCatalog {
             key: model.key.clone(),
             id: spec.id.clone(),
             api: spec.api,
+            fast: spec.fast,
             base_url: model.base_url.clone(),
             api_key,
             max_tokens: spec.reserve_output_tokens,
@@ -4242,6 +4254,7 @@ impl ModelCatalog {
                     "id": model.id,
                     "provider": model.provider,
                     "api": model.api.as_str(),
+                    "fast": model.fast,
                     "context_window": model.context_window,
                     "reserve_output_tokens": model.reserve_output_tokens,
                     "pricing": Self::pricing_json(&model.pricing),
@@ -4276,6 +4289,7 @@ impl ModelCatalog {
                     "id": model.id,
                     "provider": model.provider,
                     "api": model.api.as_str(),
+                    "fast": model.fast,
                     "context_window": model.context_window,
                     "reserve_output_tokens": model.reserve_output_tokens,
                     "pricing": Self::pricing_json(&model.pricing),
@@ -4302,13 +4316,14 @@ impl ModelCatalog {
                     .filter(|name| *name != model.id)
                     .map_or_else(String::new, |name| format!(" ({name})"));
                 format!(
-                    "{} {key}{display} · api {} · context {} · input {} · cached {} · output {}",
+                    "{} {key}{display} · api {}{} · context {} · input {} · cached {} · output {}",
                     if current.as_deref() == Some(key) {
                         "*"
                     } else {
                         " "
                     },
                     model.api.as_str(),
+                    if model.fast { " · fast" } else { "" },
                     model.context_window,
                     model.pricing.input_report(),
                     model.pricing.cached_input_report(),
@@ -4843,6 +4858,7 @@ impl Config {
                 provider: None,
                 display_name: None,
                 api: ModelApi::OpenaiResponses,
+                fast: false,
                 base_url: base_override.clone().or_else(|| default_base_url.clone()),
                 api_key_env: default_api_key_env.clone(),
                 api_key_env_explicit,
@@ -5645,6 +5661,7 @@ mod tests {
                   "models": [{
                     "id": "gpt-6.2-sol",
                     "name": "Custom Codex",
+                    "fast": true,
                     "contextWindow": 200000,
                     "maxTokens": 4096
                   }]
@@ -5657,6 +5674,7 @@ mod tests {
         assert!(user_models);
         let (_, model) = catalog.resolve("openai-codex/gpt-6.2-sol").unwrap();
         assert_eq!(model.display_name.as_deref(), Some("Custom Codex"));
+        assert!(model.fast);
         assert_eq!(model.context_window, 200_000);
         assert_eq!(model.reserve_output_tokens, 4096);
         assert_eq!(model.pricing.input, None);
@@ -5688,11 +5706,13 @@ mod tests {
         let models_path = root.path().join("models.json");
         fs::write(
             &models_path,
-            r#"{"providers": {"openrouter": {"baseUrl": "https://gateway.invalid/v1",
-                "api": "openai-completions", "models": [{"id": "corp"}]}}}"#,
+            r#"{"providers": {"openrouter": {"baseUrl": "https://gateway.invalid/v1", "fast": true,
+                "api": "openai-completions", "models": [{"id": "corp", "fast": false}]}}}"#,
         )
         .unwrap();
         let (catalog, _) = ModelCatalog::load(&models_path, root.path()).unwrap();
+        assert!(!catalog.models["openrouter/corp"].fast);
+        assert!(catalog.models["openrouter/anthropic/claude-sonnet-5.5"].fast);
         for key in ["openrouter/corp", "openrouter/anthropic/claude-sonnet-5.5"] {
             assert_eq!(
                 catalog.models[key].base_url.as_deref(),

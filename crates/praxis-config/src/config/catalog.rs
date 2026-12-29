@@ -307,6 +307,7 @@ pub(super) fn cached_models_for(
                 base_url: provider.base_url.clone(),
                 default_model: provider.default_model.clone(),
                 api: template.map(|(api, _)| api),
+                fast: None,
                 api_key: None,
                 api_key_env: template.map(|(_, env)| env.to_owned()),
                 headers: provider.headers.clone(),
@@ -347,6 +348,7 @@ pub(super) fn cached_models_for(
                 base_url: Some(local.base_url),
                 default_model: local.default_model,
                 api: Some(local.api),
+                fast: None,
                 api_key: None,
                 api_key_env: None,
                 headers: BTreeMap::new(),
@@ -1311,6 +1313,7 @@ fn merge_synced_models(existing: Vec<ModelEntry>, synced: Vec<ModelEntry>) -> Ve
                 entry.name = old.name.or(entry.name);
                 entry.base_url = old.base_url;
                 entry.api = old.api;
+                entry.fast = old.fast;
                 entry.context_window = old.context_window.or(entry.context_window);
                 entry.max_tokens = old.max_tokens.or(entry.max_tokens);
                 entry.cost = old.cost;

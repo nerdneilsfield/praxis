@@ -397,6 +397,14 @@ fn custom_provider_login_writes_auth_and_models_and_refresh_resyncs() {
     assert!(listed_text.contains("my-gw/alpha-1"), "{listed_text}");
     assert!(listed_text.contains("my-gw/alpha-2"), "{listed_text}");
 
+    let mut configured = models_file;
+    configured["providers"]["my-gw"]["fast"] = json!(true);
+    configured["providers"]["my-gw"]["models"][0]["fast"] = json!(false);
+    fs::write(
+        fixture.root.path().join("models.json"),
+        configured.to_string(),
+    )
+    .unwrap();
     initial.delete();
     let updated = fixture.server.mock(|when, then| {
         when.method(GET)
@@ -415,11 +423,57 @@ fn custom_provider_login_writes_auth_and_models_and_refresh_resyncs() {
     assert_eq!(refreshed.status.code(), Some(0), "{}", stderr(&refreshed));
     updated.assert();
     let refreshed_text = String::from_utf8_lossy(&refreshed.stdout);
-    assert!(refreshed_text.contains("my-gw/alpha-3"), "{refreshed_text}");
+    let line = |key: &str| {
+        refreshed_text
+            .lines()
+            .find(|line| line.contains(key))
+            .unwrap()
+    };
+    assert!(!line("my-gw/alpha-1").contains(" · fast"));
+    assert!(line("my-gw/alpha-3").contains(" · fast"));
     assert!(
         !refreshed_text.contains("my-gw/alpha-2"),
         "{refreshed_text}"
     );
+}
+
+#[test]
+fn gateway_fast_follows_the_selected_model() {
+    let fixture = Fixture::new("gateway-fast");
+    fs::write(fixture.root.path().join("config.toml"), "").unwrap();
+    fs::write(
+        fixture.root.path().join("models.json"),
+        json!({"providers": {"magpie": {
+            "baseUrl": fixture.server.url("/v1"),
+            "api": "openai-completions",
+            "apiKey": "test",
+            "fast": true,
+            "models": [{"id": "group/coding"}, {"id": "group/standard", "fast": false}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    for (id, fast) in [("group/coding", true), ("group/standard", false)] {
+        let expected = fixture.server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/chat/completions")
+                .is_true(move |req| {
+                    let body: Value = serde_json::from_slice(req.body_ref()).unwrap();
+                    body["model"] == id
+                        && if fast {
+                            body["service_tier"] == "priority"
+                        } else {
+                            body.get("service_tier").is_none()
+                        }
+                });
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(sse("ok"));
+        });
+        let output = fixture.exec(&["--model", &format!("magpie/{id}"), "--foreground", "hi"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        expected.assert();
+    }
 }
 
 #[test]

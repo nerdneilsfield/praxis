@@ -86,6 +86,7 @@ struct Route {
     is_loopback: bool,
     target: ServiceTarget,
     api: ModelApi,
+    fast: bool,
     max_tokens: usize,
     headers: BTreeMap<String, String>,
     auth: Option<(AuthStore, String, AuthMethod)>,
@@ -114,6 +115,25 @@ impl Route {
         let auth = config.auth.take();
         let pricing = config.pricing;
         let target = destination(&mut config)?;
+        if config.fast && api == ModelApi::AnthropicMessages {
+            const FAST_BETA: &str = "fast-mode-2026-02-01";
+            if let Some((_, value)) = config
+                .headers
+                .iter_mut()
+                .find(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"))
+            {
+                if !value.split(',').any(|v| v.trim() == FAST_BETA) {
+                    if !value.is_empty() {
+                        value.push(',');
+                    }
+                    value.push_str(FAST_BETA);
+                }
+            } else {
+                config
+                    .headers
+                    .insert("anthropic-beta".into(), FAST_BETA.into());
+            }
+        }
         Ok(Self {
             key,
             provider,
@@ -123,6 +143,7 @@ impl Route {
             is_loopback,
             target,
             api,
+            fast: config.fast,
             max_tokens,
             headers: config.headers,
             auth,
@@ -732,17 +753,13 @@ impl Provider for Chat {
                     requested_max_output.map_or(route.max_tokens, |cap| cap.min(route.max_tokens));
                 let effective_effort =
                     fallback_effort(cand.route_idx, route.api, effort.as_deref());
-                let mut options = request_options(route.api, max_tokens, effective_effort)?;
-                if let Some(tools) = merged_tools {
-                    let mut extra = serde_json::Map::new();
-                    if effective_effort == Some("persistent")
-                        && route.api == ModelApi::OpenaiCodexResponses
-                    {
-                        extra.insert("reasoning".into(), json!({"effort": "disabled"}));
-                    }
-                    extra.insert("tools".into(), Value::Array(tools));
-                    options = options.with_extra_body(Value::Object(extra));
-                }
+                let mut options = request_options(
+                    route.api,
+                    max_tokens,
+                    effective_effort,
+                    route.fast,
+                    merged_tools,
+                )?;
                 if let Some(choice) = tool_choice.clone() {
                     options = options.with_tool_choice(choice);
                 }
@@ -1674,7 +1691,13 @@ fn remaining_stream_idle(last_activity: Instant, now: Instant) -> Option<Duratio
         .filter(|remaining| !remaining.is_zero())
 }
 
-fn request_options(api: ModelApi, max_tokens: usize, effort: Option<&str>) -> Result<ChatOptions> {
+fn request_options(
+    api: ModelApi,
+    max_tokens: usize,
+    effort: Option<&str>,
+    fast: bool,
+    hosted_tools: Option<Vec<Value>>,
+) -> Result<ChatOptions> {
     let mut options = ChatOptions::default()
         .with_capture_content(true)
         .with_capture_tool_calls(true)
@@ -1683,16 +1706,34 @@ fn request_options(api: ModelApi, max_tokens: usize, effort: Option<&str>) -> Re
     if api != ModelApi::OpenaiCodexResponses {
         options = options.with_max_tokens(u32::try_from(max_tokens)?);
     }
+    let mut extra = serde_json::Map::new();
+    if fast {
+        let (field, value) = match api {
+            ModelApi::OpenaiResponses
+            | ModelApi::OpenaiCompletions
+            | ModelApi::OpenaiCodexResponses
+            | ModelApi::GoogleInteractions => ("service_tier", "priority"),
+            ModelApi::GoogleGenerativeAi => ("serviceTier", "priority"),
+            ModelApi::AnthropicMessages => ("speed", "fast"),
+        };
+        extra.insert(field.into(), value.into());
+    }
+    if let Some(tools) = hosted_tools {
+        extra.insert("tools".into(), Value::Array(tools));
+    }
     match effort {
         // The Codex backend takes `disabled`, which genai's ReasoningEffort lacks.
         Some("persistent") if api == ModelApi::OpenaiCodexResponses => {
-            options = options.with_extra_body(json!({"reasoning": {"effort": "disabled"}}));
+            extra.insert("reasoning".into(), json!({"effort": "disabled"}));
         }
         Some("persistent") => {
             return Err("effort persistent is only available for the openai-codex provider".into());
         }
         Some(effort) => options = options.with_reasoning_effort(reasoning_effort(effort)?),
         None => {}
+    }
+    if !extra.is_empty() {
+        options = options.with_extra_body(Value::Object(extra));
     }
     Ok(options)
 }
@@ -2890,17 +2931,17 @@ mod tests {
     /// The body of the one request a model endpoint gets for a message that
     /// carries an image.
     fn body_for_image(api: ModelApi) -> Value {
-        body_for_request(api, None)
+        body_for_request(api, None, false)
     }
 
-    fn body_for_request(api: ModelApi, effort: Option<&str>) -> Value {
+    fn body_for_request(api: ModelApi, effort: Option<&str>, fast: bool) -> Value {
         let server = httpmock::MockServer::start();
         let url = server.url("/v1");
         let (tx, rx) = std::sync::mpsc::channel();
         server.mock(|when, then| {
             when.method("POST");
             then.respond_with(move |req| {
-                tx.send(req.body_vec()).unwrap();
+                tx.send((req.body_vec(), req.headers())).unwrap();
                 httpmock::HttpMockResponse::builder().status(400).build()
             });
         });
@@ -2909,10 +2950,15 @@ mod tests {
                 key: "m".into(),
                 id: "m".into(),
                 api,
+                fast,
                 base_url: Some(url),
                 api_key: Some("key".into()),
                 max_tokens: 1024,
-                headers: BTreeMap::new(),
+                headers: if api == ModelApi::AnthropicMessages {
+                    BTreeMap::from([("Anthropic-Beta".into(), "other-beta".into())])
+                } else {
+                    BTreeMap::new()
+                },
                 auth: None,
                 pricing: None,
             },
@@ -2929,9 +2975,19 @@ mod tests {
             "tools": [],
         });
         let err = chat.respond(request).unwrap_err();
-        let body = rx
+        let (body, headers) = rx
             .try_recv()
             .unwrap_or_else(|_| panic!("no model request received: {err}"));
+        if api == ModelApi::AnthropicMessages {
+            assert_eq!(
+                headers["anthropic-beta"],
+                if fast {
+                    "other-beta,fast-mode-2026-02-01"
+                } else {
+                    "other-beta"
+                }
+            );
+        }
         serde_json::from_slice(&body).unwrap()
     }
 
@@ -2972,22 +3028,50 @@ mod tests {
     }
 
     #[test]
+    fn fast_uses_the_wire_protocol() {
+        for (api, field, value) in [
+            (ModelApi::OpenaiCompletions, "service_tier", "priority"),
+            (ModelApi::GoogleInteractions, "service_tier", "priority"),
+            (ModelApi::GoogleGenerativeAi, "serviceTier", "priority"),
+            (ModelApi::AnthropicMessages, "speed", "fast"),
+        ] {
+            let body = body_for_request(api, None, true);
+            assert_eq!(body[field], value, "{api:?}: {body}");
+        }
+        assert!(
+            body_for_image(ModelApi::OpenaiResponses)
+                .get("service_tier")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn persistent_effort_is_sent_to_codex_as_disabled() {
-        let body = body_for_request(ModelApi::OpenaiCodexResponses, Some("persistent"));
+        let body = body_for_request(ModelApi::OpenaiCodexResponses, Some("persistent"), true);
         assert_eq!(body["reasoning"]["effort"], "disabled", "{body}");
-        assert!(request_options(ModelApi::OpenaiResponses, 1024, Some("persistent")).is_err());
+        assert_eq!(body["service_tier"], "priority");
+        assert!(
+            request_options(
+                ModelApi::OpenaiResponses,
+                1024,
+                Some("persistent"),
+                false,
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn codex_omits_output_limit_and_sets_protocol_headers() {
         assert!(
-            request_options(ModelApi::OpenaiCodexResponses, 16_384, None)
+            request_options(ModelApi::OpenaiCodexResponses, 16_384, None, false, None)
                 .unwrap()
                 .max_tokens
                 .is_none()
         );
         assert_eq!(
-            request_options(ModelApi::OpenaiResponses, 16_384, None)
+            request_options(ModelApi::OpenaiResponses, 16_384, None, false, None)
                 .unwrap()
                 .max_tokens,
             Some(16_384)
@@ -3045,6 +3129,7 @@ mod tests {
                 key: "websocket-retry-test".into(),
                 id: "m".into(),
                 api: ModelApi::OpenaiResponses,
+                fast: false,
                 base_url: Some(server.url("/v1")),
                 api_key: Some("test".into()),
                 max_tokens: 1024,
@@ -3286,6 +3371,7 @@ mod tests {
                 key: "cooled-wait-test".into(),
                 id: "m".into(),
                 api: ModelApi::OpenaiCompletions,
+                fast: false,
                 base_url: Some(url),
                 api_key: Some("k".into()),
                 max_tokens: 1024,
@@ -3416,6 +3502,7 @@ mod tests {
                 key: "xai/grok-test".into(),
                 id: "grok-test".into(),
                 api: ModelApi::OpenaiResponses,
+                fast: true,
                 base_url: Some(url.clone()),
                 api_key: Some("k".into()),
                 max_tokens: 1024,
@@ -3434,6 +3521,7 @@ mod tests {
         });
         let res = chat.respond(req.clone()).unwrap();
         let sent_body = server_ok.join().unwrap();
+        assert_eq!(sent_body["service_tier"], "priority");
         let tools = sent_body["tools"].as_array().unwrap();
         assert!(tools.iter().any(|t| t["name"] == "shell"), "{sent_body}");
         assert!(
@@ -3511,6 +3599,7 @@ mod tests {
                 key: "openai/no-search".into(),
                 id: "no-search".into(),
                 api: ModelApi::OpenaiResponses,
+                fast: false,
                 base_url: Some(url2.clone()),
                 api_key: Some("k".into()),
                 max_tokens: 1024,
@@ -3556,9 +3645,11 @@ mod tests {
 
     #[test]
     fn codex_responses_keeps_max_tokens_unset_even_with_dynamic_budget() {
-        let opts = request_options(ModelApi::OpenaiCodexResponses, 32_768, None).unwrap();
+        let opts =
+            request_options(ModelApi::OpenaiCodexResponses, 32_768, None, false, None).unwrap();
         assert!(opts.max_tokens.is_none());
-        let openai = request_options(ModelApi::OpenaiCompletions, 85_000, None).unwrap();
+        let openai =
+            request_options(ModelApi::OpenaiCompletions, 85_000, None, false, None).unwrap();
         assert_eq!(openai.max_tokens, Some(85_000));
     }
 
@@ -3671,6 +3762,7 @@ mod tests {
             key: key.into(),
             id: id.into(),
             api: ModelApi::OpenaiResponses,
+            fast: false,
             base_url: Some(url.clone()),
             api_key: Some("sk-test".into()),
             max_tokens: 1024,
@@ -3791,6 +3883,7 @@ mod tests {
                 key: "no-vision/m".into(),
                 id: "m".into(),
                 api: ModelApi::OpenaiResponses,
+                fast: false,
                 base_url: Some(server.url("/v1")),
                 api_key: Some("test".into()),
                 max_tokens: 1024,
@@ -3858,6 +3951,7 @@ mod tests {
                 key: "vision/m".into(),
                 id: "m".into(),
                 api: ModelApi::OpenaiResponses,
+                fast: false,
                 base_url: Some(server.url("/v1")),
                 api_key: Some("test".into()),
                 max_tokens: 1024,
