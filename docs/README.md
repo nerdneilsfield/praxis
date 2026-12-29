@@ -9,6 +9,7 @@
 | 我想做什么 | 先看这里 |
 | --- | --- |
 | 首次安装、登录模型并完成第一次任务 | [README 快速开始](../README.md#快速开始) |
+| 需求没想清楚、想追问或检查 Agent 的结论 | [如何提问与追问，含 28 条可复制的问法](asking.md) |
 | 在 Web、手机或 Praxis Desktop 里高效使用 Chat、权限、队列与多主机 | [工作台、Web、移动端与桌面端](workbench.md) |
 | 用工作区 Bot 或全局 Bot 协调多个 Chat、设定时任务或跨主机派活 | [Bots 使用指南](bots.md) |
 | 用手机或另一台电脑安全配对主机、部署 Relay 与 Hosted Web | [配对、Relay 与多主机部署](relay.md) |

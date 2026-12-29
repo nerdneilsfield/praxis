@@ -1000,7 +1000,7 @@ describe("app store session synchronization invariants", () => {
     store.removeSessionUiState(sid, { purge: true });
   });
 
-  test("executeSlashOrBang treats absolute paths as normal messages and blocks /btw on ACP sessions", async () => {
+  test("executeSlashOrBang treats absolute paths as normal messages and supports side discussions on ACP sessions", async () => {
     let btwStarted = false;
     const baseCtx = {
       sessionId: "test-slash-sid",
@@ -1035,16 +1035,11 @@ describe("app store session synchronization invariants", () => {
 
     const acpBtwBare = await executeSlashOrBang("/btw", baseCtx);
     expect(acpBtwBare).toBe(true);
-    expect(useAppStore.getState().sessions["test-slash-sid"]?.btw.open).not.toBe(true);
+    expect(useAppStore.getState().sessions["test-slash-sid"]?.btw.open).toBe(true);
 
     const acpBtwQuestion = await executeSlashOrBang("/btw explain this", baseCtx);
     expect(acpBtwQuestion).toBe(true);
-    expect(btwStarted).toBe(false);
-    expect(
-      useAppStore
-        .getState()
-        .toasts.some((t) => t.text.includes("当前 ACP 代理会话暂不支持 /btw 旁路对话")),
-    ).toBe(true);
+    expect(btwStarted).toBe(true);
   });
 
   test("pendingImageAddsBySession isolates counts per sessionId and deletes keys on zero", () => {
@@ -1305,4 +1300,31 @@ test("mixed tab order survives reload without moving hidden tabs, focus or anoth
   state.closeChatView(view);
   state.pruneDeletedSessions(new Set(["a"]));
   expect(create().getState().tabOrder).toEqual([a]);
+});
+
+test("discussion topics isolate hosts and sessions and recover an unfinished question without replaying it", () => {
+  const storage = memoryStorage();
+  const create = (source = storage) => createAppStore({ storage: source, uploads: new UploadTable() });
+  const first = create();
+  const actions = first.getState();
+  actions.setBtwOpen("one", true, "grill", "initial");
+  const id = first.getState().sessions.one.btw.current;
+  actions.editTopic("one", { decisions: "keep tabs" });
+  actions.switchTopic("one");
+  actions.startBtwRequest("one", "pending", "req");
+  actions.switchTopic("one", id);
+  expect(first.getState().sessions.one.btw.current).not.toBe(id);
+  const restored = create();
+  const api = restored.getState();
+  api.setBtwOpen("one", true);
+  const state = () => restored.getState().sessions.one.btw;
+  expect(state().requestId).toBeNull();
+  expect(state().topics[0].draft).toBe("pending");
+  api.switchTopic("one", id);
+  expect(state().topics[1].decisions).toBe("keep tabs");
+  api.setBtwOpen("two", true);
+  expect(restored.getState().sessions.two.btw.topics).toHaveLength(1);
+  const other = create(memoryStorage());
+  other.getState().setBtwOpen("one", true);
+  expect(other.getState().sessions.one.btw.topics[0].decisions).toBe("");
 });

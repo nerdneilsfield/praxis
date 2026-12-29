@@ -1363,7 +1363,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const sendBtwFromDraft = () => {
     const submittedText = draft.text;
     const text = submittedText.trim();
-    if (!text || isAcp) return;
+    if (!text || live.btw.requestId) return;
     pushComposerHistory(text);
     setHistoryIdx(null);
     consumeSubmittedDraft(sessionId, { text: submittedText });
@@ -3504,7 +3504,6 @@ export const Composer: React.FC<ComposerProps> = ({
                     );
                   })}
 
-              {!isAcp && (
                 <button
                   type="button"
                   onClick={() => setBtwOpen(sessionId, !live.btw.open)}
@@ -3513,12 +3512,11 @@ export const Composer: React.FC<ComposerProps> = ({
                     color: live.btw.open ? "var(--accent)" : "var(--text-secondary)",
                     background: live.btw.open ? "var(--accent-soft)" : "transparent",
                   }}
-                  title="打开旁路快问 (BTW)"
+                  title="旁路讨论 · BTW / Grill Me / 优化提示词"
                 >
                   <MessageSquarePlus size={13} />
                   <span>BTW</span>
                 </button>
-              )}
 
               <div className="hidden shrink-0 sm:inline-flex">
                 <ContextRing
@@ -3670,7 +3668,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         <button
                           type="button"
                           role="menuitem"
-                          disabled={submitting || isEditingQueue || isAcp || !draft.text.trim()}
+                          disabled={submitting || isEditingQueue || !!live.btw.requestId || !draft.text.trim()}
                           onClick={() => {
                             setMoreMenuOpen(false);
                             sendBtwFromDraft();

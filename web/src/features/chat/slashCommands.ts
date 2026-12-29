@@ -1,3 +1,4 @@
+import { historyOf, topicOf } from "./discussion";
 import { rpc, setWorkspaceTrust } from "../../rpc/connection";
 import { newClientMsgId } from "../../rpc/client";
 import type { ControlOp, ImageInput } from "../../rpc/types.generated";
@@ -82,7 +83,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "/steer", usage: "/steer [#seq] <补充内容>", desc: "向运行中的回合插入补充指令", needsArg: true, group: "session" },
   { name: "/redirect", usage: "/redirect [#seq] <新方向>", desc: "打断当前回合并转向新目标", needsArg: true, group: "session" },
   { name: "/cancel", usage: "/cancel", desc: "取消当前运行中的回合", group: "session" },
-  { name: "/btw", usage: "/btw [clear|new|fork|问题]", desc: "打开旁路多轮对话抽屉（不入主历史）", group: "session" },
+  { name: "/btw", usage: "/btw [grill|optimize|new|clear|fork|问题]", desc: "打开旁路多轮对话抽屉（不入主历史）", group: "session" },
   { name: "/fork", usage: "/fork [首条消息]", desc: "从当前会话派生新会话", group: "session" },
   { name: "/revert", usage: "/revert", desc: "撤销最近一次文件改动（需确认）", group: "session" },
   { name: "/name", usage: "/name <绰号>", desc: "设置当前会话绰号", needsArg: true, group: "session" },
@@ -849,24 +850,41 @@ export async function executeSlashOrBang(
       store.pushToast("info", "已请求取消当前回合");
       return true;
     case "/btw": {
-      if (await isAcpSession()) {
-        store.pushToast("warn", "当前 ACP 代理会话暂不支持 /btw 旁路对话");
+      const sid = ctx.sessionId;
+      store.setBtwOpen(sid, true);
+      const state = useAppStore.getState().sessions[sid].btw;
+      if (state.requestId) {
+        if (arg) {
+          store.pushToast("warn", "旁路讨论正在回答，请先停止或等待完成");
+          ctx.onKeepDraft?.();
+        }
         return true;
       }
-      if (arg === "clear" || arg === "new") {
-        store.clearBtw(ctx.sessionId);
-        store.setBtwOpen(ctx.sessionId, true);
-        store.pushToast("info", "已清空旁路对话");
+      if (arg === "new") {
+        store.switchTopic(sid);
+        return true;
+      }
+      if (arg === "clear") {
+        store.clearBtw(sid);
+        return true;
+      }
+      if (arg === "grill" || arg === "optimize") {
+        store.setBtwOpen(sid, true, arg);
         return true;
       }
       if (arg === "fork") {
-        const turns = store.sessions[ctx.sessionId]?.btw.turns ?? [];
-        const summary = turns.map((t) => `Q: ${t.question}\nA: ${t.answer}`).join("\n\n");
+        const turns = historyOf(topicOf(state)!);
+        if (!turns.length || (await isAcpSession())) {
+          store.pushToast("warn", "派生需要原生会话和已完成的旁路问答");
+          return true;
+        }
         const forked = await rpc.call("session/fork", {
           session_id: ctx.sessionId,
           workspace: ctx.workspace,
-          prompt: summary || undefined,
+          btw_turns: turns,
         });
+        const decisions = topicOf(state)?.decisions;
+        if (decisions) store.setDraftText(forked.session_id, decisions);
         store.selectSession(forked.session_id, {
           workspace: forked.workspace || ctx.workspace,
         });
@@ -874,10 +892,11 @@ export async function executeSlashOrBang(
         store.pushToast("ok", "已将旁路讨论分叉为独立会话");
         return true;
       }
-      store.setBtwOpen(ctx.sessionId, true);
+      store.setBtwOpen(sid, true, "btw");
       if (arg) ctx.onStartBtw(arg);
       return true;
     }
+
     case "/fork": {
       const forked = await rpc.call("session/fork", {
         session_id: ctx.sessionId,

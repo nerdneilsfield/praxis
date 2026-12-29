@@ -1,4 +1,3 @@
-import { PromptEnhancer } from "./PromptEnhancer";
 import { enhancerTemplate } from "./enhancer";
 import { library, inferFields, templateParts } from "./library";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -32,8 +31,7 @@ export interface PromptAppRecipe {
 
 export interface PromptAppsModalProps {
   sessionId: string | null;
-  workspace: string;
-  enhanceDraft: boolean;
+  initialTemplate?: string;
   open: boolean;
   onClose: () => void;
   onRun: (prompt: string, opts?: { model?: string; mode?: string; autoSend?: boolean }) => void;
@@ -247,8 +245,7 @@ function partsFor(recipe: PromptAppRecipe, values: Record<string, string>) {
 export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
   open,
   sessionId,
-  workspace,
-  enhanceDraft,
+  initialTemplate,
   onClose,
   onRun,
   onInsert,
@@ -275,17 +272,19 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     initialValuesForRecipe(BUILTIN_RECIPES[0]),
   );
 
-  const [enhancing, setEnhancing] = useState(enhanceDraft);
-  const [enhancerInput, setEnhancerInput] = useState<{ id: number; text?: string } | null>(
-    enhanceDraft ? { id: 0 } : null,
-  );
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState(Boolean(initialTemplate));
+  const openEnhancer = (source?:string) => {
+    if (!sessionId) return;
+    const store=useAppStore.getState();
+    store.setBtwOpen(sessionId,true,"optimize",source ?? (store.drafts[sessionId]?.text || undefined));
+    onClose();
+  };
   const [newName, setNewName] = useState("");
   const [newDesc, setNewDesc] = useState("");
   const [newSkill, setNewSkill] = useState("");
   const [newMode, setNewMode] = useState("");
   const [newFieldsRaw, setNewFieldsRaw] = useState("");
-  const [newTemplate, setNewTemplate] = useState("请处理 {{目标对象}}。\n补充要求：{{补充说明}}");
+  const [newTemplate, setNewTemplate] = useState<string>(initialTemplate ?? "请处理 {{目标对象}}。\n补充要求：{{补充说明}}");
 
   useEffect(() => {
     const reload = (e?: Event) => {
@@ -500,8 +499,8 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
             <button
               type="button"
               className="flex min-h-9 items-center gap-1 rounded-lg px-2 text-xs font-medium aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)] sm:text-sm"
-              aria-pressed={!enhancing}
-              onClick={() => setEnhancing(false)}
+              aria-pressed={!creating}
+              onClick={() => setCreating(false)}
             >
               <Blocks size={15} />
               提示词库
@@ -510,11 +509,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
               <button
                 type="button"
                 className="flex min-h-9 items-center gap-1 rounded-lg px-2 text-xs font-medium aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)] sm:text-sm"
-                aria-pressed={enhancing}
-                onClick={() => {
-                  setEnhancerInput((prev) => prev ?? { id: 0 });
-                  setEnhancing(true);
-                }}
+                onClick={() => openEnhancer()}
               >
                 <Sparkles size={15} />
                 提示词优化器
@@ -533,30 +528,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
           </button>
         </div>
 
-        {sessionId && enhancerInput && (
-          <div className={enhancing ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-            <PromptEnhancer
-              key={enhancerInput.id}
-              sessionId={sessionId}
-              workspace={workspace}
-              initialText={enhancerInput.text}
-              onClose={onClose}
-              onSaveTemplate={(text) => {
-                setNewTemplate(text);
-                setNewFieldsRaw("");
-                setNewName("");
-                setNewDesc("");
-                setNewSkill("");
-                setNewMode("");
-                setCreating(true);
-                setEnhancing(false);
-              }}
-            />
-          </div>
-        )}
-        <div
-          className={`${enhancing && sessionId ? "hidden" : "grid"} min-h-0 flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] md:grid-cols-[240px_1fr] md:grid-rows-none`}
-        >
+        <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] md:grid-cols-[240px_1fr] md:grid-rows-none">
           {/* Left recipe list */}
           <div
             className="flex max-h-48 min-h-0 flex-col border-b md:max-h-none md:border-r md:border-b-0"
@@ -1003,14 +975,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                       className="inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] px-3 py-1.5 text-[var(--accent)]"
                       onClick={() => {
                         if (!validateRequiredFields()) return;
-                        setEnhancerInput((prev) => ({
-                          id: (prev?.id ?? 0) + 1,
-                          text:
-                            activeRecipe.template === enhancerTemplate
-                              ? values["原始提示词"]
-                              : renderedPrompt,
-                        }));
-                        setEnhancing(true);
+                        openEnhancer(activeRecipe.template === enhancerTemplate ? values["原始提示词"] : renderedPrompt);
                       }}
                     >
                       <Sparkles size={13} />

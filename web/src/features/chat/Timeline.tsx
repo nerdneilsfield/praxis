@@ -1,4 +1,5 @@
 import { artifactDrag, downloadDragProps, fileDrag } from "../../utils/fileDrag";
+import { topicOf } from "./discussion";
 import { CopyMessageId } from "./MessageReferenceActions";
 import { BotDraftDialog, BotDraftSource } from "./BotDraft";
 import { activityText } from "../../utils/activity";
@@ -2015,7 +2016,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                       <span>收藏</span>
                     </button>
                   )}
-                  {!isAcp && item.text && (
+                  {item.text && (
                     <button
                       type="button"
                       onClick={() => onAskBtwAbout(item.text.slice(0, 240))}
@@ -3613,9 +3614,9 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   const handleAskBtwAbout = useCallback(
     (snippet: string) => {
-      setBtwOpen(sessionId, true);
+      setBtwOpen(sessionId, true,"btw");
       const text = `关于刚才这段内容，能否进一步解释：\n> ${snippet}\n\n`;
-      const prev = useAppStore.getState().sessions[sessionId]?.btw?.draft ?? "";
+      const prev = topicOf(useAppStore.getState().sessions[sessionId]?.btw)?.draft ?? "";
       setBtwDraft(sessionId, prev.trim() ? `${prev.trimEnd()}\n\n${text}` : text);
     },
     [sessionId, setBtwOpen, setBtwDraft],
@@ -3623,10 +3624,6 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   const handleVerifyMessage = useCallback(
     (text: string) => {
-      if (isAcp) {
-        pushToast("info", "ACP 会话暂不支持旁白核验，可在对话中直接要求核验");
-        return;
-      }
       const verifyPrompt = [
         "请以只读核验模式逐项检查下面这条回复中引用的所有事实依据（不要修改任何文件）：",
         "1. 所有 `file:line` 文件路径与行号是否真实存在且内容吻合；",
@@ -3645,7 +3642,7 @@ export const Timeline: React.FC<TimelineProps> = ({
         pushToast("warn", "当前视图暂不支持旁白核验");
       }
     },
-    [isAcp, onStartBtw, pushToast],
+    [onStartBtw, pushToast],
   );
 
   const handleFavoriteMessage = useCallback(
@@ -3842,7 +3839,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                 <button onClick={() => handlePinSeq(menu.message.seq)}>置顶消息</button>
                 <button onClick={() => handleFoldSeq(menu.message.seq)}>折叠至此消息</button>
               </> : <>
-                {!isAcp && menu.message.text && <>
+                {menu.message.text && <>
                   <button onClick={() => handleAskBtwAbout(menu.message.text.slice(0, 240))}>旁白追问</button>
                   <button onClick={() => handleVerifyMessage(menu.message.text)}>核验回复</button>
                 </>}

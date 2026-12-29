@@ -49,6 +49,7 @@ import { ZoomLightbox, useZoomPan } from "../../components/ZoomLightbox";
 import { JsonTreeViewer } from "./JsonTreeViewer";
 import { FileTree } from "./FileTree";
 import { copyText } from "@/utils/clipboard";
+import { topicOf } from "../chat/discussion";
 import { fileDrag, downloadDragProps, resolveDesktopFilePath } from "../../utils/fileDrag";
 import { isExternalWorkspacePath, isRasterImagePath, isSvgPath, normalizeWorkspacePath } from "../../utils/workspacePath";
 import {
@@ -1769,8 +1770,8 @@ export const FileWorkbenchPanel: React.FC<{
     }
     if (target === "btw") {
       const insertText = `结合 ${refStr} 帮我说明：`;
-      const prevDraft = useAppStore.getState().sessions[sessionId]?.btw.draft ?? "";
-      setBtwOpen(sessionId, true);
+      setBtwOpen(sessionId, true,"btw");
+      const prevDraft = topicOf(useAppStore.getState().sessions[sessionId]?.btw)?.draft ?? "";
       setBtwDraft(
         sessionId,
         prevDraft.trim() ? `${prevDraft}\n\n${insertText}` : insertText,

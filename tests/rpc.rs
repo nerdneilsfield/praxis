@@ -1009,6 +1009,7 @@ async fn rpc_rewrite_respects_model_context_and_read_boundaries() -> Result<()> 
     std::os::unix::fs::symlink(root.path.join("outside.txt"), workspace.join("escaped"))?;
     let mut contextual = params.clone();
     contextual["context"] = json!("workspace");
+    contextual["instructions"] = json!("Ask one question about the draft. Return JSON.");
     let ask = client.request::<_, Value>("session/rewrite", contextual.clone());
     let serve = async {
         let first = gateway.next_request().await?;
@@ -1039,6 +1040,9 @@ async fn rpc_rewrite_respects_model_context_and_read_boundaries() -> Result<()> 
             .to_string()
             .contains("Library and Enhance")
     );
+    let rules = first["instructions"].as_str().unwrap();
+    assert!(rules.contains("Return JSON."));
+    assert!(!rules.contains("只改写") && !rules.contains("只返回提示词正文"));
     assert_eq!(wrapped["draft"], "Original draft.");
     assert_eq!(first["tools"].as_array().unwrap().len(), 3);
     assert_eq!(second["input"][3]["output"], "controls.txt");

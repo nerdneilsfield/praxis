@@ -71,7 +71,7 @@ import {
   activeChatTab, tabSession,
   selectVisibleChatId,
   useAppStore,
-  type BtwState,
+
   type LiveSessionState,
   type RightDrawerTab,
   type SplitSecondaryState,
@@ -105,6 +105,7 @@ import { TabBar, computeVisibleTabs } from "./components/TabBar";
 import { Sidebar } from "./features/sessions/Sidebar";
 import { ExportChatButton, Timeline } from "./features/chat/Timeline";
 import { Composer, sessionModelSettings } from "./features/chat/Composer";
+import { emptyBtw as EMPTY_BTW, topicOf, historyOf, modelKey, readScope, btwInstructions, grillInstructions, parseInterview, discussionInput } from "./features/chat/discussion";
 import { BtwDrawer } from "./features/chat/BtwDrawer";
 import { executeSlashOrBang } from "./features/chat/slashCommands";
 import type { SavedAgentProfile } from "./features/scripts/WorkspaceScriptsPanel";
@@ -189,16 +190,6 @@ const TerminalPanel = lazy(() => import("./features/terminal/TerminalPanel"));
 const EMPTY_PENDING: InboxEntry[] = [];
 const EMPTY_EVENTS: SessionEvent[] = [];
 const EMPTY_RECORD: Record<string, unknown> = {};
-const EMPTY_BTW: BtwState = {
-  open: false,
-  turns: [],
-  streamingAnswer: "",
-  running: false,
-  error: null,
-  requestId: null,
-  draft: "",
-};
-
 function isAllowedPortPreviewUrl(raw: string): boolean {
   const trimmed = raw.trim();
   return /^\/api\/ports\//.test(trimmed) || /^https?:\/\//i.test(trimmed);
@@ -279,8 +270,8 @@ const SplitSecondarySessionPane: React.FC<{
   summary?: SessionSummary;
   onLoadOlder: (sid: string) => void;
   onReloadLatest: (sid: string) => void;
-  onStartBtw: (sid: string, workspace: string, question: string, onDone?: () => void) => void;
-  onCancelBtw: (sid: string, clearTopic?: boolean) => void;
+  onStartBtw: (sid: string, workspace: string, question: string, onDone?: () => void, grill?: boolean, native?: boolean) => void;
+  onCancelBtw: (sid: string) => void;
   onOpenPermissions?: () => void;
   onJumpToSeq: (sid: string, seq: number) => void;
 }> = ({
@@ -394,9 +385,10 @@ const SplitSecondarySessionPane: React.FC<{
         sessionId={sessionId}
         workspace={secWorkspace}
         btw={secLive.btw}
-        onAsk={(q) => onStartBtw(sessionId, secWorkspace, q)}
-        onCancel={() => onCancelBtw(sessionId, false)}
-        onClear={() => onCancelBtw(sessionId, true)}
+        acp={isSecAcp} canSteer={!isSecAcp || secShow.acp_steer === true}
+        model={String(secShow.model ?? secLive.model ?? "")}
+        onAsk={(q,grill,native) => onStartBtw(sessionId, secWorkspace, q, undefined, grill, native)}
+        onCancel={() => onCancelBtw(sessionId)}
       />
       <Composer
         key={`split-composer-${sessionId}`}
@@ -763,7 +755,7 @@ export const App: React.FC = () => {
   const hasGlobalBrowserSuspend = useAppStore((s) => s.nativeBrowserSuspendCount > 0);
   const [promptTarget,setPromptTarget]=useState<string|null>(null);
   const [promptAppsOpen, setPromptAppsOpen] = useState(false);
-  const [enhanceDraft, setEnhanceDraft] = useState(false);
+  const [savePrompt, setSavePrompt] = useState<string>();
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const shortcutsOpenRef = useRef(shortcutsOpen);
   shortcutsOpenRef.current = shortcutsOpen;
@@ -1549,7 +1541,7 @@ export const App: React.FC = () => {
           d.images.length > 0 ||
           (d.files?.length ?? 0) > 0 ||
           (d.comments?.length ?? 0) > 0,
-      ) || Object.values(s.sessions).some((ls) => Boolean(ls.btw?.draft?.trim())),
+      ) || Object.values(s.sessions).some((ls) => Boolean(topicOf(ls.btw)?.draft.trim())),
   );
   const [hasUnsavedFileEdits, setHasUnsavedFileEdits] = useState(() =>
     hasAnyUnsavedFileEdits(),
@@ -1790,7 +1782,7 @@ export const App: React.FC = () => {
     desktopBridge.markReady();
   }, [desktopBridge, auth?.authenticated]);
 
-  const cancelBtwFor = useCallback(async (sessionId: string, clearTopic = false) => {
+  const cancelBtwFor = useCallback(async (sessionId: string) => {
     const entry = btwSubsRef.current.get(sessionId);
     const nextGen = (entry?.gen ?? 0) + 1;
     const oldSub = entry?.sub ?? null;
@@ -1805,20 +1797,27 @@ export const App: React.FC = () => {
         .catch(() => {});
     }
     if (btwSubsRef.current.get(sessionId)?.gen !== nextGen) return;
-    if (clearTopic) {
-      conn.store.getState().clearBtw(sessionId);
-    } else {
-      conn.store.getState().failBtwRequest(sessionId, "已取消");
-    }
+    conn.store.getState().failBtwRequest(sessionId, "已取消");
   }, []);
 
   const startBtwFor = useCallback(
-    async (targetSid: string, targetWorkspace: string, question: string, onDone?: () => void) => {
+    async (
+      targetSid: string,
+      targetWorkspace: string,
+      question: string,
+      onDone?: () => void,
+      grill = false,
+      native = false,
+    ) => {
       if (!targetSid) return;
       const store = conn.store.getState();
-      const prevTurns = (store.sessions[targetSid]?.btw.turns ?? []).filter(
-        (t) => t.question && t.answer,
-      );
+      if (store.sessions[targetSid]?.btw.requestId) {
+        store.pushToast("warn", "此会话有正在进行的旁路请求");
+        return;
+      }
+      store.setBtwOpen(targetSid, true);
+      const topic = topicOf(conn.store.getState().sessions[targetSid].btw)!;
+      const prevTurns = historyOf(topic);
       const reqId = newClientMsgId();
       const prevEntry = btwSubsRef.current.get(targetSid);
       const gen = (prevEntry?.gen ?? 0) + 1;
@@ -1828,15 +1827,44 @@ export const App: React.FC = () => {
       }
 
       if (btwSubsRef.current.get(targetSid)?.gen !== gen) return;
-      store.startBtwRequest(targetSid, question, reqId);
+      store.startBtwRequest(targetSid, question, reqId, grill);
       let finishedEarly = false;
       try {
+        if (!native) {
+          const model =
+            conn.storage.getItem(modelKey) ||
+            ((await conn.client.call("models/list", { workspace: targetWorkspace })) as { current?: string })
+              .current;
+          if (!model) throw new Error("请选择讨论模型");
+          if (conn.store.getState().sessions[targetSid]?.btw.requestId !== reqId) return;
+          const { text, sources } = await conn.client.call(
+            "session/rewrite",
+            {
+              session_id: targetSid,
+              workspace: targetWorkspace,
+              request_id: reqId,
+              model,
+              context: readScope(conn.storage),
+              instructions: grill ? grillInstructions : btwInstructions,
+              text: discussionInput(topic, question),
+            },
+            { timeoutMs: 0 },
+          );
+          if (
+            btwSubsRef.current.get(targetSid)?.gen !== gen ||
+            conn.store.getState().sessions[targetSid]?.btw.requestId !== reqId
+          )
+            return;
+          store.finishBtwRequest(targetSid, { ...(grill ? parseInterview(text) : { answer: text }), sources });
+          onDone?.();
+          return;
+        }
         const sub = await conn.client.subscribe(
           "session/btwSubscribe",
           {
             session_id: targetSid,
             workspace: targetWorkspace || undefined,
-            question,
+            question: topic.decisions ? `本话题已确认的决定\n${topic.decisions}\n\n${question}` : question,
             history: prevTurns,
             request_id: reqId,
           },
@@ -1853,7 +1881,7 @@ export const App: React.FC = () => {
             if (notif.type === "delta") st.appendBtwDelta(targetSid, notif.text);
             else if (notif.type === "reset") st.resetBtwStream(targetSid);
             else if (notif.type === "done") {
-              st.finishBtwRequest(targetSid, notif.text);
+              st.finishBtwRequest(targetSid, { answer: notif.text });
               finishSub();
               onDone?.();
             } else if (notif.type === "cancelled") {
@@ -1873,10 +1901,12 @@ export const App: React.FC = () => {
         curEntry.sub = sub;
       } catch (err) {
         const curEntry = btwSubsRef.current.get(targetSid);
-        if (curEntry && curEntry.gen === gen) {
-          conn.store
-            .getState()
-            .failBtwRequest(targetSid, err instanceof Error ? err.message : String(err));
+        if (
+          curEntry &&
+          curEntry.gen === gen &&
+          conn.store.getState().sessions[targetSid]?.btw.requestId === reqId
+        ) {
+          conn.store.getState().failBtwRequest(targetSid, err instanceof Error ? err.message : String(err));
         }
       }
     },
@@ -1995,9 +2025,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onOpenPrompts = (event:Event) => {
       const state=conn.store.getState();
-      const detail = (event as CustomEvent<{ sessionId?: string; enhance?: boolean }>).detail;
-      setPromptTarget(detail?.sessionId ?? (state.botRoute === undefined ? state.activeSessionId : state.botRoute));
-      setEnhanceDraft(!!detail?.enhance);
+      const detail = (event as CustomEvent<{ sessionId?: string; enhance?: boolean; template?: string }>).detail;
+      const sid = detail?.sessionId ?? (state.botRoute === undefined ? state.activeSessionId : state.botRoute);
+      if (detail?.enhance && sid) {
+        state.setBtwOpen(sid,true,"optimize",state.drafts[sid]?.text || undefined);
+        return;
+      }
+      setPromptTarget(sid);
+      setSavePrompt(detail?.template);
       setPromptAppsOpen(true);
     };
     const onOpenArena = () => setArenaOpen(true);
@@ -2614,8 +2649,7 @@ export const App: React.FC = () => {
           <PromptAppsModal
             open={promptAppsOpen}
             sessionId={promptTarget}
-            workspace={promptWorkspace}
-            enhanceDraft={enhanceDraft}
+            initialTemplate={savePrompt}
             onClose={() => setPromptAppsOpen(false)}
             availableSkills={availablePromptSkills}
             onRun={(promptText, opts) => void handleRunPromptApp(promptText, opts)}
@@ -2652,7 +2686,7 @@ export const App: React.FC = () => {
           onLoadOlder={(sid) => void conn.sync.loadOlderPage(sid)}
           onReloadLatest={(sid) => void conn.sync.reloadLatestPage(sid)}
           onStartBtw={startBtwFor}
-          onCancelBtw={(sid, clear) => void cancelBtwFor(sid, clear)}
+          onCancelBtw={cancelBtwFor}
           onJumpToSeq={(sid, seq) => void conn.sync.jumpWithinSession(sid, seq)}
         />
       )}
@@ -3492,9 +3526,10 @@ export const App: React.FC = () => {
                       sessionId={activeSessionId}
                       workspace={activeWorkspace}
                       btw={activeLive.btw}
-                      onAsk={(q) => void startBtw(q)}
-                      onCancel={() => void cancelBtwFor(activeSessionId, false)}
-                      onClear={() => void cancelBtwFor(activeSessionId, true)}
+                      acp={isActiveAcp} canSteer={!isActiveAcp || activeShow.acp_steer === true}
+                      model={activeModel || ""}
+                      onAsk={(q,grill,native) => void startBtwFor(activeSessionId, activeWorkspace, q, undefined, grill, native)}
+                      onCancel={() => void cancelBtwFor(activeSessionId)}
                     />
                     <Composer
                       key={`composer-${activeSessionId}`}
@@ -3582,7 +3617,7 @@ export const App: React.FC = () => {
                       onLoadOlder={(sid) => void conn.sync.loadOlderPage(sid)}
                       onReloadLatest={(sid) => void conn.sync.reloadLatestPage(sid)}
                       onStartBtw={startBtwFor}
-                      onCancelBtw={(sid, clear) => void cancelBtwFor(sid, clear)}
+                      onCancelBtw={cancelBtwFor}
                       onJumpToSeq={(sid, seq) => void conn.sync.jumpToSeq(sid, seq)}
                     />
                   );

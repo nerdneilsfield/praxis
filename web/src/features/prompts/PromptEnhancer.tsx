@@ -15,14 +15,16 @@ import {
   type EnhancerMode,
 } from "./enhancer";
 
+import {
+  type Topic,
+  contextKey,
+  modelKey,
+  readScope,
+  contextOptions,
+  discussionInput,
+  discussionRules,
+} from "../chat/discussion";
 const customKey = "praxis-prompt-enhancer-custom";
-const contextKey = "praxis-prompt-enhancer-context";
-const contextOptions = {
-  workspace: "当前会话 + 只读工作区",
-  session: "仅当前会话",
-  draft: "仅原文",
-} satisfies Record<RewriteContext, string>;
-const modelKey = "praxis-prompt-enhancer-model";
 const inputClass =
   "w-full min-w-0 rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] p-2 text-base sm:text-sm";
 const buttonClass =
@@ -31,33 +33,37 @@ const buttonClass =
 interface Props {
   sessionId: string;
   workspace: string;
-  initialText?: string;
+  topic: Topic;
+  actions?: React.ReactNode;
   onClose: () => void;
   onSaveTemplate: (text: string) => void;
 }
 
-export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onSaveTemplate }: Props) {
+export function PromptEnhancer({ sessionId, workspace, topic, actions, onClose, onSaveTemplate }: Props) {
   const { client, storage, store } = useConnection();
-  const [source, setSource] = useState(() => initialText ?? store.getState().drafts[sessionId]?.text ?? "");
-  const [result, setResult] = useState("");
+  const source = topic.source ?? topic.turns[0]?.question ?? topic.draft;
+  const result = topic.result ?? "";
+  const setResult = (result: string) => store.getState().editTopic(sessionId, { result });
   const [mode, setMode] = useState<EnhancerMode>("自动适配");
-  const [context, setContext] = useState<RewriteContext>(() => {
-    const saved = storage.getItem(contextKey);
-    return saved === "draft" || saved === "session" ? saved : "workspace";
-  });
-  const [sources, setSources] = useState<string[]>([]);
+  const [context, setContext] = useState<RewriteContext>(() => readScope(storage));
+  const sources = topic.resultSources ?? [];
   const [custom, setCustom] = useState(() => storage.getItem(customKey) ?? "");
   const [actual, setActual] = useState("");
   const [expected, setExpected] = useState("");
-  const [lastSource, setLastSource] = useState("");
-  const [resultModel, setResultModel] = useState("");
+  const lastSource = topic.lastSource ?? source;
+  const resultModel = topic.resultModel ?? "";
   const missing = result ? missingVariables(lastSource, result) : [];
   const diagnosis = mode === "失败案例修订";
-  const instructions = rewriteInstructions(mode, custom);
-  const [rules, setRules] = useState(false);
-  const [decisionChoice, setDecisionChoice] = useState<boolean>();
+  const hasDiscussion = Boolean(topic.turns.length || topic.decisions.trim());
+  const instructions = [rewriteInstructions(mode, custom), hasDiscussion && discussionRules]
+    .filter(Boolean)
+    .join("\n\n");
+  const [rules, setRules] = useState(Boolean(topic.suffix?.includes(writingRules)));
+  const [decisionChoice, setDecisionChoice] = useState<boolean | undefined>(
+    topic.suffix?.includes(decisionRule) || undefined,
+  );
   const decisions = decisionChoice ?? mode === "设计与实现";
-  const attached = useRef("");
+  const attached = useRef(topic.suffix ?? "");
   function withExtras(body: string, addRules: boolean, addDecisions: boolean) {
     const next = finishRewrite(body, addRules, addDecisions);
     attached.current = next.slice(body.trim().length);
@@ -66,7 +72,9 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
   function updateExtras(addRules: boolean, addDecisions: boolean) {
     const suffix = attached.current;
     const body = suffix && result.endsWith(suffix) ? result.slice(0, -suffix.length) : result;
-    setResult(withExtras(body, addRules, addDecisions));
+    store
+      .getState()
+      .editTopic(sessionId, { result: withExtras(body, addRules, addDecisions), suffix: attached.current });
   }
   const [choice, setChoice] = useState(() => storage.getItem(modelKey) ?? "");
   const [error, setError] = useState("");
@@ -121,15 +129,25 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
           model,
           context,
           instructions,
-          text: diagnosis ? JSON.stringify({ originalPrompt: source, actual, expected }) : source,
+          text: discussionInput(
+            topic,
+            diagnosis ? JSON.stringify({ originalPrompt: source, actual, expected }) : source,
+          ),
         },
         { timeoutMs: 0 },
       );
       if (request.current !== id) return;
-      setLastSource(source);
-      setResultModel(model);
-      setSources(response.sources);
-      setResult(withExtras(response.text, rules, decisions));
+      if (store.getState().sessions[sessionId]?.btw.current !== topic.id) return;
+      store.getState().editTopic(sessionId, {
+        result: withExtras(response.text, rules, decisions),
+        resultSources: response.sources,
+        resultModel: model,
+        lastSource: source,
+        lastDecisions: topic.decisions,
+        lastTurnCount: topic.turns.length,
+        lastDraft: topic.draft,
+        suffix: attached.current,
+      });
       requestAnimationFrame(() => output.current?.focus());
     } catch (e) {
       if (request.current === id) setError(e instanceof Error ? e.message : String(e));
@@ -211,7 +229,7 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
           >
             {Object.entries(contextOptions).map(([key, title]) => (
               <option key={key} value={key}>
-                {title}
+                {key === "draft" && !hasDiscussion ? "仅原文" : title}
               </option>
             ))}
           </select>
@@ -219,10 +237,16 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
       </fieldset>
       <p className="my-2 text-xs leading-5 text-[var(--text-muted)]">
         {context === "draft"
-          ? "只把本面板的原文、规则和案例发给优化模型。"
+          ? "只发送本话题、待优化原文和规则。"
           : "优化模型会收到本会话的目标、待办和最近 8 条消息的文字节选。"}
         {context === "workspace" && "可按需查更早的对话、查找文件并读取当前工作区的文本，最多请求模型 4 次。"}
-        按主机记住模型和上下文设置。优化使用所选模型的额度。
+        {hasDiscussion && ` 带入本话题的 ${topic.turns.length} 轮问答和已确认的决定。`}{" "}
+        按主机记住设置，使用所选模型的额度。
+        {topic.draft.trim() && topic.draft !== source && (
+          <span className="block whitespace-pre-wrap break-words">
+            将一并参考尚未发送的补充：{topic.draft}
+          </span>
+        )}
       </p>
       {mode === "自定义" && (
         <div className="mb-3 space-y-1">
@@ -315,7 +339,7 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
             className={`${inputClass} h-36 leading-6 md:h-[min(40dvh,320px)]`}
             value={source}
             disabled={busy}
-            onChange={(e) => setSource(e.target.value)}
+            onChange={(e) => store.getState().editTopic(sessionId, { source: e.target.value })}
             placeholder="粘贴或输入要优化的提示词…"
           />
           {diagnosis && (
@@ -391,11 +415,15 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
               </ul>
             </details>
           )}
-          {result && source !== lastSource && (
-            <p role="status" className="text-xs text-[var(--warn)]">
-              原文已变更，当前结果来自上一次优化。
-            </p>
-          )}
+          {result &&
+            (source !== lastSource ||
+              topic.decisions !== topic.lastDecisions ||
+              topic.draft !== topic.lastDraft ||
+              topic.turns.length !== topic.lastTurnCount) && (
+              <p role="status" className="text-xs text-[var(--warn)]">
+                原文或讨论已变更，当前结果来自上一次优化。
+              </p>
+            )}
           {missing.length > 0 && (
             <p role="status" className="break-all text-xs text-[var(--warn)]">
               结果缺少原文变量，建议核对后使用。{missing.join("、")}
@@ -412,12 +440,17 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
               <Copy size={13} />
               复制
             </button>
+            {actions}
             <button className={buttonClass} onClick={() => onSaveTemplate(result)}>
               存为模板
             </button>
             <button
               className={`${buttonClass} bg-[var(--accent-soft)] text-[var(--accent)]`}
               onClick={() => {
+                if (store.getState().drafts[sessionId]?.queueEdit) {
+                  store.getState().pushToast("warn", "请先退出队列编辑");
+                  return;
+                }
                 store.getState().setDraftText(sessionId, result);
                 onClose();
               }}

@@ -1,3 +1,4 @@
+import { type BtwState, type BtwTurn, type Topic, emptyBtw, newTopic, restoreDiscussion, topicOf } from "../features/chat/discussion";
 import { useEffect } from "react";
 import { useStore } from "zustand";
 import type { StoreApi } from "zustand";
@@ -337,21 +338,6 @@ export interface PendingDecisionItem {
   raw: Record<string, unknown>;
 }
 
-export interface BtwTurn {
-  question: string;
-  answer: string;
-}
-
-export interface BtwState {
-  open: boolean;
-  turns: BtwTurn[];
-  streamingAnswer: string;
-  running: boolean;
-  error: string | null;
-  requestId: string | null;
-  draft: string;
-}
-
 export interface DraftFile {
   id: string;
   name: string;
@@ -493,16 +479,6 @@ export interface AppNotificationItem {
   read: boolean;
 }
 
-const DEFAULT_BTW: BtwState = {
-  open: false,
-  turns: [],
-  streamingAnswer: "",
-  running: false,
-  error: null,
-  requestId: null,
-  draft: "",
-};
-
 export function createEmptyLiveSession(sessionId: string): LiveSessionState {
   return {
     sessionId,
@@ -533,7 +509,7 @@ export function createEmptyLiveSession(sessionId: string): LiveSessionState {
     expandedCalls: {},
     unreadNewWhileScrolled: 0,
     highlightSeq: null,
-    btw: { ...DEFAULT_BTW },
+    btw: emptyBtw,
   };
 }
 
@@ -1208,16 +1184,17 @@ export interface AppStore {
   clearUnreadNew: (sessionId: string) => void;
   bumpUnreadNew: (sessionId: string) => void;
 
-  // BTW mutators
-  setBtwOpen: (sessionId: string, open: boolean) => void;
-  setBtwDraft: (sessionId: string, draft: string) => void;
-  startBtwRequest: (sessionId: string, question: string, requestId: string) => void;
-  appendBtwDelta: (sessionId: string, text: string) => void;
-  resetBtwStream: (sessionId: string) => void;
-  finishBtwRequest: (sessionId: string, answer: string) => void;
-  failBtwRequest: (sessionId: string, error: string | null) => void;
+  setBtwOpen: (sid: string, open: boolean, mode?: Topic["mode"], source?: string) => void;
+  setBtwDraft: (sid: string, draft: string) => void;
+  editTopic: (sid: string, patch: Partial<Topic>) => void;
+  switchTopic: (sid: string, id?: string, remove?: boolean) => void;
+  startBtwRequest: (sid: string, question: string, requestId: string, grill?: boolean) => void;
+  appendBtwDelta: (sid: string, text: string) => void;
+  resetBtwStream: (sid: string) => void;
+  finishBtwRequest: (sid: string, result: Omit<BtwTurn,"question">) => void;
+  failBtwRequest: (sid: string, error: string | null) => void;
   failAllRunningBtw: (error: string) => void;
-  clearBtw: (sessionId: string) => void;
+  clearBtw: (sid: string) => void;
 
   // Drafts
   setQueueEdit: (sessionId: string, edit: SessionDraft["queueEdit"]) => void;
@@ -1276,6 +1253,31 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   return createStore<AppStore>()((set, get) => {
   // Track only explicit appends during a send. A typed revision may share the same prefix.
   const appended = new Map<string, { base: string; offset: number; source?: SessionDraft["source"] }>();
+  function discussion(
+    sid: string,
+    change: (state: BtwState, topic: Topic) => Partial<BtwState> & { patch?: Partial<Topic> },
+  ) {
+    set((s) => {
+      const live = s.sessions[sid] ?? createEmptyLiveSession(sid);
+      const prev = live.btw.current ? live.btw : restoreDiscussion(storage, sid);
+      const current = topicOf(prev)!;
+      const { patch, ...changes } = change(prev, current);
+      const btw = { ...prev, ...changes };
+      if (patch) btw.topics = prev.topics.map((t) => (t === current ? { ...t, ...patch } : t));
+      if (btw.topics !== prev.topics || btw.current !== prev.current) {
+        try {
+          storage.setItem(
+            `praxis-discussion:${sid}`,
+            JSON.stringify({ current: btw.current, topics: btw.topics }),
+          );
+        } catch {
+          btw.error = "本机空间不足，话题改动尚未保存";
+        }
+      }
+      return { sessions: { ...s.sessions, [sid]: { ...live, btw } } };
+    });
+  }
+
   const initialOpenTabs = loadSavedTabs(storage);
   const initialOpenTerminalTabs = loadSavedTerminalTabs(storage);
   const initialTabMru = loadSavedTabKeys(storage, TAB_MRU_KEY, MAX_TAB_MRU);
@@ -2688,141 +2690,81 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       };
     }),
 
-  // BTW actions
-  setBtwOpen: (sessionId, open) =>
-    set((s) => {
-      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
-      return {
-        sessions: { ...s.sessions, [sessionId]: { ...cur, btw: { ...cur.btw, open } } },
-      };
-    }),
-  setBtwDraft: (sessionId, draft) =>
-    set((s) => {
-      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
-      return {
-        sessions: { ...s.sessions, [sessionId]: { ...cur, btw: { ...cur.btw, draft } } },
-      };
-    }),
-  startBtwRequest: (sessionId, question, requestId) =>
-    set((s) => {
-      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
-      return {
-        sessions: {
-          ...s.sessions,
-          [sessionId]: {
-            ...cur,
-            btw: {
-              ...cur.btw,
-              open: true,
-              running: true,
-              error: null,
-              requestId,
-              streamingAnswer: "",
-              turns: [...cur.btw.turns, { question, answer: "" }],
-            },
-          },
-        },
-      };
-    }),
-  appendBtwDelta: (sessionId, text) =>
-    set((s) => {
-      const cur = s.sessions[sessionId];
-      if (!cur) return s;
-      return {
-        sessions: {
-          ...s.sessions,
-          [sessionId]: {
-            ...cur,
-            btw: { ...cur.btw, streamingAnswer: cur.btw.streamingAnswer + text },
-          },
-        },
-      };
-    }),
-  resetBtwStream: (sessionId) =>
-    set((s) => {
-      const cur = s.sessions[sessionId];
-      if (!cur) return s;
-      return {
-        sessions: {
-          ...s.sessions,
-          [sessionId]: { ...cur, btw: { ...cur.btw, streamingAnswer: "" } },
-        },
-      };
-    }),
-  finishBtwRequest: (sessionId, answer) =>
-    set((s) => {
-      const cur = s.sessions[sessionId];
-      if (!cur) return s;
-      const turns = cur.btw.turns.slice();
-      if (turns.length > 0) {
-        turns[turns.length - 1] = {
-          ...turns[turns.length - 1],
-          answer: answer || cur.btw.streamingAnswer,
-        };
+  // Only user content is durable. Request IDs and stream fragments belong to this connection.
+  setBtwOpen: (sid, open, mode, source) =>
+    discussion(sid, (state, t) => {
+      if (!open || !mode || state.requestId) return { open };
+      if (
+        source &&
+        (t.turns.length || t.result || t.source || t.draft || t.decisions) &&
+        source !== t.source
+      ) {
+        const next = { ...newTopic(), mode, source };
+        return { open, current: next.id, topics: [next, ...state.topics], error: null };
       }
-      return {
-        sessions: {
-          ...s.sessions,
-          [sessionId]: {
-            ...cur,
-            btw: {
-              ...cur.btw,
-              turns,
-              running: false,
-              streamingAnswer: "",
-              requestId: null,
-            },
-          },
-        },
-      };
+      return { open, patch: { mode, ...(source !== undefined ? { source } : {}) } };
     }),
-  failBtwRequest: (sessionId, error) =>
-    set((s) => {
-      const cur = s.sessions[sessionId];
-      if (!cur) return s;
-      return {
-        sessions: {
-          ...s.sessions,
-          [sessionId]: {
-            ...cur,
-            btw: {
-              ...cur.btw,
-              running: false,
-              error,
-              requestId: null,
-            },
-          },
-        },
-      };
-    }),
-  failAllRunningBtw: (error) =>
-    set((s) => {
-      let changed = false;
-      const sessions = { ...s.sessions };
-      for (const [sid, cur] of Object.entries(sessions)) {
-        if (cur.btw.running) {
-          changed = true;
-          sessions[sid] = {
-            ...cur,
-            btw: { ...cur.btw, running: false, error, requestId: null },
-          };
-        }
+  setBtwDraft: (sid, draft) => get().editTopic(sid, { draft }),
+  editTopic: (sid, patch) => discussion(sid, () => ({ patch })),
+  switchTopic: (sid, id, remove = false) =>
+    discussion(sid, (state, current) => {
+      if (state.requestId) return {};
+      const topics = remove ? state.topics.filter((t) => t !== current) : state.topics;
+      let next = remove ? topics[0] : topics.find((t) => t.id === id);
+      if (!next) {
+        next = newTopic();
+        return { current: next.id, topics: [next, ...topics], open: true, error: null };
       }
-      return changed ? { sessions } : s;
+      return { current: next.id, topics, open: true, error: null };
     }),
-  clearBtw: (sessionId) =>
-    set((s) => {
-      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
-      return {
-        sessions: {
-          ...s.sessions,
-          [sessionId]: {
-            ...cur,
-            btw: { ...DEFAULT_BTW, open: cur.btw.open },
-          },
-        },
-      };
-    }),
+  startBtwRequest: (sid, question, requestId, grill = false) =>
+    discussion(sid, (_, topic) => ({
+      open: true,
+      requestId,
+      error: null,
+      streamingAnswer: "",
+      patch: {
+        mode: grill ? "grill" : "btw",
+        draft: "",
+        turns: [...topic.turns.filter((t) => t.answer), { question, answer: "", grill }],
+      },
+    })),
+  appendBtwDelta: (sid, text) =>
+    discussion(sid, (state) => ({ streamingAnswer: state.streamingAnswer + text })),
+  resetBtwStream: (sid) => discussion(sid, () => ({ streamingAnswer: "" })),
+  finishBtwRequest: (sid, result) =>
+    discussion(sid, (state, t) => ({
+      requestId: null,
+      streamingAnswer: "",
+      patch: {
+        turns: t.turns.map((turn, i) =>
+          i === t.turns.length - 1
+            ? { ...turn, ...result, answer: result.answer || state.streamingAnswer }
+            : turn,
+        ),
+      },
+    })),
+  failBtwRequest: (sid, error) =>
+    discussion(sid, (_, t) => ({
+      error,
+      requestId: null,
+      streamingAnswer: "",
+      patch: {
+        draft: t.draft || t.turns.at(-1)?.question || "",
+        turns: t.turns.filter((turn) => turn.answer),
+      },
+    })),
+  failAllRunningBtw: (error) => {
+    for (const [id, live] of Object.entries(get().sessions))
+      if (live.btw.requestId) get().failBtwRequest(id, error);
+  },
+  clearBtw: (sid) =>
+    discussion(sid, (_, t) => ({
+      error: null,
+      requestId: null,
+      streamingAnswer: "",
+      patch: { ...newTopic(), id: t.id, source: undefined, result: undefined, resultSources: undefined },
+    })),
 
   // Drafts
   setQueueEdit: (sessionId, queueEdit) =>

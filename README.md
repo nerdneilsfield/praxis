@@ -9,7 +9,7 @@
 
 Praxis 让你从终端、浏览器或桌面端操作同一个编程智能体。在项目目录里打开 Chat，交给它一项任务，随后可以到手机上看进度、回复审批，或回到电脑审查文件改动。Daemon 在项目所在的主机上执行任务。关闭客户端后，已受理的后台回合可以继续运行。
 
-[安装](#安装) · [首次运行](#快速开始) · [工作台图解](docs/workbench.md) · [升级核对清单](docs/upgrade.md) · [完整文档](docs/README.md) · [安全与排障](docs/security-and-troubleshooting.md)
+[安装](#安装) · [首次运行](#快速开始) · [工作台图解](docs/workbench.md) · [如何提问与追问](docs/asking.md) · [升级核对清单](docs/upgrade.md) · [完整文档](docs/README.md) · [安全与排障](docs/security-and-troubleshooting.md)
 
 ![示例项目 atlas 的桌面宽屏工作台，左侧选择项目和会话，中间审查搜索改动，底部输入框可调整权限](docs/assets/workbench-desktop.png)
 
@@ -26,6 +26,16 @@ Praxis 让你从终端、浏览器或桌面端操作同一个编程智能体。�
 | 理解常驻 Bash、Python、工具调用和子会话 | [执行核心](docs/design/core.md) · [Python SDK](docs/design/python.md) · [设计哲学](docs/design/SPEC.md) |
 
 完整运行环境支持 Linux 和 macOS 的 x86_64、aarch64。Windows 可用瘦客户端或 Desktop 连接远端主机。Praxis 使用稳定版 Rust 构建，采用 [MIT License](LICENSE)。
+
+## 怎么问，下一句问什么
+
+需求还没想清楚时，在 Web 或 Desktop 点 **BTW → Grill Me**，或输入 `/btw grill`。下面是一个开场例子。
+
+> 我想从聊天左栏直接打开常用 Bot，回来时草稿不能丢。先查现有行为，只问会改变方案的问题。给出推荐、理由和备选。
+
+选好后点「生成提示词」，核对内容再交给当前 Chat、队列或新草稿。任务完成后，试着追问「假设这几项测试全都通过，我在实际使用时仍可能在哪一步失败？」
+
+[阅读提问手册，按场景选用 28 条问法和追问](docs/asking.md) · [了解模型、只读范围和多话题](docs/workbench.md#旁路讨论)
 
 ## 生态集成
 
