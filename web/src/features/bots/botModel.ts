@@ -88,6 +88,27 @@ export function botName(bot: SessionSummary) {
   return bot.name || bot.title || "未命名 Bot";
 }
 
+export function botScope(bot: SessionSummary) {
+  return bot.bot_scope === "workspace" ? bot.workspace : "global";
+}
+
+export function scopeLabel(scope: string) {
+  if (!scope) return "全部 Bot";
+  if (scope === "global") return "全局";
+  return scope.split(/[\\/]/).filter(Boolean).at(-1) ?? scope;
+}
+
+export function activeBots(bots: SessionSummary[], pins: string[], scope: string) {
+  return bots
+    .filter((bot) => !bot.archived_at && (!scope || botScope(bot) === scope))
+    .sort(
+      (a, b) =>
+        Number(pins.includes(b.session_id)) - Number(pins.includes(a.session_id)) ||
+        (b.last_activity_at ?? -1) - (a.last_activity_at ?? -1) ||
+        a.session_id.localeCompare(b.session_id),
+    );
+}
+
 export function status(s: SessionSummary) {
   if (s.archived_at) return "已归档";
   if (s.waiting) return "等你确认";

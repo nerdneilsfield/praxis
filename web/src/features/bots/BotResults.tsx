@@ -3,13 +3,19 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { CalendarClock, ChevronRight, RefreshCw } from "lucide-react";
 import { rpc } from "../../rpc/connection";
 import { useAppStore } from "../../stores/app";
-import { botName } from "./botModel";
+import { botName, botScope } from "./botModel";
 import { isSystemSchedule } from "./BotSchedulesApi";
 import type { SearchHit, SessionSummary } from "../../rpc/types.generated";
 
 const tabs = { recent: "最近交付", errors: "异常", upcoming: "即将运行" };
 const action = "rounded-md px-2 py-2 text-[var(--accent)] hover:bg-[var(--accent-soft)]";
-export function BotResults({ bots }: { bots: SessionSummary[] }) {
+export function BotResults({
+  bots,
+  scopeName,
+}: {
+  bots: SessionSummary[];
+  scopeName: (path: string) => string;
+}) {
   const [tab, setTab] = useState<keyof typeof tabs>("recent");
   const byId = new Map(bots.map((bot) => [bot.session_id, bot]));
   const ids = [...byId.keys()].sort();
@@ -78,7 +84,8 @@ export function BotResults({ bots }: { bots: SessionSummary[] }) {
               <CalendarClock size={16} className="shrink-0 text-[var(--accent)]" />
               <div className="min-w-0">
                 <p className="truncate font-medium">
-                  {botName(byId.get(p.session_id)!)} · {new Date(p.next_at).toLocaleString()}
+                  {botName(byId.get(p.session_id)!)} · {scopeName(botScope(byId.get(p.session_id)!))} ·{" "}
+                  {new Date(p.next_at).toLocaleString()}
                 </p>
                 <p className="truncate text-[var(--text-secondary)]">{p.prompt}</p>
               </div>
@@ -90,7 +97,13 @@ export function BotResults({ bots }: { bots: SessionSummary[] }) {
       ) : hits.length ? (
         <>
           {hits.map((hit) => (
-            <Delivery key={hit.cursor} hit={hit} bots={bots} source={byId.get(hit.session_id)!} />
+            <Delivery
+              key={hit.cursor}
+              hit={hit}
+              bots={bots}
+              source={byId.get(hit.session_id)!}
+              scopeName={scopeName}
+            />
           ))}
           {history.hasNextPage && (
             <button
@@ -111,7 +124,17 @@ export function BotResults({ bots }: { bots: SessionSummary[] }) {
   );
 }
 
-function Delivery({ hit, bots, source }: { hit: SearchHit; bots: SessionSummary[]; source: SessionSummary }) {
+function Delivery({
+  hit,
+  bots,
+  source,
+  scopeName,
+}: {
+  hit: SearchHit;
+  bots: SessionSummary[];
+  source: SessionSummary;
+  scopeName: (path: string) => string;
+}) {
   const [open, setOpen] = useState(false);
   const [target, setTarget] = useState(hit.session_id);
   const append = useAppStore((s) => s.appendToDraft);
@@ -140,6 +163,12 @@ function Delivery({ hit, bots, source }: { hit: SearchHit; bots: SessionSummary[
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-baseline gap-x-3">
             <strong className="min-w-0 truncate font-medium">{botName(source)}</strong>
+            <span
+              className="truncate text-xs text-[var(--text-muted)]"
+              title={source.bot_scope === "workspace" ? source.workspace : "全局"}
+            >
+              {scopeName(botScope(source))}
+            </span>
             <time className="text-xs text-[var(--text-muted)]" dateTime={hit.at}>
               {new Date(hit.at).toLocaleString()}
             </time>
@@ -165,7 +194,7 @@ function Delivery({ hit, bots, source }: { hit: SearchHit; bots: SessionSummary[
             >
               {bots.map((bot) => (
                 <option key={bot.session_id} value={bot.session_id}>
-                  {botName(bot)}
+                  {botName(bot)} · {bot.bot_scope === "workspace" ? bot.workspace : "全局"}
                 </option>
               ))}
             </select>

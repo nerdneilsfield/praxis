@@ -30,6 +30,53 @@ const symbols = {
   我的模板: Bookmark,
 };
 const categories = ["推荐", ...Object.keys(symbols), "全部"];
+
+export function BotStarters({
+  create,
+  browse,
+}: {
+  create: (template?: BotTemplate) => void;
+  browse: () => void;
+}) {
+  return (
+    <section className="mx-auto flex w-full max-w-lg flex-col items-center gap-4 px-4 py-10 text-center">
+      <h2 className="text-xl font-semibold">创建 Bot</h2>
+      <p className="text-sm text-[var(--text-secondary)]">选择一个起点，再指定 Bot 的工作区和任务。</p>
+      <div className="w-full divide-y divide-[var(--border-subtle)]">
+        {roles.slice(0, 3).map((role) => {
+          const Icon = symbols[role.category as keyof typeof symbols];
+          return (
+            <button
+              key={role.name}
+              onClick={() => create(role)}
+              className="flex w-full items-center gap-3 rounded-lg px-2 py-3 text-left hover:bg-[var(--bg-hover)]"
+            >
+              <Icon size={19} className="shrink-0 text-[var(--accent)]" />
+              <span>
+                <strong className="block text-sm font-medium">{role.name}</strong>
+                <span className="text-xs text-[var(--text-muted)]">{role.summary}</span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="flex flex-wrap justify-center gap-2 text-sm">
+        <button
+          className="rounded-lg bg-[var(--text-primary)] px-3 py-2 font-medium text-[var(--bg-shell)]"
+          onClick={() => create()}
+        >
+          空白 Bot
+        </button>
+        <button
+          className="rounded-lg px-3 py-2 text-[var(--accent)] hover:bg-[var(--bg-hover)]"
+          onClick={browse}
+        >
+          全部模板
+        </button>
+      </div>
+    </section>
+  );
+}
 export function BotLibrary({
   personal,
   create,

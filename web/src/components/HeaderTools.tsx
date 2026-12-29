@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Activity,
+  Bot,
   Command,
   QrCode,
   ChevronRight,
@@ -144,6 +145,7 @@ export function usePopoverAnchor(
 export interface DesktopStageNavProps {
   viewMode: ViewMode;
   hasActiveTerminalTab: boolean;
+  botUnreadCount: number;
   forumUnreadCount: number;
   gitDirtyCount: number;
   onSelectView: (view: ViewMode) => void;
@@ -152,6 +154,7 @@ export interface DesktopStageNavProps {
 export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
   viewMode,
   hasActiveTerminalTab,
+  botUnreadCount,
   forumUnreadCount,
   gitDirtyCount,
   onSelectView,
@@ -174,13 +177,23 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
         const active = item.id === (hasActiveTerminalTab ? "terminal" : viewMode);
         const badge = getBadge(item.id);
         return (
-          <button key={item.id} type="button" onClick={() => onSelectView(item.id)}
-            title={getTooltip(item.id, item.label, item.shortcut, badge)} aria-label={item.label}
-            aria-current={active ? "page" : undefined}>
-            {renderStageIcon(item.id, 17)}
-            {stageNavExpanded && <span>{item.label}</span>}
-            {badge > 0 && <span className="stage-count tabular">{badge > 99 ? "99+" : badge}</span>}
-          </button>
+          <React.Fragment key={item.id}>
+            <button type="button" onClick={() => onSelectView(item.id)}
+              title={getTooltip(item.id, item.label, item.shortcut, badge)} aria-label={item.label}
+              aria-current={active ? "page" : undefined}>
+              {renderStageIcon(item.id, 17)}
+              {stageNavExpanded && <span>{item.label}</span>}
+              {badge > 0 && <span className="stage-count tabular">{badge > 99 ? "99+" : badge}</span>}
+            </button>
+            {item.id === "chat" && (
+              <button type="button" onClick={() => { window.location.hash = "/bots"; }}
+                title={botUnreadCount ? `Bots · ${botUnreadCount} 条未读` : "Bots"} aria-label="Bots">
+                <Bot size={17} />
+                {stageNavExpanded && <span>Bots</span>}
+                {botUnreadCount > 0 && <span className="stage-count tabular">{botUnreadCount > 99 ? "99+" : botUnreadCount}</span>}
+              </button>
+            )}
+          </React.Fragment>
         );
       })}
       <button type="button" className="mt-auto" onClick={() => setStageNavExpanded(!stageNavExpanded)}

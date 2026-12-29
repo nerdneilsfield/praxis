@@ -28,9 +28,11 @@ import {
 } from "lucide-react";
 import { chatMarkdown, downloadMarkdown, readChatMessages } from "../chat/chatMarkdown";
 import { WorkspaceTrustDefault } from "../overview/Permissions";
-import { rpc } from "../../rpc/connection";
+import { rpc, useConnection } from "../../rpc/connection";
 import type { SessionSummary } from "../../rpc/types.generated";
 import {
+  loadStringArray,
+  saveStringArrayPref,
   selectVisibleChatId,
   useAppStore,
   useSuspendNativeBrowser,
@@ -159,6 +161,23 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
   const [selected, setSelected] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [filter, setFilter] = useState("");
+  const { storage } = useConnection();
+  const collapsedKey = `${storageKey}:collapsed`;
+  const [collapsed, setCollapsed] = useState(() => loadStringArray(storage, collapsedKey));
+  const [hiddenMatches, setHiddenMatches] = useState<string[]>([]);
+  const searching = Boolean(filter.trim());
+  const closed = new Set(searching ? hiddenMatches : collapsed);
+  function toggleWorkspace(path: string) {
+    const next = new Set(closed);
+    if (next.has(path)) next.delete(path);
+    else next.add(path);
+    if (searching) setHiddenMatches([...next]);
+    else {
+      const paths = [...next];
+      setCollapsed(paths);
+      saveStringArrayPref(storage, collapsedKey, paths);
+    }
+  }
   const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
@@ -1329,6 +1348,10 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
         </div>
       </div>
       {children}
+      <a href="#/bots" onClick={() => { if (window.innerWidth < 768) setSidebarOpen(false); }}
+        className="mx-3 flex min-h-9 items-center gap-2 rounded-lg px-2 text-sm hover:bg-[var(--bg-hover)] lg:hidden">
+        <Bot size={16} /> Bots
+      </a>
       <div className="library-actions">
         <div className="flex items-center gap-1">
           {/* Split New-Session Button + Worktree / ACP Popover */}
@@ -1588,7 +1611,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
       <div className="library-filters">
         <div className="library-search">
           <Search size={15} />
-          <input type="search" value={filter} onChange={e => setFilter(e.target.value)} placeholder="筛选会话" aria-label="筛选会话" />
+          <input type="search" value={filter} onChange={e => { setFilter(e.target.value); setHiddenMatches([]); }} placeholder="筛选会话" aria-label="筛选会话" />
           <button title="搜历史 (⌘ / Ctrl Shift F)" aria-label="搜历史" onClick={() => {
             setActiveModal("search");
             if (window.innerWidth < 768) setSidebarOpen(false);
@@ -1745,9 +1768,18 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                   style={{ color: "var(--text-muted)" }}
                   title={proj}
                 >
-                  <FolderGit2 size={12} className="shrink-0" />
-                  <span className="truncate">{shortDir(proj)}</span>
-                  <span className="tabular ml-auto text-[11px]">{group.roots.length}</span>
+                  <button
+                    type="button"
+                    aria-expanded={!closed.has(proj)}
+                    aria-label={`${closed.has(proj) ? "展开" : "收起"}工作区 ${shortDir(proj)}`}
+                    onClick={() => toggleWorkspace(proj)}
+                    className="flex min-h-8 min-w-0 flex-1 items-center gap-1 rounded pr-1 text-left hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] sm:min-h-6"
+                  >
+                    <ChevronRight size={13} className={`shrink-0 transition-transform ${closed.has(proj) ? "" : "rotate-90"}`} />
+                    <FolderGit2 size={12} className="shrink-0" />
+                    <span className="truncate">{shortDir(proj)}</span>
+                    <span className="tabular ml-auto text-[11px]">{group.roots.length}</span>
+                  </button>
                   <div className="flex shrink-0 items-center gap-0.5 opacity-60 transition-opacity group-hover/ws:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                     <button
                       type="button"
@@ -1770,9 +1802,11 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                     </button>
                   </div>
                 </div>
-                <div className="space-y-0.5">
-                  {group.roots.map((root) => renderSessionRow(root, 0, group.childrenByParent))}
-                </div>
+                {!closed.has(proj) && (
+                  <div className="space-y-0.5">
+                    {group.roots.map((root) => renderSessionRow(root, 0, group.childrenByParent))}
+                  </div>
+                )}
               </div>
             ))}
           </>

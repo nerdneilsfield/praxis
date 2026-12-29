@@ -191,10 +191,12 @@ button {
 .library-project select option { background: var(--bg-surface); color: var(--text-primary); }
 .library-popup { max-height: 60dvh; overflow-y: auto; overscroll-behavior: contain; }
 .session-library .stage-rail { padding: 0 12px; gap: 4px; flex-wrap: wrap; }
-.session-library .stage-rail button { flex: 1 0 28%; padding: 0 5px; }
+.session-library .stage-rail button { flex: 1 0 22%; padding: 0 4px; gap: 4px; }
+.session-library .stage-rail[data-expanded=true] button:last-child { flex: 1 0 22%; min-height: 34px; margin: 0; }
 .session-library .stage-rail button:last-child { flex: 0 0 100%; min-height: 18px; margin-block: 0 -4px; color: var(--text-muted); }
-.session-library .stage-rail[data-expanded=false] button:not(:last-child) { flex-basis: 12%; min-width: 0; }
-.session-library .stage-rail button:has(.stage-count) { padding-right: 10px; }
+.session-library .stage-rail[data-expanded=false] button:not(:last-child) { flex-basis: 0; min-width: 0; }
+.session-library .stage-rail[data-expanded=true] button:not(:last-child) { min-width: 0; padding-inline: 2px; white-space: nowrap; }
+.session-library .stage-rail .stage-count { top: -5px; right: 0; font-size: 9px; line-height: 13px; }
 .library-actions { padding: 12px 12px 8px; }
 .library-new { display: flex; align-items: stretch; width: 100%; border-radius: 9px; background: var(--text-primary); color: var(--bg-shell); }
 .library-new > button { min-height: 36px; justify-content: center; }
@@ -216,8 +218,10 @@ button {
 .library-footer button { min-height: 30px; width: 100%; color: var(--text-secondary); }
 .session-library .session-row { min-height: 36px; font-size: 13px; border-radius: 8px; }
 @container library (width < 258px) {
-  .library-tabs span, .session-library .stage-rail button > span:not(.stage-count) { display: none; }
-  .session-library .stage-rail button:not(:last-child) { flex-basis: 12%; min-width: 0; }
+  .library-tabs span { display: none; }
+  .session-library .stage-rail button > span:not(.stage-count) { display: none; }
+  .session-library .stage-rail button:not(:last-child) { flex-basis: 0; min-width: 0; }
+  .session-library .stage-rail button:last-child { display: none; }
   .session-library .stage-rail { gap: 1px; padding-inline: 6px; }
 }
 @media (max-height: 550px) {
@@ -482,6 +486,7 @@ button {
 }
 .bot-actions button:hover { background: var(--bg-hover); }
 .bot-actions button:last-child { color: var(--danger); }
+.bot-library select option { color: var(--text-primary); background: var(--bg-surface); }
 .bot-library > div:first-child { max-height: 52dvh; overflow-y: auto; }
 .inspector-bar { min-height: 48px; }
 .panel-picker { padding-inline: 8px; font-weight: 600; font-size: 14px; }

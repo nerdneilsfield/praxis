@@ -2642,7 +2642,7 @@ export const App: React.FC = () => {
           onJump={(sid, seq) => void conn.sync.jumpWithinSession(sid, seq)}
           bots={bots}
           active={active}
-          workspace={activeWorkspace}
+          workspace={selectedWorkspace || activeWorkspace}
         >
           {(openPermissions) => active && (
             <SplitSecondarySessionPane
@@ -2698,6 +2698,8 @@ export const App: React.FC = () => {
     <DesktopStageNav
       viewMode={viewMode}
       hasActiveTerminalTab={Boolean(activeTerminalTab)}
+      botUnreadCount={directory?.sessions.reduce((count, s) =>
+        s.bot_instructions != null && !s.archived_at ? count + s.unread_count : count, 0) ?? 0}
       forumUnreadCount={forumUnreadCount}
       gitDirtyCount={gitDirtyCount}
       onSelectView={setViewMode}

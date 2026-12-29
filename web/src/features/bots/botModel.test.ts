@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { SessionSummary } from "../../rpc/types.generated";
 import {
+  activeBots,
   defaultSetup,
   nextLocalHour,
   roles,
@@ -30,6 +31,16 @@ test("同名 Chat 按实际目录筛选，排除归档、子会话和其他 Bot"
   expect(draft).toContain("不派活");
   expect(draft).toContain('"session_id": "b"');
   expect(draft).not.toContain(chat.workspace);
+});
+
+test("全部 Bot 跨工作区按置顶和最近回复排序，范围按完整路径匹配", () => {
+  const global = { ...bot, session_id: "global", bot_scope: "global" as const, last_activity_at: 8 };
+  const peer = { ...bot, session_id: "peer", workspace: "/other/project", last_activity_at: 10 };
+  const bots = [global, bot, peer, { ...bot, archived_at: 1 }];
+  expect(activeBots(bots, [], "")).toEqual([peer, global, bot]);
+  expect(activeBots(bots, ["bot"], "")).toEqual([bot, peer, global]);
+  expect(activeBots(bots, [], "/project")).toEqual([bot]);
+  expect(activeBots(bots, [], "global")).toEqual([global]);
 });
 
 test("等待确认优先于运行状态，未读和失败均需关注", () => {
