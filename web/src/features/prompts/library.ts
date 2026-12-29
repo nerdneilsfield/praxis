@@ -1,9 +1,10 @@
-import { enhancerTemplate } from "./enhancer";
+import { decisionRule, enhancerTemplate } from "./enhancer";
 import type { PromptAppRecipe } from "./PromptAppsModal";
 
 type Recipe = [category: string, name: string, template: string];
 const catalog: Recipe[] = [
   ["提示词设计", "提示词优化器", enhancerTemplate],
+  ["工程开发", "记录设计取舍与备选方案", decisionRule],
   [
     "提示词设计",
     "从好样例提炼模板",
@@ -208,8 +209,10 @@ export const library: PromptAppRecipe[] = catalog.map(([category, name, template
   template,
   description:
     template === enhancerTemplate
-      ? "把原始提示词改成可验证的任务说明，附上 Writing rules。"
-      : template.replaceAll(/[{}]/g, ""),
+      ? "保留原意，补清楚执行时容易误解的地方。"
+      : template === decisionRule
+        ? "追加到草稿，要求实施者边做边记，最后列出你没指定的设计决定和考虑过的其他选项。"
+        : template.replaceAll(/[{}]/g, ""),
   fields: inferFields(template),
 }));
 export function templateParts(template: string) {

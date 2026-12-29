@@ -967,9 +967,27 @@ pub struct BtwTurn {
     pub answer: String,
 }
 
-/// Rewrite supplied text in a single tool-free request, independent of the session context.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RewriteContext {
+    #[default]
+    Draft,
+    Session,
+    Workspace,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionRewriteResult {
+    pub text: String,
+    /// Context supplied to the rewriter and lookups made during this request.
+    pub sources: Vec<String>,
+}
+
+/// Rewrite a draft with a separate model. Reads are limited to the selected scope.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionRewriteParams {
+    #[serde(default)]
+    pub context: RewriteContext,
     pub session_id: String,
     pub model: String,
     pub instructions: String,

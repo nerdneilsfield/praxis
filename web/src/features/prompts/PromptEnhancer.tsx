@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Copy, Sparkles, Square } from "lucide-react";
 import { useConnection } from "../../rpc/connection";
+import type { RewriteContext } from "../../rpc/types.generated";
 import { newClientMsgId } from "../../rpc/client";
 import { copyText } from "../../utils/clipboard";
 import {
+  decisionRule,
   finishRewrite,
   missingVariables,
   modes,
@@ -14,6 +16,12 @@ import {
 } from "./enhancer";
 
 const customKey = "praxis-prompt-enhancer-custom";
+const contextKey = "praxis-prompt-enhancer-context";
+const contextOptions = {
+  workspace: "当前会话 + 只读工作区",
+  session: "仅当前会话",
+  draft: "仅原文",
+} satisfies Record<RewriteContext, string>;
 const modelKey = "praxis-prompt-enhancer-model";
 const inputClass =
   "w-full min-w-0 rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] p-2 text-base sm:text-sm";
@@ -32,7 +40,12 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
   const { client, storage, store } = useConnection();
   const [source, setSource] = useState(() => initialText ?? store.getState().drafts[sessionId]?.text ?? "");
   const [result, setResult] = useState("");
-  const [mode, setMode] = useState<EnhancerMode>("深度优化");
+  const [mode, setMode] = useState<EnhancerMode>("自动适配");
+  const [context, setContext] = useState<RewriteContext>(() => {
+    const saved = storage.getItem(contextKey);
+    return saved === "draft" || saved === "session" ? saved : "workspace";
+  });
+  const [sources, setSources] = useState<string[]>([]);
   const [custom, setCustom] = useState(() => storage.getItem(customKey) ?? "");
   const [actual, setActual] = useState("");
   const [expected, setExpected] = useState("");
@@ -41,7 +54,20 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
   const missing = result ? missingVariables(lastSource, result) : [];
   const diagnosis = mode === "失败案例修订";
   const instructions = rewriteInstructions(mode, custom);
-  const [rules, setRules] = useState(true);
+  const [rules, setRules] = useState(false);
+  const [decisionChoice, setDecisionChoice] = useState<boolean>();
+  const decisions = decisionChoice ?? mode === "设计与实现";
+  const attached = useRef("");
+  function withExtras(body: string, addRules: boolean, addDecisions: boolean) {
+    const next = finishRewrite(body, addRules, addDecisions);
+    attached.current = next.slice(body.trim().length);
+    return next;
+  }
+  function updateExtras(addRules: boolean, addDecisions: boolean) {
+    const suffix = attached.current;
+    const body = suffix && result.endsWith(suffix) ? result.slice(0, -suffix.length) : result;
+    setResult(withExtras(body, addRules, addDecisions));
+  }
   const [choice, setChoice] = useState(() => storage.getItem(modelKey) ?? "");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -93,6 +119,7 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
           workspace,
           request_id: id,
           model,
+          context,
           instructions,
           text: diagnosis ? JSON.stringify({ originalPrompt: source, actual, expected }) : source,
         },
@@ -101,7 +128,8 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
       if (request.current !== id) return;
       setLastSource(source);
       setResultModel(model);
-      setResult(finishRewrite(response.text, rules));
+      setSources(response.sources);
+      setResult(withExtras(response.text, rules, decisions));
       requestAnimationFrame(() => output.current?.focus());
     } catch (e) {
       if (request.current === id) setError(e instanceof Error ? e.message : String(e));
@@ -126,7 +154,7 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 text-sm sm:p-5">
-      <fieldset disabled={busy} className="grid min-w-0 gap-3 md:grid-cols-[minmax(0,1fr)_12rem]">
+      <fieldset disabled={busy} className="grid min-w-0 gap-3 md:grid-cols-[minmax(0,1fr)_10rem_13rem]">
         <label className="grid min-w-0 gap-1 text-xs">
           优化模型
           <select
@@ -161,7 +189,7 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
             onChange={(e) => {
               const next = e.target.value as EnhancerMode;
               setMode(next);
-              setRules(next === "深度优化");
+              if (decisionChoice === undefined) updateExtras(rules, next === "设计与实现");
             }}
           >
             {Object.keys(modes).map((name) => (
@@ -169,9 +197,32 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
             ))}
           </select>
         </label>
+        <label className="grid min-w-0 gap-1 text-xs">
+          上下文
+          <select
+            aria-label="上下文"
+            className={inputClass}
+            value={context}
+            onChange={(e) => {
+              const next = e.target.value as RewriteContext;
+              setContext(next);
+              savePreference(contextKey, next);
+            }}
+          >
+            {Object.entries(contextOptions).map(([key, title]) => (
+              <option key={key} value={key}>
+                {title}
+              </option>
+            ))}
+          </select>
+        </label>
       </fieldset>
       <p className="my-2 text-xs leading-5 text-[var(--text-muted)]">
-        按主机记住模型。只发送面板内的规则和材料，不带会话历史。优化使用所选模型的额度，不改变会话模型。
+        {context === "draft"
+          ? "只把本面板的原文、规则和案例发给优化模型。"
+          : "优化模型会收到本会话的目标、待办和最近 8 条消息的文字节选。"}
+        {context === "workspace" && "可按需查更早的对话、查找文件并读取当前工作区的文本，最多请求模型 4 次。"}
+        按主机记住模型和上下文设置。优化使用所选模型的额度。
       </p>
       {mode === "自定义" && (
         <div className="mb-3 space-y-1">
@@ -220,14 +271,34 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
             type="checkbox"
             checked={rules}
             disabled={busy}
-            onChange={(e) => setRules(e.target.checked)}
+            onChange={(e) => {
+              setRules(e.target.checked);
+              updateExtras(e.target.checked, decisions);
+            }}
           />
           附加 Writing rules
+        </label>
+        <label
+          className="flex items-center gap-1"
+          title="要求实施者在工作过程中记录你没有指定的设计选择，完成时一并列出各自的备选方案。"
+        >
+          <input
+            type="checkbox"
+            checked={decisions}
+            disabled={busy}
+            onChange={(e) => {
+              setDecisionChoice(e.target.checked);
+              updateExtras(rules, e.target.checked);
+            }}
+          />
+          记录设计取舍与备选方案
         </label>
         <details className="group min-w-0 open:w-full">
           <summary className="cursor-pointer text-[var(--accent)]">查看优化规则</summary>
           <pre className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-md bg-[var(--bg-code)] p-3 leading-5">
             {instructions}
+            {(decisions || rules) && "\n\n以下内容直接附在结果末尾"}
+            {decisions && `\n\n${decisionRule}`}
             {rules && `\n\n${writingRules}`}
           </pre>
         </details>
@@ -310,6 +381,16 @@ export function PromptEnhancer({ sessionId, workspace, initialText, onClose, onS
             onChange={(e) => setResult(e.target.value)}
             placeholder={busy ? "正在优化…" : "可以先编辑结果，再放入草稿。"}
           />
+          {result && sources.length > 0 && (
+            <details className="break-words text-xs leading-5 text-[var(--text-muted)]">
+              <summary className="cursor-pointer text-[var(--accent)]">本次参考与只读操作</summary>
+              <ul>
+                {sources.map((entry, i) => (
+                  <li key={i}>{entry}</li>
+                ))}
+              </ul>
+            </details>
+          )}
           {result && source !== lastSource && (
             <p role="status" className="text-xs text-[var(--warn)]">
               原文已变更，当前结果来自上一次优化。

@@ -320,9 +320,12 @@ pub fn document() -> Value {
     let r = generator
         .subschema_for::<types::SessionBtwResult>()
         .to_value();
-    add("session/btw", p, r.clone());
+    add("session/btw", p, r);
     let p = generator
         .subschema_for::<types::SessionRewriteParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionRewriteResult>()
         .to_value();
     add("session/rewrite", p, r);
 

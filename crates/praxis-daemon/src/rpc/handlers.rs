@@ -79,6 +79,8 @@ use std::{
     time::Duration,
 };
 
+mod rewrite;
+
 fn map_op_err(err: OpError) -> ErrorObjectOwned {
     rpc_error(err.code, err.message)
 }
@@ -746,6 +748,7 @@ pub(super) fn decision_answer(
         &params.session_id,
         &params.decision_id,
         daemon::Reply {
+            can_control: check_origin(svc, params.origin.as_ref(), Permission::Control, None).is_ok(),
             accepted: params.accepted,
             remember: params.remember,
             answers: params.answers.map(|answers| json!(answers)),
@@ -1349,7 +1352,7 @@ fn open_side_request(
 pub(super) fn session_rewrite(
     svc: &Service,
     params: SessionRewriteParams,
-) -> std::result::Result<SessionBtwResult, ErrorObjectOwned> {
+) -> std::result::Result<super::types::SessionRewriteResult, ErrorObjectOwned> {
     let ids = SessionIdParams {
         session_id: params.session_id,
         workspace: params.workspace,
@@ -1360,10 +1363,14 @@ pub(super) fn session_rewrite(
     let (cancel, _guard) =
         daemon::register_btw_cancel(svc, &ids.session_id, Some(params.request_id));
     view.set_cancellation(cancel);
-    let text = view
-        .rewrite(&params.model, &params.instructions, &params.text)
-        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    Ok(SessionBtwResult { text })
+    rewrite::run(
+        view,
+        &params.model,
+        &params.instructions,
+        &params.text,
+        params.context,
+    )
+    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
 }
 
 pub(super) fn prepare_btw(

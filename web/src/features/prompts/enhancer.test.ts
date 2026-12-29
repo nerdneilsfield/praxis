@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { enhancerTemplate, finishRewrite, missingVariables, writingRules } from "./enhancer";
-import { inferFields } from "./library";
+import { decisionRule, enhancerTemplate, finishRewrite, missingVariables, writingRules } from "./enhancer";
+import { library, inferFields } from "./library";
 
 test("the optimizer template takes one multiline input and appends the original rules once", () => {
   expect(inferFields(enhancerTemplate)).toMatchObject([{ key: "原始提示词", type: "textarea" }]);
@@ -8,6 +8,15 @@ test("the optimizer template takes one multiline input and appends the original 
   expect(result).toBe(`新提示词\n\n${writingRules}`);
   expect(finishRewrite(result, true)).toBe(result);
   expect(finishRewrite("新提示词", false)).toBe("新提示词");
+});
+
+test("design notes can be pasted directly or added once alongside writing rules", () => {
+  expect(library.find((item) => item.template === decisionRule)?.fields).toEqual([]);
+  const text = finishRewrite("保留 {{主题}}", false, true);
+  expect(text).toBe(`保留 {{主题}}\n\n${decisionRule}`);
+  expect(finishRewrite(text, true, true)).toBe(text + "\n\n" + writingRules);
+  expect(finishRewrite("", true, true)).toBe("");
+  expect(enhancerTemplate).not.toContain(writingRules);
 });
 
 test("missing template variables are checked literally and reported once", () => {

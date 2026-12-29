@@ -3968,7 +3968,7 @@ impl Session {
         Ok(())
     }
 
-    fn record_response_usage(
+    pub(crate) fn record_response_usage(
         &mut self,
         response: &ProviderResponse,
         purpose: &str,
@@ -4327,7 +4327,7 @@ impl Session {
         }
     }
 
-    fn goal_note(&self) -> Result<Option<String>> {
+    pub(crate) fn goal_note(&self) -> Result<Option<String>> {
         let Some(goal) = self.history.goal_state()?.filter(|goal| !goal.done) else {
             return Ok(None);
         };

@@ -916,7 +916,7 @@ print('workspace-bot-ok')"#
 }
 
 #[tokio::test]
-async fn rpc_rewrite_uses_only_the_requested_model_and_text() -> Result<()> {
+async fn rpc_rewrite_respects_model_context_and_read_boundaries() -> Result<()> {
     let root = TempDir::new()?;
     let mut gateway = StubGateway::start()?;
     fs::write(
@@ -991,6 +991,108 @@ async fn rpc_rewrite_uses_only_the_requested_model_and_text() -> Result<()> {
             .any(|e| e.kind == "model_usage" && e.payload["purpose"] == "rewrite")
     );
     assert!(!serde_json::to_string(&history.events)?.contains("draft."));
+    // The same session can supply context without replaying its tools or starting another turn.
+    let turn: TurnStartResult = client.request("turn/start", json!({
+        "workspace":workspace,"session_id":session_id,"config":config,"turn":{"message":"stack buttons"}
+    })).await?;
+    let mut sub = client.subscribe_session(&session_id, 0).await?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("The two buttons are Library and Enhance."))?;
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+    fs::write(
+        workspace.join("controls.txt"),
+        "Library\nEnhance\nBearer fakeCredentialValue\n",
+    )?;
+    fs::write(root.path.join("outside.txt"), "not for the rewriter")?;
+    fs::write(workspace.join(".env"), "not for the rewriter")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.path.join("outside.txt"), workspace.join("escaped"))?;
+    let mut contextual = params.clone();
+    contextual["context"] = json!("workspace");
+    let ask = client.request::<_, Value>("session/rewrite", contextual.clone());
+    let serve = async {
+        let first = gateway.next_request().await?;
+        let call = |id: &str, name: &str, args: Value| json!({"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()});
+        gateway.respond(json!([
+            call("a", "find_files", json!({"query":"controls"})),
+            call("b", "search_history", json!({"query":"buttons"}))
+        ]))?;
+        let second = gateway.next_request().await?;
+        gateway.respond(json!([
+            call("c", "read_file", json!({"path":"controls.txt","line":2})),
+            call("d", "read_file", json!({"path":"escaped"})),
+            call("e", "shell", json!({"command":"touch forbidden"})),
+            call("f", "read_file", json!({"path":".env"}))
+        ]))?;
+        let third = gateway.next_request().await?;
+        gateway.respond(final_answer("New draft."))?;
+        Result::Ok((first, second, third))
+    };
+    let (result, requests) = tokio::join!(ask, serve);
+    let result = result?;
+    let (first, second, third) = requests?;
+    assert_eq!(result["text"], "New draft.");
+    assert!(result["sources"].to_string().contains("controls.txt"));
+    let wrapped: Value = serde_json::from_str(first["input"][0]["content"].as_str().unwrap())?;
+    assert!(
+        wrapped["context"]
+            .to_string()
+            .contains("Library and Enhance")
+    );
+    assert_eq!(wrapped["draft"], "Original draft.");
+    assert_eq!(first["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(second["input"][3]["output"], "controls.txt");
+    assert!(
+        second["input"][4]["output"]
+            .as_str()
+            .unwrap()
+            .contains("buttons")
+    );
+    assert_eq!(
+        third["input"][9]["output"],
+        "2 Enhance\n3 Bearer [REDACTED]\n"
+    );
+    assert!(third["tools"].is_null() || third["tools"] == json!([]));
+    assert!(!third.to_string().contains("not for the rewriter"));
+    assert!(
+        third["input"][10]["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("Read failed")
+    );
+    assert!(
+        third["input"][11]["output"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown read tool")
+    );
+    assert!(!workspace.join("forbidden").exists());
+    assert_eq!(show().await?["model"], before["model"]);
+    let recorded: SessionHistoryResult = client
+        .request(
+            "session/history",
+            json!({"session_id":session_id,"after":0}),
+        )
+        .await?;
+    assert!(!serde_json::to_string(&recorded.events)?.contains("draft."));
+    assert!(!serde_json::to_string(&recorded.events)?.contains("controls.txt"));
+    contextual["context"] = json!("session");
+    let ask = client.request::<_, Value>("session/rewrite", contextual);
+    let serve = async {
+        let request = gateway.next_request().await?;
+        gateway.respond(final_answer("Context only"))?;
+        Result::Ok(request)
+    };
+    let (result, request) = tokio::join!(ask, serve);
+    assert_eq!(result?["text"], "Context only");
+    let request = request?;
+    assert!(request["tools"].is_null() || request["tools"] == json!([]));
+    assert!(
+        request["input"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Library and Enhance")
+    );
     let mut missing = params;
     missing["model"] = json!("local-edit/removed");
     let error = client
