@@ -46,6 +46,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "/settings", usage: "/settings", desc: "打开 Provider 与账户设置", group: "system" },
   { name: "/models", usage: "/models", desc: "查看或切换可用模型", group: "model" },
   { name: "/model", usage: "/model <模型名>", desc: "切换当前会话模型", needsArg: true, group: "model" },
+  { name: "/fast", usage: "/fast [on|off|default]", desc: "开启、关闭 Fast 请求或恢复默认", group: "model" },
   { name: "/effort", usage: "/effort <low|medium|high|max>", desc: "切换推理强度", needsArg: true, group: "model" },
   { name: "/plan", usage: "/plan", desc: "在 Build / Plan 模式间切换", group: "model" },
   {
@@ -618,6 +619,10 @@ export async function executeSlashOrBang(
         return true;
       }
       await applyControl({ set_model: arg });
+      return true;
+    case "/fast":
+      if (!["", "on", "off", "default"].includes(arg)) throw new Error("用法 /fast [on|off|default]");
+      await applyControl({ set_fast: arg === "default" ? null : arg !== "off" });
       return true;
     case "/effort":
       if (!arg) {

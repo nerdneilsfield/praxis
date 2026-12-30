@@ -84,6 +84,7 @@ impl TurnOp {
 pub enum ControlOp {
     SetModel(String),
     SetEffort(String),
+    SetFast(Option<bool>),
     SetGoal {
         text: String,
         #[serde(default)]

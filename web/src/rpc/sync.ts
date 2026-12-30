@@ -729,7 +729,7 @@ export class SessionSyncManager {
         void this.refreshPending(sessionId).catch(() => {});
       }
       if (
-        ev.kind === "acp_config_updated" || ev.kind === "mode_changed" ||
+        ev.kind === "model_settings_changed" || ev.kind === "acp_config_updated" || ev.kind === "mode_changed" ||
         ev.kind === "sandbox_changed" || ev.kind === "turn_finished" ||
         ev.kind === "turn_failed" || ev.kind === "turn_cancelled"
       ) {

@@ -1,3 +1,4 @@
+import { FastSelect } from "../chat/FastSelect";
 import { contextMeter } from "../../utils/contextMeter";
 import React, { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -149,6 +150,7 @@ export const OverviewPanel: React.FC<{
   const queryClient = useQueryClient();
   const pushToast = useAppStore((s) => s.pushToast);
   const setTerminalDockOpen = useAppStore((s) => s.setTerminalDockOpen);
+  const sessionBusy = useAppStore((s) => s.sessions[sessionId]?.busy ?? false);
   const liveTodos = useAppStore((s) => s.sessions[sessionId]?.todos);
   const liveBlocked = useAppStore((s) => s.sessions[sessionId]?.blocked);
 
@@ -703,6 +705,10 @@ export const OverviewPanel: React.FC<{
                     </option>
                   ))}
                 </select>
+              </div>
+              <div className="flex items-end">
+                <FastSelect show={show} disabled={busyOp || sessionBusy}
+                  onChange={(value) => void applyControl({ set_fast: value })} />
               </div>
               <div>
                 <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>

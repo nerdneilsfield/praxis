@@ -1388,6 +1388,7 @@ impl SessionConfig {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionModel {
+    pub fast: Option<bool>,
     pub name: Option<String>,
     pub key: String,
     pub id: String,
@@ -1419,6 +1420,7 @@ impl Default for SessionModel {
             context_window: DEFAULT_CONTEXT_WINDOW,
             reserve_output_tokens: DEFAULT_RESERVE_OUTPUT_TOKENS,
             effort: None,
+            fast: None,
             fallback: Vec::new(),
             pricing: ModelPrices::default(),
         }
@@ -3991,6 +3993,12 @@ impl ModelCatalog {
         }
     }
 
+    pub fn effective_fast(&self, model: &SessionModel) -> bool {
+        model.fast.unwrap_or_else(|| {
+            model.provider.is_some() && self.models.get(&model.key).is_some_and(|spec| spec.fast)
+        })
+    }
+
     pub fn runtime(&self, model: &SessionModel) -> Result<RuntimeModel> {
         self.runtime_with_auth(model, None)
     }
@@ -4020,7 +4028,7 @@ impl ModelCatalog {
                 key: model.id.clone(),
                 id: model.id.clone(),
                 api: model.api,
-                fast: false,
+                fast: self.effective_fast(model),
                 base_url: model.base_url.clone(),
                 api_key,
                 max_tokens: model.reserve_output_tokens,
@@ -4120,7 +4128,7 @@ impl ModelCatalog {
             key: model.key.clone(),
             id: spec.id.clone(),
             api: spec.api,
-            fast: spec.fast,
+            fast: self.effective_fast(model),
             base_url: model.base_url.clone(),
             api_key,
             max_tokens: spec.reserve_output_tokens,
@@ -4157,6 +4165,7 @@ impl ModelCatalog {
                 context_window: spec.context_window,
                 reserve_output_tokens: spec.reserve_output_tokens,
                 effort: current.effort.clone(),
+                fast: current.fast.filter(|v| !v),
                 fallback: Vec::new(),
                 pricing: spec.pricing,
             };
@@ -5288,6 +5297,7 @@ impl Config {
                 context_window: self.context_window,
                 reserve_output_tokens: self.reserve_output_tokens,
                 effort: self.effort.clone(),
+                fast: None,
                 fallback: self.model_fallback.clone(),
                 pricing: self.pricing,
             },
@@ -6250,6 +6260,7 @@ mod tests {
             pricing: spec.pricing,
             name: None,
             effort: None,
+            fast: None,
             fallback: Vec::new(),
         });
         unsafe {

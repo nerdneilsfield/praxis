@@ -130,6 +130,12 @@ fn select_model_spec(
     name: &str,
     spec: crate::config::ModelSpec,
 ) -> Result<String> {
+    if fixed.model.key != spec.key
+        || fixed.model.id != spec.id
+        || fixed.model.base_url != spec.base_url
+    {
+        fixed.model.fast = None;
+    }
     fixed.model.name = Some(name.to_owned());
     fixed.model.key = spec.key;
     fixed.model.id = spec.id;
@@ -850,12 +856,35 @@ impl Session {
         }
     }
 
+    fn save_model_settings(&mut self) -> Result<()> {
+        self.history.update_config(&self.fixed)?;
+        self.history.event_in("mode", "model_settings_changed", &json!({
+            "model": self.fixed.model.name, "effort": self.fixed.model.effort,
+            "fast": self.catalog.effective_fast(&self.fixed.model), "fast_override": self.fixed.model.fast,
+        }))
+    }
+
     pub fn run_control(&mut self, config: &Config, op: ControlOp) -> Result<String> {
         match op {
             ControlOp::SetModel(name) => {
                 let report = select_model_config(&mut self.fixed, &self.catalog, &name)?;
-                self.history.update_config(&self.fixed)?;
+                self.save_model_settings()?;
                 Ok(report)
+            }
+            ControlOp::SetFast(value) => {
+                if self.fixed.model.fast != value {
+                    self.fixed.model.fast = value;
+                    self.save_model_settings()?;
+                }
+                let state = if self.catalog.effective_fast(&self.fixed.model) {
+                    "开启"
+                } else {
+                    "关闭"
+                };
+                let source = if value.is_none() { "（默认）" } else { "" };
+                Ok(format!(
+                    "Fast 请求已{state}{source}，实际档位和费用由上游决定"
+                ))
             }
             ControlOp::SetEffort(level) => {
                 // `default` drops the session override: the configured effort applies again.
@@ -866,7 +895,7 @@ impl Session {
                 } else {
                     select_effort_config(&mut self.fixed, &level)?
                 };
-                self.history.update_config(&self.fixed)?;
+                self.save_model_settings()?;
                 Ok(report)
             }
             ControlOp::SetGoal { text, check } => self.set_goal(text, check),
@@ -1410,6 +1439,10 @@ impl Session {
             "auto": auto,
             "todos": todos,
         });
+        if backend != "acp" {
+            out["fast"] = json!(self.catalog.effective_fast(&self.fixed.model));
+            out["fast_override"] = json!(self.fixed.model.fast);
+        }
         if let Some(profile) = backend_profile {
             out["backend_profile"] = json!(profile);
         }
@@ -5071,6 +5104,53 @@ mod tests {
     use super::*;
     use crate::config::Options;
     use std::collections::VecDeque;
+
+    #[test]
+    fn session_fast_override_survives_resume_and_stops_at_model_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("models.json"), r#"{"providers":{"fake":{"api":"openai-responses","apiKey":"sample","baseUrl":"http://127.0.0.1:1/v1","fast":true,"models":[{"id":"a"},{"id":"b","fast":false}]}}}"#).unwrap();
+        std::fs::write(
+            root.join("config.toml"),
+            "[model]\nname='fake/a'\nfallback=['fake/b']\n",
+        )
+        .unwrap();
+        let config = Config::load(Options {
+            workspace: Some(root.to_owned()),
+            state_dir: Some(root.join("state")),
+            config: Some(root.join("config.toml")),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut s = Session::create(&config).unwrap();
+        let id = s.id().to_string();
+        assert_eq!(s.show_json().unwrap()["fast"], true);
+        s.run_control(&config, ControlOp::SetFast(Some(false)))
+            .unwrap();
+        let seq = s.history.last_seq();
+        s.run_control(&config, ControlOp::SetFast(Some(false)))
+            .unwrap();
+        assert_eq!(s.history.last_seq(), seq);
+        s.reload(&config).unwrap();
+        assert_eq!(s.show_json().unwrap()["fast"], false);
+        drop(s);
+        let mut s = Session::resume(&config, &id).unwrap();
+        assert!(!s.catalog.runtime(&s.fixed.model).unwrap().fast);
+        s.run_control(&config, ControlOp::SetFast(None)).unwrap();
+        assert!(s.catalog.runtime(&s.fixed.model).unwrap().fast);
+        s.run_control(&config, ControlOp::SetFast(Some(true)))
+            .unwrap();
+        assert!(!s.catalog.failover_models(&s.fixed.model)[0].fast);
+        s.run_control(&config, ControlOp::SetModel("fake/b".into()))
+            .unwrap();
+        assert_eq!(s.fixed.model.fast, None);
+        assert_eq!(s.show_json().unwrap()["fast"], false);
+        s.fixed.model.fallback = vec!["fake/a".into()];
+        assert!(s.catalog.failover_models(&s.fixed.model)[0].fast);
+        s.run_control(&config, ControlOp::SetFast(Some(false)))
+            .unwrap();
+        assert!(!s.catalog.failover_models(&s.fixed.model)[0].fast);
+    }
 
     #[test]
     fn leaving_codex_drops_the_persistent_effort() {

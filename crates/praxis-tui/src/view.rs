@@ -800,7 +800,7 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
         }
         return cut(Line::from(head), width);
     }
-    let model = if app.backend.as_deref() == Some("acp") {
+    let mut model = if app.backend.as_deref() == Some("acp") {
         let profile = app
             .backend_profile
             .as_deref()
@@ -818,6 +818,9 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
             _ => "未选择模型".to_owned(),
         }
     };
+    if app.fast == Some(true) {
+        model.push_str("·Fast");
+    }
     let permissions = app.effective_permissions();
     let (perm_sym, perm_style) = match permissions.preset() {
         Some("read-only") => ("RO", theme::fg(theme::palette().warn)),

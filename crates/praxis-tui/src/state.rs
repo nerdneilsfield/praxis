@@ -648,6 +648,8 @@ pub struct Tab {
     pub workspace: Option<PathBuf>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub fast: Option<bool>,
+    pub fast_override: Option<bool>,
     /// The stored context window, once a turn ended; else the configured one.
     pub context_window: Option<usize>,
     pub context_threshold: Option<u64>,
@@ -822,6 +824,8 @@ impl Tab {
             workspace: None,
             model,
             effort,
+            fast: None,
+            fast_override: None,
             context_window: None,
             context_threshold: None,
             capabilities: Value::Null,
@@ -1906,6 +1910,12 @@ impl Tab {
                         (path.to_owned(), mode.to_owned(), line),
                     );
                 }
+            }
+            "model_settings_changed" => {
+                self.model = payload["model"].as_str().map(str::to_owned);
+                self.effort = payload["effort"].as_str().map(str::to_owned);
+                self.fast = payload["fast"].as_bool();
+                self.fast_override = payload["fast_override"].as_bool();
             }
             "tool_images" => {
                 if let Ok(images) = serde_json::from_value(payload["images"].clone()) {
@@ -4948,6 +4958,14 @@ impl Tab {
             | PickerKind::TableActions
             | PickerKind::FileHandoff
             | PickerKind::Sources => Vec::new(),
+            PickerKind::Fast => vec![Effect::Control {
+                op: ControlOp::SetFast(match id.as_str() {
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    _ => None,
+                }),
+                session: self.session.clone(),
+            }],
             PickerKind::Permissions => {
                 if id == "auto" {
                     let edit = PermissionsEdit::new(&self.effective_permissions());
@@ -6153,10 +6171,40 @@ impl Tab {
                 preview: false,
             }],
             Command::Effort => {
-                self.notice(format!(
-                    "effort {}",
-                    self.effort.as_deref().unwrap_or("default")
-                ));
+                let effort = self.effort.as_deref().unwrap_or("default");
+                let state = match self.fast {
+                    Some(true) => "开",
+                    Some(false) => "关",
+                    None if self.backend.as_deref() == Some("acp") => "默认或未声明",
+                    None => "未获取",
+                };
+                let title = format!("effort {effort} · Fast {state}");
+                self.notice(title.clone());
+                if !self.busy && (self.backend.as_deref() != Some("acp") || self.fast.is_some()) {
+                    let rows = [
+                        ("default", "恢复默认"),
+                        ("on", "开启 Fast（费用由上游决定）"),
+                        ("off", "关闭 Fast"),
+                    ]
+                    .into_iter()
+                    .map(|(id, label)| PickerRow {
+                        id: id.into(),
+                        search: format!("fast {id} {label}"),
+                        line: label.into(),
+                        group: None,
+                    })
+                    .collect();
+                    self.show_picker(
+                        PickerKind::Fast,
+                        &title,
+                        rows,
+                        match self.fast_override {
+                            None => 0,
+                            Some(true) => 1,
+                            Some(false) => 2,
+                        },
+                    );
+                }
                 Vec::new()
             }
             Command::Palette => {

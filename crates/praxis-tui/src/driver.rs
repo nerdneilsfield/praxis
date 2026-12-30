@@ -1524,6 +1524,8 @@ impl Driver {
                     && tab.session.as_deref() == Some(&session)
                 {
                     tab.model = shown["model"].as_str().map(str::to_owned);
+                    tab.fast = shown["fast"].as_bool();
+                    tab.fast_override = shown["fast_override"].as_bool();
                     tab.effort = shown["effort"].as_str().map(str::to_owned);
                     tab.backend = shown["backend"].as_str().map(str::to_owned);
                     tab.acp_steer = shown["acp_steer"] == true;
@@ -1778,6 +1780,7 @@ impl Driver {
                 let sync = matches!(
                     &op,
                     ControlOp::SetModel(_)
+                        | ControlOp::SetFast(_)
                         | ControlOp::SetEffort(_)
                         | ControlOp::SetPermissions { .. }
                         | ControlOp::SetMode(_)

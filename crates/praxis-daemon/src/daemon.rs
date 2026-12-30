@@ -1455,6 +1455,24 @@ fn acp_model_option<'a>(
         })
 }
 
+pub(crate) fn acp_fast_option(
+    options: &[crate::acp_client::AcpConfigOption],
+) -> Option<&crate::acp_client::AcpConfigOption> {
+    acp_model_option(options, "speed", &["speed", "fast"]).filter(|opt| {
+        opt.options
+            .iter()
+            .any(|c| acp_fast_value(&c.value) == Some(true))
+    })
+}
+
+pub(crate) fn acp_fast_value(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "fast" | "on" | "true" => Some(true),
+        "off" | "normal" | "standard" | "false" => Some(false),
+        _ => None,
+    }
+}
+
 pub(crate) fn acp_effective_fields(
     options: &[crate::acp_client::AcpConfigOption],
 ) -> (Option<String>, Option<String>) {
@@ -2460,6 +2478,34 @@ fn run_acp_control(
                 &json!({"text": format!("ACP model set to {value}"), "level": "info"}),
             );
             Ok(format!("model set to {value}"))
+        }
+        ControlOp::SetFast(fast) => {
+            let (opt, choice) = acp_fast_option(&options)
+                .and_then(|opt| {
+                    opt.options
+                        .iter()
+                        .find(|choice| match fast {
+                            Some(_) => acp_fast_value(&choice.value) == fast,
+                            None => choice.value.eq_ignore_ascii_case("default"),
+                        })
+                        .map(|choice| (opt, choice))
+                })
+                .ok_or_else(|| {
+                    OpError::new(
+                        crate::rpc::types::RpcErrorCode::Invalid,
+                        format!("ACP {profile} 未声明对应的 Fast 选项"),
+                    )
+                })?;
+            apply_acp_config_option(
+                svc,
+                config,
+                session,
+                &handle,
+                profile,
+                kind,
+                &opt.id,
+                &choice.value,
+            )
         }
         ControlOp::SetEffort(effort) => {
             let opt = acp_model_option(&options, "thought_level", &["effort", "thought_level"])
@@ -14203,6 +14249,12 @@ args = [{fixture:?}]
         let s = slot(&svc.registry, &svc.state, &id).unwrap();
         s.entry.lock().unwrap().working = true;
 
+        assert_eq!(
+            run_control_op(&svc, &id, ControlOp::SetFast(Some(true)), opts.clone())
+                .unwrap_err()
+                .code,
+            RpcErrorCode::Busy
+        );
         assert!(run_control_op(&svc, &id, ControlOp::SetMode(Mode::Plan), opts.clone()).is_ok());
         assert!(
             run_control_op(

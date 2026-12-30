@@ -427,6 +427,17 @@ async fn config_options(
         SessionConfigOption::select("effort", "Effort", effort, pick(efforts))
             .category(SessionConfigOptionCategory::ThoughtLevel),
         SessionConfigOption::select(
+            "fast",
+            "Fast",
+            match show["fast_override"].as_bool() {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "default",
+            }
+            .to_owned(),
+            pick(vec!["on".into(), "off".into(), "default".into()]),
+        ),
+        SessionConfigOption::select(
             "permissions",
             "Permissions",
             permissions_preset,
@@ -453,6 +464,16 @@ async fn set_config_option(
                 .map_err(|e| agent_client_protocol::Error::invalid_params().data(e.to_string()))?,
         ),
         "effort" => ControlOp::SetEffort(value),
+        "fast" => ControlOp::SetFast(match value.as_str() {
+            "on" => Some(true),
+            "off" => Some(false),
+            "default" => None,
+            _ => {
+                return Err(
+                    agent_client_protocol::Error::invalid_params().data("invalid fast value")
+                );
+            }
+        }),
         "permissions" => Permissions::parse(&value)
             .map_err(|e| agent_client_protocol::Error::invalid_params().data(e.to_string()))?
             .into(),

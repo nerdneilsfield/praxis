@@ -1,3 +1,4 @@
+import { FastSelect } from "./FastSelect";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fileDrag } from "../../utils/fileDrag";
 import { DraftReferences } from "./MessageReferenceActions";
@@ -1098,16 +1099,16 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   };
 
-  const selectEffort = async (effort: string) => {
-    if (!effort || effortBusy) return;
+  const selectSetting = async (control: { set_effort: string } | { set_fast: boolean | null }) => {
+    if (effortBusy) return;
     setEffortBusy(true);
     try {
       const res = await rpc.call("control/apply", {
         session_id: sessionId,
         workspace,
-        control: { set_effort: effort },
+        control,
       });
-      pushToast("ok", res.report || `已切换推理强度至 ${effort}`);
+      pushToast("ok", res.report || "已更新会话设置");
       onRefreshSession();
       setEffortMenuOpen(false);
     } catch (err) {
@@ -3070,7 +3071,7 @@ export const Composer: React.FC<ComposerProps> = ({
                             key={opt.value}
                             type="button"
                             disabled={effortBusy}
-                            onClick={() => void selectEffort(opt.value)}
+                            onClick={() => void selectSetting({ set_effort: opt.value })}
                             className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
                             style={{
                               background: active ? "var(--accent-soft)" : "transparent",
@@ -3092,6 +3093,10 @@ export const Composer: React.FC<ComposerProps> = ({
                 </div>
               )}
 
+              {!isAcp && (
+                <FastSelect show={activeShow} disabled={effortBusy || live.busy}
+                  onChange={(value) => void selectSetting({ set_fast: value })} />
+              )}
               {/* Inline Effort Picker (ACP) */}
               {isAcp && acpEffortOpt && acpEffortOpt.options.length > 0 && (
                 <div ref={effortMenuRef} className="relative inline-flex shrink-0 items-center">

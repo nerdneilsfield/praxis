@@ -1000,6 +1000,12 @@ pub fn parse(input: &str) -> Result<Command> {
         "/models" => Err("用法: /models [refresh]".into()),
         "/model" if arg.is_empty() => Ok(Command::Models { refresh: false }),
         "/model" => Ok(Command::Control(ControlOp::SetModel(arg.to_owned()))),
+        "/fast" => Ok(Command::Control(ControlOp::SetFast(match arg {
+            "" | "on" => Some(true),
+            "off" => Some(false),
+            "default" => None,
+            _ => return Err("用法: /fast [on|off|default]".into()),
+        }))),
         "/effort" if arg.is_empty() => Ok(Command::Effort),
         "/effort" => Ok(Command::Control(ControlOp::SetEffort(arg.to_owned()))),
         "/reload" => bare(Command::Control(ControlOp::Reload {})),
@@ -1257,6 +1263,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/models",
         "打开模型列表 · refresh 先刷新模型、上下文和价格",
         "列出可用模型、协议与单价。\n带 `refresh` 时先同步远端目录、自定义 provider 的模型列表、上下文窗口与价格。",
+    ),
+    (
+        "/fast",
+        "切换 Fast 请求档位",
+        "`/fast` 或 `/fast on` 开启，`/fast off` 关闭，`/fast default` 恢复继承。实际档位与费用由上游决定。",
     ),
     (
         "/effort",
@@ -1944,6 +1955,7 @@ mod tests {
             Command::Control(ControlOp::Fold { through: Some(20) }) => "fold 20",
             Command::Control(ControlOp::Pin(12)) => "pin",
             Command::Control(ControlOp::SetModel(_)) => "set-model",
+            Command::Control(ControlOp::SetFast(_)) => "set-fast",
             Command::Control(ControlOp::SetEffort(_)) => "set-effort",
             Command::Control(ControlOp::SetGoal { .. }) => "set-goal",
             Command::Control(ControlOp::ClearGoal {}) => "clear-goal",
@@ -1994,6 +2006,8 @@ mod tests {
         assert_eq!(kind("/pin 12"), "pin");
         assert_eq!(kind("/model"), "models");
         assert_eq!(kind("/model fast"), "set-model");
+        assert_eq!(kind("/fast"), "set-fast");
+        assert_eq!(kind("/fast off"), "set-fast");
         assert_eq!(kind("/effort"), "effort");
         assert_eq!(kind("/effort high"), "set-effort");
         assert_eq!(kind("/refine global"), "refine global");

@@ -803,6 +803,7 @@ pub enum PickerKind {
     Auth,
     Schedules,
     ScheduleSend,
+    Fast,
     Permissions,
     Trust,
     Files,

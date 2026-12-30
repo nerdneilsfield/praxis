@@ -84,7 +84,9 @@ impl Session {
         };
         let turn = self.history.turn_id().to_owned();
         let emitter = self.history.emitter();
-        let model = self.fixed.model.clone();
+        let mut model = self.fixed.model.clone();
+        // Background subtitles do not opt into a paid tier on the user's behalf.
+        model.fast = model.fast.filter(|v| !v);
         let catalog = self.catalog.clone();
         let id = self.id().to_owned();
         let message: String = prompt.chars().take(800).collect();

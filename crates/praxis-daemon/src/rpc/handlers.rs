@@ -1715,6 +1715,11 @@ pub(super) fn session_show(
                 .unwrap_or_default();
         kind.augment_config_options(&mut options, &perms);
         if !options.is_empty() {
+            if let Some(opt) = daemon::acp_fast_option(&options) {
+                let fast = daemon::acp_fast_value(&opt.current_value);
+                value["fast"] = json!(fast);
+                value["fast_override"] = json!(fast);
+            }
             let (model, effort) = daemon::acp_effective_fields(&options);
             if let Some(model) = model {
                 value["model"] = json!(model);
