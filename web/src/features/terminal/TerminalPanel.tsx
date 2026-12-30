@@ -178,7 +178,7 @@ function readCssVar(styles: CSSStyleDeclaration, name: string, fallback: string)
 }
 
 function fontSizeForScale(scale: FontScale, compactMobile = false): number {
-  const base = scale === "sm" ? 13 : scale === "lg" ? 16 : 14;
+  const base = { xs: 12, sm: 13, md: 14, lg: 16, xl: 18 }[scale];
   return compactMobile ? base - 1 : base;
 }
 

@@ -1006,7 +1006,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
           aria-current={isActive ? "page" : undefined}
           className="session-row group flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs"
           style={{
-            paddingLeft: `${8 + Math.min(depth, 4) * 12}px`,
+            paddingLeft: `calc(8px + ${Math.min(depth, 4)} * var(--session-indent, 12px))`,
             background: isActive ? "var(--bg-active)" : undefined,
             color: isActive ? "var(--text-primary)" : "var(--text-secondary)",
             opacity: isArchived && !isActive ? 0.82 : 1,
@@ -1044,7 +1044,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                   setRenamingId(null);
                 }
               }}
-              className="w-full rounded border px-1.5 py-0.5 text-xs"
+              className="min-w-0 flex-1 rounded border px-1.5 py-0.5 text-xs"
               style={{
                 background: "var(--bg-input)",
                 borderColor: "var(--accent)",
@@ -1068,7 +1068,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                 selectSession(s.session_id, { workspace: s.workspace });
                 if (window.innerWidth < 768) setSidebarOpen(false);
               }}
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+              className="session-open flex min-w-0 flex-1 items-center gap-1.5 text-left"
             >
               {selected && <span aria-hidden="true">{selected.includes(s.session_id) ? "☑" : "☐"}</span>}
               <span
@@ -1087,7 +1087,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                             : "var(--border-strong)",
                 }}
               />
-              <span className="min-w-0 flex-1 leading-[18px]">
+              <span className="session-label min-w-0 flex-1">
                 <span
                   className="block truncate text-sm font-medium"
                   style={{ color: isArchived && !isActive ? "var(--text-secondary)" : "var(--text-primary)" }}
@@ -1127,7 +1127,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
             </button>
           )}
 
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="session-meta flex shrink-0 items-center gap-1">
             {blocked && (
               <span
                 className="rounded px-1 text-[10px] font-medium"
@@ -1164,7 +1164,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
             )}
             {cost && (
               <span
-                className={`tabular text-[10px] ${
+                className={`session-cost tabular text-[10px] ${
                   isActive
                     ? "hidden"
                     : "hidden group-hover:hidden [@media(hover:none)]:hidden sm:inline"
@@ -1174,23 +1174,23 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                 {cost}
               </span>
             )}
-            {!selected && (
-              <button
-                type="button"
-                aria-label={`会话操作 · ${label}`}
-                aria-haspopup="menu"
-                aria-expanded={contextMenu?.sessionId === s.session_id}
-                className="session-more flex shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  setContextMenu({ sessionId: s.session_id, x: rect.left, y: rect.bottom });
-                }}
-              >
-                <Ellipsis size={16} />
-              </button>
-            )}
           </div>
+          {!selected && (
+            <button
+              type="button"
+              aria-label={`会话操作 · ${label}`}
+              aria-haspopup="menu"
+              aria-expanded={contextMenu?.sessionId === s.session_id}
+              className="session-more flex shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+              onClick={(e) => {
+                e.stopPropagation();
+                const rect = e.currentTarget.getBoundingClientRect();
+                setContextMenu({ sessionId: s.session_id, x: rect.left, y: rect.bottom });
+              }}
+            >
+              <Ellipsis size={16} />
+            </button>
+          )}
         </div>
         {blocked && (
           <div

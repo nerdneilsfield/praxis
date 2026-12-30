@@ -4,7 +4,7 @@ import {
   JAPANESE_PALETTES,
   useAppStore,
   type DensityMode,
-  type FontScale,
+  FONT_SCALES,
 } from "../stores/app";
 import { playSound } from "../utils/sound";
 
@@ -173,7 +173,7 @@ export const ThemeMenu: React.FC<{ onLogout?: () => Promise<void> | void }> = ({
 
           {/* Density & Font scale */}
           <div
-            className="mt-3 grid grid-cols-2 gap-2 border-t pt-2.5"
+            className="mt-3 grid grid-cols-1 gap-2 border-t pt-2.5"
             style={{ borderColor: "var(--border-subtle)" }}
           >
             <div>
@@ -209,17 +209,12 @@ export const ThemeMenu: React.FC<{ onLogout?: () => Promise<void> | void }> = ({
               <div className="mb-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
                 阅读字号
               </div>
-              <div className="grid grid-cols-3 gap-1">
-                {(
-                  [
-                    ["sm", "小"],
-                    ["md", "中"],
-                    ["lg", "大"],
-                  ] as Array<[FontScale, string]>
-                ).map(([id, label]) => (
+              <div className="grid grid-cols-5 gap-1">
+                {FONT_SCALES.map(([id, label]) => (
                   <button
                     key={id}
                     type="button"
+                    aria-pressed={fontScale === id}
                     onClick={() => setFontScale(id)}
                     className="rounded border py-1 text-[11px]"
                     style={{

@@ -44,7 +44,7 @@
       document.documentElement.dataset.density = density;
     }
     var fs = localStorage.getItem("praxis-font-scale");
-    if (fs === "sm" || fs === "md" || fs === "lg") {
+    if (["xs", "sm", "md", "lg", "xl"].includes(fs)) {
       document.documentElement.dataset.fontScale = fs;
     }
   } catch (_) {

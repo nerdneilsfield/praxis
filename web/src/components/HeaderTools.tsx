@@ -33,7 +33,7 @@ import {
   useAppStore,
   useSuspendNativeBrowser,
   type DensityMode,
-  type FontScale,
+  FONT_SCALES,
   type ViewMode,
 } from "../stores/app";
 
@@ -285,7 +285,7 @@ function AppearanceOptions() {
         <div className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] p-2 text-sm leading-relaxed">
           纸上有墨，窗外有光。<br/><code className="font-mono text-[var(--code-size)] text-[var(--accent)]">0O 1Il · 文件_02.ts</code>
         </div>
-        <div className="mt-2 grid grid-cols-2 gap-2">
+        <div className="mt-2 grid grid-cols-1 gap-2">
           <div>
             <div className="mb-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
               排版密度
@@ -318,17 +318,12 @@ function AppearanceOptions() {
             <div className="mb-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
               阅读字号
             </div>
-            <div className="grid grid-cols-3 gap-1">
-              {(
-                [
-                  ["sm", "小"],
-                  ["md", "中"],
-                  ["lg", "大"],
-                ] as Array<[FontScale, string]>
-              ).map(([id, label]) => (
+            <div className="grid grid-cols-5 gap-1">
+              {FONT_SCALES.map(([id, label]) => (
                 <button
                   key={id}
                   type="button"
+                  aria-pressed={fontScale === id}
                   onClick={() => setFontScale(id)}
                   className="rounded border py-0.5 text-[10px]"
                   style={{

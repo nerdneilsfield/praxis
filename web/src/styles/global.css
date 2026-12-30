@@ -217,6 +217,30 @@ button {
 .library-footer { padding: 7px 12px; border-top: 1px solid var(--border-subtle); }
 .library-footer button { min-height: 30px; width: 100%; color: var(--text-secondary); }
 .session-library .session-row { min-height: 38px; font-size: 14px; border-radius: 8px; }
+/* Give status badges their own line before they can squeeze out the title. */
+.session-meta:empty { display: none; }
+@container library (width < 360px) or (width < 21rem) {
+  .session-library .session-row {
+    --session-indent: 6px;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    column-gap: 3px;
+    row-gap: 0;
+    padding-right: 5px;
+  }
+  .session-open { flex-wrap: wrap; column-gap: 4px; row-gap: 2px; }
+  .session-label { flex-basis: calc(100% - 36px); }
+  .session-more { grid-area: 1 / 4; }
+  .session-meta { grid-area: 1 / 3; }
+  .session-meta:has(span:not(.session-cost)) {
+    grid-area: 2 / 2 / auto / -1;
+    flex-wrap: wrap;
+    margin-left: 10px;
+  }
+}
+@container library (width < 270px) or (width < 16rem) {
+  .session-meta .session-cost { display: none; }
+}
 @container library (width < 258px) {
   .library-tabs span { display: none; }
   .session-library .stage-rail button > span:not(.stage-count) { display: none; }

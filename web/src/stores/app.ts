@@ -44,7 +44,10 @@ export function memoryStorage(): KeyValueStorage {
 export type ThemeMode = "dark" | "light";
 export type JapanesePaletteId = "kinari" | "seiji" | "rikyu" | "sumi" | "kachi" | "kintsugi" | "yuki" | "sakura" | "kohaku" | "ruri" | "fuji" | "matsu";
 export type DensityMode = "compact" | "comfortable" | "spacious";
-export type FontScale = "sm" | "md" | "lg";
+export const FONT_SCALES = [
+  ["xs", "特小"], ["sm", "小"], ["md", "普通"], ["lg", "大"], ["xl", "超大"],
+] as const;
+export type FontScale = (typeof FONT_SCALES)[number][0];
 export type StatusModalTab = "daemon" | "doctor" | "mcp" | "skills" | "config" | "auth" | "logs";
 export type DetailLevel = 0 | 1 | 2 | 3; // kept for backward compat
 export type DetailPresetId = "text-only" | "compact" | "folded" | "light" | "full" | "custom";
@@ -551,7 +554,7 @@ function loadInitialSidebarFilter(): SidebarSessionFilter {
 function loadInitialFontScale(): FontScale {
   try {
     const v = localStorage.getItem("praxis-font-scale");
-    if (v === "sm" || v === "md" || v === "lg") return v;
+    return FONT_SCALES.find(([id]) => id === v)?.[0] ?? "md";
   } catch {
     // ignore
   }

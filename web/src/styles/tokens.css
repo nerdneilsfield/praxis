@@ -53,6 +53,10 @@
   --density-gap: 16px;
 }
 
+[data-font-scale="xs"] {
+  --ui-root-size: 13px;
+  --prose-size: 12.5px;
+}
 [data-font-scale="sm"] {
   --ui-root-size: 14.5px;
   --prose-size: 14px;
@@ -64,6 +68,10 @@
 [data-font-scale="lg"] {
   --ui-root-size: 17.5px;
   --prose-size: 16.5px;
+}
+[data-font-scale="xl"] {
+  --ui-root-size: 19px;
+  --prose-size: 18px;
 }
 
 /* ============================================================================
