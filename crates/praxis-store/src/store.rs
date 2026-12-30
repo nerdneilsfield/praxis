@@ -562,7 +562,7 @@ pub fn connect(state: &Path) -> Result<PooledConnection> {
     })
 }
 
-/// The time an event is written: RFC 3339 local time to the second.
+/// The time an event is written: RFC 3339 local time to the millisecond.
 fn now() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
 }

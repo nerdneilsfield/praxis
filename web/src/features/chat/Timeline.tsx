@@ -481,6 +481,12 @@ function parseExecutionOutput(raw: unknown): {
   return { display: raw };
 }
 
+function firstTokenLatency(ev: SessionEvent) {
+  if (ev.kind !== "model_usage") return;
+  const p = ev.payload as { purpose?: string; first_token_ms?: number };
+  if (p.purpose === "turn" && typeof p.first_token_ms === "number") return p.first_token_ms;
+}
+
 export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): TimelineItem[] {
   const raw: TimelineItem[] = [];
   let lastAssistant: Extract<TimelineItem, { kind: "assistant" }> | undefined;
@@ -566,11 +572,11 @@ export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailCo
       case "turn_started":
         starts.set(ev.turn_id, typeof p.started_at === "number" ? p.started_at : Date.parse(ev.at ?? ""));
         break;
-      case "model_usage":
-        if (p.purpose === "turn" && typeof p.first_token_ms === "number" && !firstTokens.has(ev.turn_id)) {
-          firstTokens.set(ev.turn_id, p.first_token_ms);
-        }
+      case "model_usage": {
+        const latency = firstTokenLatency(ev);
+        if (latency != null && !firstTokens.has(ev.turn_id)) firstTokens.set(ev.turn_id, latency);
         break;
+      }
       case "user_message": {
         lastAssistant = undefined;
         const text = String(p.content ?? p.text ?? "");
@@ -2459,12 +2465,13 @@ function latestSubagent(items: TimelineItem[], turnId: string | null) {
 }
 
 const StreamingTurnTail: React.FC<{
+  firstTokenMs?: number;
   subtask?: ReturnType<typeof latestSubagent>;
   sessionId: string;
   workspace: string;
   showThinking: boolean;
   expandThinking: boolean;
-}> = React.memo(({ sessionId, workspace, showThinking, expandThinking, subtask }) => {
+}> = React.memo(({ sessionId, workspace, showThinking, expandThinking, subtask, firstTokenMs }) => {
   const connection = useAppStore(s => s.connectionState);
   const { busy, progress, streamText, streamReasoning, streamToolStarted } = useAppStore(
     useShallow((s) => {
@@ -2517,6 +2524,7 @@ const StreamingTurnTail: React.FC<{
             `本阶段 ${elapsed(nowMs - progress.phase_started_at)} · `}
           整轮 {elapsed(nowMs - progress.started_at)}
         </span>}
+        {firstTokenMs != null && <span className="tabular">首个 Token {firstTokenMs} ms</span>}
         {progress?.tool && (
           <span className="mono" style={{ color: "var(--text-secondary)" }}>
             {progress.tool}
@@ -2816,6 +2824,15 @@ export const Timeline: React.FC<TimelineProps> = ({
     () => buildTimelineItems(events, detailConfig),
     [events, detailConfig],
   );
+
+  const firstTokenMs = useMemo(() => {
+    if (!busy || !turnId) return;
+    for (const event of events) {
+      if (event.turn_id !== turnId) continue;
+      const latency = firstTokenLatency(event);
+      if (latency != null) return latency;
+    }
+  }, [events, busy, turnId]);
 
   const subtask = useMemo(
     () => (isAcp && busy && !detachedWindow ? latestSubagent(items, turnId) : undefined),
@@ -4202,6 +4219,7 @@ export const Timeline: React.FC<TimelineProps> = ({
 
           {/* Live streaming area (isolated in React.memo child so token deltas skip Timeline virtual list) */}
           <StreamingTurnTail
+            firstTokenMs={firstTokenMs}
             subtask={subtask}
             sessionId={sessionId}
             workspace={workspace}

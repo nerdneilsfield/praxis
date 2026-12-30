@@ -2782,6 +2782,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         setPermissionsBusy(true);
                         try {
                           pushToast("ok", await applySessionPermissions({ session_id: sessionId, workspace, control }));
+                          if (window.innerWidth < 640) setPermissionsOpen(false);
                         } catch (error) {
                           pushToast("error", error instanceof Error ? error.message : String(error));
                         } finally {

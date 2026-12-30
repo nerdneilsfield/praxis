@@ -2443,7 +2443,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
           (!payload.execution_id || payload.execution_id === progress.execution_id)) {
         progress = { ...progress, progress: event.payload as TurnProgress["progress"] };
       } else if (currentTurn && event.kind === "model_retry") {
-        if (progress) progress = { ...changePhase(progress, "retrying", at), phase_started_at: at,
+        if (progress) progress = { ...changePhase(progress, "retrying", at),
           retry: event.payload as TurnProgress["retry"], progress: null };
         if (payload.rollback === true) {
           streamToolStarted = false;
