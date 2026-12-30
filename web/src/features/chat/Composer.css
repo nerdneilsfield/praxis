@@ -12,7 +12,7 @@
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 8%, transparent), 0 4px 20px rgb(0 0 0 / .05);
 }
 .phone-input textarea::placeholder { color: var(--text-muted); }
-[data-phone-action=send] { border-radius: 10px; min-height: 32px; }
+[data-phone-action=send] { border-radius: 8px; }
 @media (min-width: 64rem) and (min-height: 600px) {
   .phone-input textarea { min-height: 52px; }
   .phone-composer { padding-bottom: 16px; }
@@ -45,15 +45,16 @@
 .composer-picker, .composer-permission { max-width: min(164px, 48cqw); }
 .composer-permission { order: -1; }
 .composer-attach { order: -2; }
-.composer-picker { border: 1px solid transparent; }
+.composer-picker { border: 0; }
+select.composer-picker { background-color: transparent; }
+.composer-picker option { background: var(--bg-surface); color: var(--text-primary); }
 .composer-picker:disabled { opacity: .5; }
 .composer-primary { padding-inline: 12px; }
-.composer-tool:hover, .composer-picker:hover, .composer-generation-toggle:hover { background: var(--bg-hover); }
-.composer-actions button[aria-expanded=true] { background: var(--accent-soft); color: var(--accent); }
+.composer-tool:enabled:hover, .composer-picker:enabled:hover, .composer-generation-toggle:hover { background: var(--bg-hover); }
+.composer-actions button:is([aria-expanded=true], [aria-pressed=true]) { background: var(--accent-soft); color: var(--accent); }
 .composer-stop:hover, .composer-stop:focus-visible { background: var(--danger-soft); color: var(--danger); }
 .composer-generation-toggle { display: none; }
 .composer-usage { display: inline-flex; margin-left: auto; }
-.composer-usage button[aria-label="上下文用量"] { min-height: 28px; }
 .composer-model { max-width: min(164px, 29cqw); }
 .composer-model .composer-picker { max-width: 100%; }
 .generation-option, .composer-permission { display: inline-flex; min-width: 0; }
@@ -111,7 +112,7 @@
   .composer-tool, .composer-picker, .composer-primary, .composer-generation-toggle,
   .inbox-row button { min-height: 36px; min-width: 34px; }
 }
-@container style(--compact-composer: 1) {
+@container composer style(--compact-composer: 1) {
   .praxis-composer-dock { padding: 4px; }
   .phone-input { align-items: center; }
   .phone-input textarea { font-size: max(16px, 1rem); padding-block: 7px; max-height: 30dvh; }
@@ -129,7 +130,6 @@
   }
   [data-phone-folded] .composer-settings,
   [data-phone-folded] .queue-only-label,
-  [data-phone-folded] button:not([data-phone-action]),
   .phone-input:has(+ [data-phone-folded]) > button:last-child {
     display: none;
   }

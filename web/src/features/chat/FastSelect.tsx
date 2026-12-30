@@ -10,12 +10,8 @@ export function FastSelect({ show, disabled, onChange }: {
       aria-label="Fast 请求档位"
       title="实际档位与费用由上游决定。切换模型后恢复默认。"
       disabled={disabled || typeof fast !== "boolean"}
-      className="h-8 shrink-0 rounded-full border px-2 text-[13px] font-medium disabled:opacity-50 sm:h-7"
-      style={{
-        borderColor: fast ? "var(--accent-border)" : "var(--border-subtle)",
-        background: fast ? "var(--accent-soft)" : "var(--bg-elevated)",
-        color: fast ? "var(--accent)" : "var(--text-secondary)",
-      }}
+      className="composer-picker cursor-pointer disabled:cursor-default"
+      style={{ color: fast ? "var(--accent)" : "var(--text-secondary)" }}
       value={override == null ? "default" : override ? "on" : "off"}
       onChange={({ target }) => onChange(target.value === "default" ? null : target.value === "on")}
     >

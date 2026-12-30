@@ -3051,7 +3051,8 @@ export const Composer: React.FC<ComposerProps> = ({
                     aria-expanded={effortMenuOpen}
                   >
                     <Gauge size={11} className="shrink-0" style={{ color: "var(--text-muted)" }} />
-                    <span className="mono truncate">{currentEffort || "默认强度"}</span>
+                    <span className="truncate">{currentEffort || "默认强度"}</span>
+                    <ChevronDown size={11} className="shrink-0 opacity-70" />
                   </button>
 
                   {effortMenuOpen && (
@@ -3199,8 +3200,6 @@ export const Composer: React.FC<ComposerProps> = ({
                   }
                   className="composer-picker generation-option composer-mode"
                   style={{
-                    borderColor: currentMode === "plan" ? "var(--signal)" : "var(--border-subtle)",
-                    background: currentMode === "plan" ? "var(--signal-soft)" : "var(--bg-elevated)",
                     color: currentMode === "plan" ? "var(--signal)" : "var(--text-secondary)",
                   }}
                   title="点击切换 Build / Plan 工作模式 (/plan)"
@@ -3223,14 +3222,6 @@ export const Composer: React.FC<ComposerProps> = ({
                     }}
                     className={`composer-picker ${securityMode ? "composer-permission" : "generation-option"}`}
                     style={{
-                      borderColor:
-                        acpModeOpt.current_value === "plan"
-                          ? "var(--signal)"
-                          : "var(--border-subtle)",
-                      background:
-                        acpModeOpt.current_value === "plan"
-                          ? "var(--signal-soft)"
-                          : "var(--bg-elevated)",
                       color:
                         acpModeOpt.current_value === "plan"
                           ? "var(--signal)"
@@ -3269,18 +3260,6 @@ export const Composer: React.FC<ComposerProps> = ({
                       }}
                       className="composer-picker"
                       style={{
-                        borderColor:
-                          modeMenuOpen || isPlanMode
-                            ? "var(--signal)"
-                            : isFullMode
-                              ? "var(--accent-border)"
-                              : "var(--border-subtle)",
-                        background:
-                          modeMenuOpen || isPlanMode
-                            ? "var(--signal-soft)"
-                            : isFullMode
-                              ? "var(--accent-soft)"
-                              : "var(--bg-elevated)",
                         color:
                           modeMenuOpen || isPlanMode
                             ? "var(--signal)"
@@ -3395,12 +3374,6 @@ export const Composer: React.FC<ComposerProps> = ({
                           }}
                           className={`composer-picker ${isPerm ? "composer-permission" : "generation-option"}`}
                           style={{
-                            borderColor: isHighlighted
-                              ? "var(--signal)"
-                              : "var(--border-subtle)",
-                            background: isHighlighted
-                              ? "var(--signal-soft)"
-                              : "var(--bg-elevated)",
                             color: isHighlighted ? "var(--signal)" : "var(--text-secondary)",
                           }}
                           title={`${opt.name || opt.id}: ${curName}（点击切换）`}
@@ -3428,12 +3401,6 @@ export const Composer: React.FC<ComposerProps> = ({
                           }}
                           className="composer-picker"
                           style={{
-                            borderColor: isHighlighted
-                              ? "var(--accent-border)"
-                              : "var(--border-subtle)",
-                            background: isHighlighted
-                              ? "var(--accent-soft)"
-                              : "var(--bg-elevated)",
                             color: isHighlighted ? "var(--accent)" : "var(--text-secondary)",
                           }}
                           title={`${opt.name || opt.id}: ${curName}（点击切换）`}
@@ -3501,9 +3468,9 @@ export const Composer: React.FC<ComposerProps> = ({
                   type="button"
                   onClick={() => setBtwOpen(sessionId, !live.btw.open)}
                   className="composer-tool generation-option"
+                  aria-pressed={live.btw.open}
                   style={{
                     color: live.btw.open ? "var(--accent)" : "var(--text-secondary)",
-                    background: live.btw.open ? "var(--accent-soft)" : "transparent",
                   }}
                   title="旁路讨论 · BTW / Grill Me / 优化提示词"
                 >

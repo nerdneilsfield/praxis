@@ -121,10 +121,8 @@ export const ContextRing: React.FC<ContextRingProps> = ({
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex min-h-8 items-center gap-1.5 rounded-full border px-2.5 text-[11px] hover:bg-[var(--bg-hover)] sm:h-6 sm:min-h-0 sm:px-2"
+        className="composer-tool"
         style={{
-          borderColor: open ? "var(--accent-border)" : "var(--border-subtle)",
-          background: open ? "var(--accent-soft)" : "var(--bg-elevated)",
           color: (pct ?? 0) >= 70 ? ringColor : "var(--text-secondary)",
         }}
         title={
