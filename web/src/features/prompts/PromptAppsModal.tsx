@@ -23,6 +23,8 @@ export interface PromptAppRecipe {
   name: string;
   description: string;
   category?: string;
+  author?: string;
+  collection?: string;
   original?: string;
   sourceUrl?: string;
   followUp?: string;
@@ -263,18 +265,29 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
   const allRecipes = useMemo(() => [...BUILTIN_RECIPES, ...library, ...customRecipes], [customRecipes]);
 
   const [query, setQuery] = useState("");
+  const [collection, setCollection] = useState("");
   const [category, setCategory] = useState("");
-  const visible = useMemo(() => {
-    const terms = query.toLowerCase().trim().split(/\s+/);
-    return allRecipes.filter((r) => {
-      if (category && group(r) !== category) return false;
-      if (!query.trim()) return true;
-      const text = [r.name, r.description, r.template, group(r), r.original, r.sourceUrl, r.followUp]
+  const [author, setAuthor] = useState("");
+  const { visible, categories, authors } = useMemo(() => {
+    const terms = query.trim().toLowerCase().split(/\s+/);
+    const categories = new Map<string, number>();
+    const authors = new Map<string, number>();
+    const visible = allRecipes.filter((r) => {
+      if (collection && r.collection !== collection) return false;
+      const topic = group(r);
+      const matchesAuthor = !author || author === r.author;
+      const matchesTopic = !category || category === topic;
+      if (matchesAuthor) categories.set(topic, (categories.get(topic) ?? 0) + 1);
+      if (matchesTopic && r.author) authors.set(r.author, (authors.get(r.author) ?? 0) + 1);
+      if (!matchesAuthor || !matchesTopic) return false;
+      if (!terms[0]) return true;
+      const text = [r.name, r.author, topic, r.collection, r.description, r.template, r.original, r.sourceUrl, r.followUp]
         .join(" ")
         .toLowerCase();
       return terms.every((term) => text.includes(term));
     });
-  }, [query, category, allRecipes]);
+    return { visible, categories, authors };
+  }, [query, collection, category, author, allRecipes]);
   const [selectedId, setSelectedId] = useState<string>(BUILTIN_RECIPES[0].id);
   const [values, setValues] = useState<Record<string, string>>(() =>
     initialValuesForRecipe(BUILTIN_RECIPES[0]),
@@ -303,8 +316,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
         const found = updated.find((r) => r.id === createdId);
         if (found) {
           setCreating(false);
-          setCategory("我的模板");
-          setQuery("");
+          resetFilters("", "我的模板");
           setSelectedId(found.id);
           setValues(initialValuesForRecipe(found));
         }
@@ -353,11 +365,13 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     );
   };
 
-  const filterRecipes = (search: string, filter: string) => {
-    setQuery(search);
-    setCategory(filter);
+  function resetFilters(nextCollection = "", nextCategory = "") {
+    setCollection(nextCollection);
+    setCategory(nextCategory);
+    setAuthor("");
+    setQuery("");
     setCreating(false);
-  };
+  }
 
   const copyExcerpt = async (text: string) => {
     if (await copyText(text)) pushToast("ok", "已复制到剪贴板");
@@ -445,8 +459,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     setNewDesc("");
     setNewSkill("");
     setNewMode("");
-    setQuery("");
-    setCategory("我的模板");
+    resetFilters("", "我的模板");
     selectRecipe(created);
     pushToast("ok", `已保存自定义模板「${created.name}」`);
   };
@@ -552,16 +565,21 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
           </button>
         </div>
 
-        <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] md:grid-cols-[280px_minmax(0,1fr)] md:grid-rows-none">
+        <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] md:grid-cols-[308px_minmax(0,1fr)] md:grid-rows-none">
           {/* Left recipe list */}
           <div
-            className="flex max-h-56 min-h-0 min-w-0 flex-col border-b md:max-h-none md:border-r md:border-b-0"
+            className="flex max-h-[38dvh] min-h-0 min-w-0 flex-col border-b md:max-h-none md:border-r md:border-b-0"
             style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
           >
             <div className="flex items-center justify-between px-3 py-2 text-[11px]">
               <span className="font-semibold" style={{ color: "var(--text-secondary)" }}>
                 模板 ({visible.length}/{allRecipes.length})
               </span>
+              {(query || category || author || collection) && (
+                <button type="button" className="text-[var(--accent)] hover:underline" onClick={() => resetFilters()}>
+                  清空筛选
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setCreating(true)}
@@ -574,36 +592,48 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
             </div>
 
             <div className="mb-2 flex gap-1 px-2">
-              {collections.map(({ category: label, items }) => (
+              {collections.map(({ name: label, items }) => (
                 <button
                   type="button"
                   key={label}
-                  aria-pressed={category === label}
+                  aria-pressed={collection === label}
                   className="flex-1 rounded-md border border-[var(--border-default)] py-1.5 text-xs hover:bg-[var(--bg-hover)] aria-pressed:border-[var(--accent-border)] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]"
-                  onClick={() => filterRecipes("", category === label ? "" : label)}
+                  onClick={() => resetFilters(collection === label ? "" : label)}
                 >
                   {label} · {items.length}
                 </button>
               ))}
             </div>
-            <div className="mb-2 flex gap-1 px-2 text-xs">
+            <div className="mb-2 grid grid-cols-2 gap-1.5 px-2 text-xs">
               <input
                 type="search"
-                placeholder="搜索作者、模板或原文"
+                placeholder="搜索作者、分类、模板或原文"
                 aria-label="搜索模板"
                 value={query}
-                onChange={(e) => filterRecipes(e.target.value, category)}
-                className="min-w-0 flex-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-2"
+                onChange={(e) => { setQuery(e.target.value); setCreating(false); }}
+                className="col-span-2 min-w-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-2"
               />
               <select
                 value={category}
                 aria-label="模板分类"
-                className="max-w-24 rounded-md bg-[var(--bg-surface)]"
-                onChange={(e) => filterRecipes(query, e.target.value)}
+                className="min-w-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-1.5"
+                onChange={(e) => { setCategory(e.target.value); setCreating(false); }}
               >
-                <option value="">全部</option>
-                {[...new Set(allRecipes.map(group))].map((k) => (
-                  <option key={k}>{k}</option>
+                <option value="">全部分类</option>
+                {[...categories].map(([name, count]) => (
+                  <option key={name} value={name}>{name} ({count})</option>
+                ))}
+              </select>
+              <select
+                value={author}
+                aria-label="模板作者"
+                disabled={!authors.size}
+                className="min-w-0 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-1.5 disabled:opacity-60"
+                onChange={(e) => { setAuthor(e.target.value); setCreating(false); }}
+              >
+                <option value="">{authors.size ? "全部作者" : "无个人署名"}</option>
+                {[...authors.keys()].sort((a, b) => a.localeCompare(b, "en")).map((name) => (
+                  <option key={name} value={name}>{name} ({authors.get(name)})</option>
                 ))}
               </select>
             </div>
@@ -638,9 +668,15 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                           {r.name}
                         </span>
                       </div>
-                      <div className="mt-0.5 line-clamp-2 text-[10px]" style={{ color: "var(--text-muted)" }}>
-                        {r.description}
+                      <div className="mt-1 flex items-center gap-2 text-[11px]">
+                        <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[var(--accent)]">
+                          {group(r)}
+                        </span>
+                        <span className="truncate text-[var(--text-secondary)]">
+                          {r.author ?? (r.collection ? "Praxis 整理" : "")}
+                        </span>
                       </div>
+                      {!r.author && <div className="mt-1 line-clamp-2 text-[11px] text-[var(--text-muted)]">{r.description}</div>}
                     </button>
                     {!r.builtin && (
                       <button
@@ -801,6 +837,18 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                         ${activeRecipe.skill}
                       </span>
                     )}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12px]">
+                    <button type="button" className="rounded bg-[var(--accent-soft)] px-2 py-0.5 text-[var(--accent)]"
+                      title="筛选同类模板" onClick={() => setCategory(group(activeRecipe))}>
+                      {group(activeRecipe)}
+                    </button>
+                    {activeRecipe.author ? (
+                      <button type="button" className="font-medium hover:underline" title="筛选这位作者"
+                        onClick={() => setAuthor(activeRecipe.author!)}>
+                        {activeRecipe.author}
+                      </button>
+                    ) : activeRecipe.collection && <span>Praxis 整理</span>}
                   </div>
                   {missingFields.length > 0 && (
                     <div className="my-2 flex flex-wrap items-center gap-1 text-xs" aria-label="待填项">

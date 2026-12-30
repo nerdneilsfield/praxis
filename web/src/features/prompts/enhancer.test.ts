@@ -24,10 +24,14 @@ test("missing template variables are checked literally and reported once", () =>
 });
 
 test("the prompt library exposes practitioner sources and separate guide follow-ups", () => {
-  const authors = library.filter((r) => r.category === "从业者提示词");
-  const guide = library.filter((r) => r.category === "提问与追问");
+  const authors = library.filter((r) => r.collection === "从业者提示词");
+  const guide = library.filter((r) => r.collection === "提问与追问");
   expect(new Set(library.map((r) => r.id)).size).toBe(library.length);
   expect(authors).toHaveLength(75);
+  expect(authors.every((r) => r.author && r.category)).toBe(true);
+  expect(new Set(authors.map((r) => r.author)).size).toBe(20);
+  expect(new Set(authors.map((r) => r.category)).size).toBe(10);
+  expect(new Set(guide.map((r) => r.category)).size).toBe(6);
   expect(authors.every((r) => r.original && r.sourceUrl?.startsWith("https://"))).toBe(true);
   expect(authors.find((r) => r.name === "找出隐含状态机")?.fields[0].key).toBe("功能范围");
   expect(guide).toHaveLength(28);

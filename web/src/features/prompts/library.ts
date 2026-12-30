@@ -204,8 +204,8 @@ const catalog: Recipe[] = [
   ],
 ];
 export const collections = [
-  { category: "从业者提示词", items: practitioners },
-  { category: "提问与追问", items: asking },
+  { name: "从业者提示词", items: practitioners },
+  { name: "提问与追问", items: asking },
 ];
 
 export const library: PromptAppRecipe[] = [
@@ -213,6 +213,7 @@ export const library: PromptAppRecipe[] = [
     id: `library-${name}`,
     builtin: true,
     category,
+    author: template === decisionRule ? "Thariq Shihipar" : undefined,
     name,
     template,
     description:
@@ -223,12 +224,12 @@ export const library: PromptAppRecipe[] = [
           : template.replaceAll(/[{}]/g, ""),
     fields: inferFields(template),
   })),
-  ...collections.flatMap(({ category, items }) =>
+  ...collections.flatMap(({ name: collection, items }) =>
     items.map((item) => ({
       ...item,
       id: `library-${item.name}`,
       builtin: true,
-      category,
+      collection,
       fields: inferFields(item.template),
     })),
   ),
