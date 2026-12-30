@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { decisionRule, enhancerTemplate, finishRewrite, missingVariables, writingRules } from "./enhancer";
-import { library, inferFields } from "./library";
+import { library, inferFields, recipeCategories, recipeSource } from "./library";
 
 test("the optimizer template takes one multiline input and appends the original rules once", () => {
   expect(inferFields(enhancerTemplate)).toMatchObject([{ key: "原始提示词", type: "textarea" }]);
@@ -36,4 +36,15 @@ test("the prompt library exposes practitioner sources and separate guide follow-
   expect(authors.find((r) => r.name === "找出隐含状态机")?.fields[0].key).toBe("功能范围");
   expect(guide).toHaveLength(28);
   expect(guide.every((r) => r.followUp && !r.template.includes(r.followUp))).toBe(true);
+});
+
+
+test("one use case finds original, practitioner and guide templates", () => {
+  expect(library.every((recipe) => recipe.category)).toBe(true);
+  const common = library.filter((r) => recipeSource(r) === "常用模板");
+  expect(common).toHaveLength(45);
+  expect(common.find((r) => r.id === "builtin-code-audit")?.category).toBe("代码审查");
+  const performance = library.filter((r) => recipeCategories(r).includes("性能优化"));
+  expect(new Set(performance.map(recipeSource))).toEqual(new Set(["常用模板", "从业者提示词", "提问与追问"]));
+  expect(performance.find((r) => r.name === "性能剖析")?.category).toBe("工程开发");
 });

@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { rpc } from "../rpc/connection";
 import { newClientMsgId } from "../rpc/client";
+import { templateCategories } from "../features/prompts/library";
 import { useAppStore } from "../stores/app";
 import type {
   PromptAppField,
@@ -95,6 +96,7 @@ export const DistillWizardModal: React.FC<DistillWizardModalProps> = ({
   const [distilling, setDistilling] = useState(false);
 
   const [appName, setAppName] = useState("");
+  const [appCategory, setAppCategory] = useState("");
   const [appDesc, setAppDesc] = useState("");
   const [appTemplate, setAppTemplate] = useState(DEFAULT_APP_TEMPLATE);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -114,6 +116,7 @@ export const DistillWizardModal: React.FC<DistillWizardModalProps> = ({
     setGoal(seed);
     setAppName(seed ? seed.slice(0, 32) : "");
     setAppDesc("");
+    setAppCategory("");
     setAppTemplate(
       seed
         ? `${seed}\n\n- 目标对象：{{目标对象}}\n- 补充说明：{{补充说明}}`
@@ -206,6 +209,7 @@ export const DistillWizardModal: React.FC<DistillWizardModalProps> = ({
       const created: PromptAppRecipe = {
         id: `custom-${Date.now()}`,
         name: trimmedName,
+        category: appCategory || undefined,
         description: appDesc.trim() || "由创作向导沉淀的 Prompt App 模板",
         template: trimmedTemplate,
         fields: detectedFields,
@@ -531,6 +535,15 @@ export const DistillWizardModal: React.FC<DistillWizardModalProps> = ({
                   />
                 </div>
               </div>
+
+              <label className="block">
+                模板分类（可选）
+                <select value={appCategory} onChange={(e) => setAppCategory(e.target.value)}
+                  className="mt-1 block w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5">
+                  <option value="">未分类</option>
+                  {templateCategories.map((topic) => <option key={topic}>{topic}</option>)}
+                </select>
+              </label>
 
               <div>
                 <label
