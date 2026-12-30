@@ -51,7 +51,7 @@ export function TabMenu({
   return createPortal(
     <div
       ref={ref}
-      className="tab-menu desktop-no-drag fixed z-[120] overflow-y-auto overscroll-contain rounded-lg border p-1 text-xs"
+      className="tab-menu desktop-no-drag fixed z-[120] overflow-y-auto overscroll-contain rounded-lg border p-1 text-[13px]"
       role="menu"
       aria-label={label}
       onClick={(e) => {
@@ -122,6 +122,19 @@ export function tabStripWheel(strip: HTMLDivElement | null) {
   };
   strip.addEventListener("wheel", wheel, { passive: false });
   return () => strip.removeEventListener("wheel", wheel);
+}
+
+export function hiddenTabCount(strip: HTMLElement) {
+  const bounds = strip.getBoundingClientRect();
+  if (!bounds.width || !bounds.height) return 0;
+  const column = getComputedStyle(strip).flexDirection === "column";
+  let hidden = 0;
+  for (const row of strip.children) {
+    const rect = row.getBoundingClientRect();
+    if (column ? rect.top < bounds.top - 1 || rect.bottom > bounds.bottom + 1
+      : rect.left < bounds.left - 1 || rect.right > bounds.right + 1) hidden++;
+  }
+  return hidden;
 }
 
 function vertical(row: HTMLElement) {

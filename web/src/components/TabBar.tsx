@@ -1,5 +1,5 @@
 import { secondaryTitle, sessionTitle } from "../utils/sessionTitle";
-import { TabAction, TabMenu, tabStripWheel, useTabStrip, type MenuAnchor } from "./TabInteractions";
+import { TabAction, TabMenu, hiddenTabCount, tabStripWheel, useTabStrip, type MenuAnchor } from "./TabInteractions";
 import { sortByTabOrder } from "../utils/tabOrder";
 import { fuzzyMatch } from "./fuzzyMatch";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -325,6 +325,9 @@ export const TabBar: React.FC<TabBarProps> = ({
   const [renameState, setRenameState] = useState<RenameState | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [managerOpen, setManagerOpen] = useState(false);
+  const [byWorkspace, setByWorkspace] = useState(false);
+  const [hiddenCount, setHiddenCount] = useState(0);
+  const stripRef = useRef<HTMLDivElement>(null);
   const [resultIndex, setResultIndex] = useState(0);
   const [managerQuery, setManagerQuery] = useState("");
   const [managerRect, setManagerRect] = useState<DOMRect | null>(null);
@@ -405,15 +408,26 @@ export const TabBar: React.FC<TabBarProps> = ({
       ? sessionTabKey(activeView)
       : null;
 
+  const stripKeys = JSON.stringify(visible.map(t => t.key));
   useLayoutEffect(() => {
-    const strip = activeTabRef.current?.parentElement;
-    if (!strip) return;
-    const reveal = () => activeTabRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
+    const strip = stripRef.current!;
+    const measure = () => setHiddenCount(hiddenTabCount(strip));
+    const reveal = () => {
+      activeTabRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
+      measure();
+    };
+    reveal();
     const observer = new ResizeObserver(reveal);
     observer.observe(strip);
-    if (activeTabRef.current) observer.observe(activeTabRef.current);
-    return () => observer.disconnect();
-  }, [activeKey, visible.length]);
+    for (const row of strip.children) observer.observe(row);
+    strip.addEventListener("scroll", measure);
+    const removeWheel = tabStripWheel(strip);
+    return () => {
+      observer.disconnect();
+      strip.removeEventListener("scroll", measure);
+      removeWheel?.();
+    };
+  }, [activeKey, stripKeys]);
 
   const clearHoverTimers = useCallback(() => {
     if (hoverOpenTimerRef.current !== null) {
@@ -483,6 +497,10 @@ export const TabBar: React.FC<TabBarProps> = ({
     },
     [clearHoverTimers, removeSessionUiState, pushToast, queryClient],
   );
+
+  function startRename(tab: Extract<TabItem, { kind: "session" }>, x: number, y: number) {
+    setRenameState({ sessionId: tab.id, value: tab.name, x, y });
+  }
 
   const submitRename = useCallback(async () => {
     if (!renameState || renameBusy) return;
@@ -680,6 +698,15 @@ export const TabBar: React.FC<TabBarProps> = ({
   }, [allSorted, managerQuery]);
 
   const managerGroups = useMemo(() => {
+    if (byWorkspace) {
+      const groups = new Map<string, TabItem[]>();
+      for (const tab of filteredManagerTabs) {
+        const key = tab.workspace || "未指定工作区";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key)!.push(tab);
+      }
+      return Array.from(groups, ([id, items]) => ({ id, label: id, items }));
+    }
     const pinned: TabItem[] = [];
     const activeWork: TabItem[] = [];
     const sessions: TabItem[] = [];
@@ -703,7 +730,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       { id: "sessions", label: "会话", items: sessions },
       { id: "terminals", label: "独立终端", items: terminals },
     ].filter((g) => g.items.length > 0);
-  }, [filteredManagerTabs]);
+  }, [filteredManagerTabs, byWorkspace]);
 
   useLayoutEffect(() => {
     if (!managerOpen) return;
@@ -769,7 +796,15 @@ export const TabBar: React.FC<TabBarProps> = ({
   }, [managerOpen, selectedResult?.key]);
 
   const onSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229 || !selectedResult) return;
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape" && managerQuery) {
+      e.preventDefault();
+      e.stopPropagation();
+      setManagerQuery("");
+      setResultIndex(0);
+      return;
+    }
+    if (!selectedResult) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       setResultIndex((selectedIndex + (e.key === "ArrowDown" ? 1 : -1) + results.length) % results.length);
@@ -890,7 +925,7 @@ export const TabBar: React.FC<TabBarProps> = ({
     <div className="flex min-w-0 flex-1 items-center gap-1">
       {/* Scrollable tab strip */}
       <div
-        ref={tabStripWheel}
+        ref={stripRef}
         onDoubleClick={e => {
           if (e.target === e.currentTarget) { onActivate(); onNew("chat"); }
         }}
@@ -922,6 +957,9 @@ export const TabBar: React.FC<TabBarProps> = ({
               <button
                 type="button"
                 onClick={() => activateTab(tab)}
+                onDoubleClick={e => {
+                  if (tab.kind === "session" && e.button === 0) startRename(tab, e.clientX, e.clientY);
+                }}
                 aria-description={tab.kind === "session" && tab.summary ? secondaryTitle(tab.summary) : undefined}
                 aria-current={tab.active ? "page" : undefined}
                 className="flex min-w-0 items-center gap-1.5 truncate text-left"
@@ -995,7 +1033,8 @@ export const TabBar: React.FC<TabBarProps> = ({
                   ? "var(--accent)"
                   : "var(--text-secondary)",
             }}
-            title="搜索标签 (Cmd/Ctrl+Shift+L)"
+            title={`搜索标签 (Cmd/Ctrl+Shift+L) · ${countLabel} 个标签，${hiddenCount} 个未完整显示`}
+            aria-description={`${hiddenCount} 个标签未完整显示`}
             aria-label="搜索标签"
             aria-expanded={managerOpen}
           >
@@ -1005,7 +1044,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 style={{ background: "var(--signal)" }}
               />
             )}
-            <span className="tabular hidden sm:inline">{countLabel}</span>
+            <span className="tabular min-w-[3ch] text-xs">{hiddenCount ? `+${hiddenCount}` : countLabel}</span>
             <Search size={13} /><span className="lg:hidden">搜索标签</span>
           </button>
         </div>
@@ -1243,7 +1282,7 @@ export const TabBar: React.FC<TabBarProps> = ({
             </TabAction>
             <TabAction onClick={() => void copySessionField(target.name, "会话名称")}><Copy size={12}/>复制名称</TabAction>
             <TabAction onClick={() => void copySessionField(target.id, "Session ID")}><Copy size={12}/>复制 Session ID</TabAction>
-            <TabAction onClick={() => setRenameState({ sessionId: target.id, value: target.name, x: contextMenu.x, y: contextMenu.y })}>
+            <TabAction onClick={() => startRename(target, contextMenu.x, contextMenu.y)}>
               <Pencil size={12}/>重命名
             </TabAction>
             {!target.archived && <TabAction onClick={() => void archiveAndCloseSession(target.id)}>
@@ -1410,7 +1449,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         createPortal(
           <div
             ref={managerPanelRef}
-            className="praxis-animate-in fixed inset-x-3 top-[calc(2.5rem+env(safe-area-inset-top))] z-[110] flex max-h-[calc(100dvh-64px-env(safe-area-inset-top))] flex-col overflow-hidden rounded-lg border text-xs sm:inset-x-auto sm:top-auto sm:max-h-[calc(100dvh-64px)]"
+            className="praxis-animate-in fixed inset-x-3 top-[calc(2.5rem+env(safe-area-inset-top))] z-[110] flex max-h-[calc(100dvh-64px-env(safe-area-inset-top))] flex-col overflow-hidden rounded-lg border text-[13px] sm:inset-x-auto sm:top-auto sm:max-h-[calc(100dvh-64px)]"
             style={managerDesktopStyle}
           >
           {/* Search + workspace scope chip */}
@@ -1436,7 +1475,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                     setManagerQuery(e.target.value);
                   }}
                   placeholder="搜索标签、ID、工作区、模型..."
-                  className="min-w-0 flex-1 border-0 bg-transparent text-xs outline-none"
+                  className="min-w-0 flex-1 border-0 bg-transparent text-base outline-none sm:text-[13px]"
                 />
                 {managerQuery && (
                   <button
@@ -1455,6 +1494,11 @@ export const TabBar: React.FC<TabBarProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <button type="button" aria-pressed={byWorkspace}
+                className="rounded-full border border-[var(--border-default)] px-2 py-1 text-xs aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]"
+                onClick={() => { setByWorkspace(!byWorkspace); setResultIndex(0); }}>
+                按工作区分组
+              </button>
               <button
                 type="button"
                 onClick={() => setWorkspaceScopedTabs(!workspaceScopedTabs)}
@@ -1523,7 +1567,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 {managerGroups.map((group) => (
                   <div key={group.id}>
                     <div
-                      className="px-2 py-1 text-[10px] font-semibold tracking-wide"
+                      className="break-all px-2 py-1 text-xs font-semibold"
                       style={{ color: "var(--text-muted)" }}
                     >
                       {group.label} ({group.items.length})
