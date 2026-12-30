@@ -42,7 +42,7 @@ export function insertQuote(text: string, ref: Reference, body: string) {
   return before + (before && !before.endsWith("\n") ? "\n" : "") + quoteMessage(ref.id, body) + after;
 }
 
-function messageBody(event: SessionEvent) {
+export function messageBody(event: SessionEvent) {
   if (event.kind === "model_output") return extractAssistantFromModelOutput(event.payload).text;
   const p = (event.payload ?? {}) as Record<string, unknown>;
   if (event.kind === "user_message") return parseUserAttachments(String(p.content ?? p.text ?? "")).body;

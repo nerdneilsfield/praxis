@@ -40,9 +40,9 @@ export function SplitSessionPicker({ sessions, current, primary, onSelect }: Pro
     <>
       <button
         type="button"
-        title={selected?.name || undefined}
+        title={selected ? [label(selected), secondaryTitle(selected)].filter(Boolean).join(" · ") : "选择副栏会话"}
         aria-haspopup="dialog"
-        className="min-w-0 flex-1 truncate rounded border px-1.5 py-0.5 text-left text-[11px]"
+        className="min-h-8 min-w-0 flex-[1_1_8rem] truncate rounded border px-1.5 py-0.5 text-left text-xs"
         style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
         onClick={() => {
           setQuery("");

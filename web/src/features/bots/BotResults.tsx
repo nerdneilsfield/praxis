@@ -1,12 +1,33 @@
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { toString } from "mdast-util-to-string";
+import { RichMarkdown } from "../../components/RichMarkdown";
+import { MoreActions } from "../../components/TabInteractions";
+import { messageBody } from "../chat/messageReference";
 import { CopyMessageId } from "../chat/MessageReferenceActions";
 import { useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { CalendarClock, ChevronRight, RefreshCw } from "lucide-react";
 import { rpc } from "../../rpc/connection";
 import { useAppStore } from "../../stores/app";
-import { botName, botScope } from "./botModel";
+import { botName, botScope, scopeLabel } from "./botModel";
 import { isSystemSchedule } from "./BotSchedulesApi";
 import type { SearchHit, SessionSummary } from "../../rpc/types.generated";
+
+const shortTime = new Intl.DateTimeFormat("zh-CN", {
+  month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+});
+
+function ResultTime({ at }: { at: string | number }) {
+  if (at === "") return null;
+  const date = new Date(at);
+  return <time className="text-xs text-[var(--text-muted)]" dateTime={date.toISOString()} title={date.toLocaleString("zh-CN")}>
+    {shortTime.format(date)}
+  </time>;
+}
+
+function snippet(text: string) {
+  return fromMarkdown(text).children.map(node => toString(node, {includeHtml: false})).join(" ").replace(/\s+/g, " ").trim();
+}
 
 const tabs = { recent: "最近交付", errors: "异常", upcoming: "即将运行" };
 const action = "rounded-md px-2 py-2 text-[var(--accent)] hover:bg-[var(--accent-soft)]";
@@ -86,7 +107,7 @@ export function BotResults({
               <div className="min-w-0">
                 <p className="truncate font-medium">
                   {botName(byId.get(p.session_id)!)} · {scopeName(botScope(byId.get(p.session_id)!))} ·{" "}
-                  {new Date(p.next_at).toLocaleString()}
+                  <ResultTime at={p.next_at} />
                 </p>
                 <p className="truncate text-[var(--text-secondary)]">{p.prompt}</p>
               </div>
@@ -145,15 +166,8 @@ function Delivery({
     queryFn: () =>
       rpc.call("session/historyAround", { session_id: hit.session_id, seq: hit.seq, before: 0, after: 0 }),
   });
-  const payload = detail.data?.events.find((e) => e.seq === hit.seq)?.payload as
-    Record<string, unknown> | undefined;
-  const text =
-    payload &&
-    (hit.kind === "report"
-      ? [payload.summary, payload.validation, payload.blockers].filter(Boolean).join("\n")
-      : [payload.text, payload.reason, payload.message, payload.error, payload.output].find(
-          (value): value is string => typeof value === "string" && !!value,
-        ));
+  const event = detail.data?.events.find(e => e.seq === hit.seq);
+  const text = event && messageBody(event);
   return (
     <article className="border-b border-[var(--border-subtle)]">
       <button
@@ -170,33 +184,32 @@ function Delivery({
             >
               {scopeName(botScope(source))}
             </span>
-            <time className="text-xs text-[var(--text-muted)]" dateTime={hit.at}>
-              {new Date(hit.at).toLocaleString()}
-            </time>
+            <ResultTime at={hit.at} />
           </div>
-          {!open && <p className="mt-1 truncate text-[var(--text-secondary)]">{hit.snippet}</p>}
+          {!open && <p className="mt-1 truncate text-[var(--text-secondary)]">{snippet(hit.snippet)}</p>}
         </div>
         <ChevronRight size={15} className={open ? "rotate-90" : ""} />
       </button>
       {open && (
         <div className="rounded-lg bg-[var(--bg-surface)] p-3">
-          <div className="max-h-80 overflow-y-auto whitespace-pre-wrap leading-6 [overflow-wrap:anywhere]">
-            {text || detail.error?.message || (detail.isLoading ? "正在读取原文…" : "原事件未提供正文")}
+          <div className="max-h-[min(42dvh,24rem)] overflow-y-auto overscroll-contain pr-1 [overflow-wrap:anywhere]">
+            {text ? <RichMarkdown content={text} workspace={source.workspace} />
+              : detail.error?.message || (detail.isLoading ? "正在读取原文…" : "原事件未提供正文")}
           </div>
-          <div className="mt-2 flex flex-wrap items-center gap-1">
-            <a className={action} href={`#/bots/${hit.session_id}`}>
+          <div className="mt-3 flex flex-wrap items-center gap-1 border-t border-[var(--border-subtle)] pt-2 text-xs">
+            <a className="rounded-md bg-[var(--accent)] px-3 py-2 text-[var(--text-inverse)]" href={`#/bots/${hit.session_id}`}>
               打开对话
             </a>
-            <CopyMessageId sessionId={hit.session_id} seq={hit.seq} className={action} />
             <select
-              className="min-w-0 max-w-full rounded border border-[var(--border-default)] bg-[var(--bg-input)] p-1.5"
+              className="min-w-0 max-w-full flex-[1_1_9rem] rounded border border-[var(--border-default)] bg-[var(--bg-input)] p-1.5"
               aria-label="跟进 Bot"
+              title={bots.find(bot => bot.session_id === target && bot.bot_scope === "workspace")?.workspace ?? "全局"}
               value={target}
               onChange={(e) => setTarget(e.target.value)}
             >
               {bots.map((bot) => (
-                <option key={bot.session_id} value={bot.session_id}>
-                  {botName(bot)} · {bot.bot_scope === "workspace" ? bot.workspace : "全局"}
+                <option key={bot.session_id} value={bot.session_id} title={bot.bot_scope === "workspace" ? bot.workspace : "全局"}>
+                  {botName(bot)} · {scopeLabel(botScope(bot))}
                 </option>
               ))}
             </select>
@@ -213,6 +226,9 @@ function Delivery({
             >
               追加到草稿
             </button>
+            <MoreActions label="更多交付操作">
+              <CopyMessageId sessionId={hit.session_id} seq={hit.seq} className="menu-row hover:bg-[var(--bg-hover)]" />
+            </MoreActions>
           </div>
         </div>
       )}

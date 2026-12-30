@@ -2,11 +2,15 @@
 .composer-column { container: composer / inline-size; }
 .praxis-composer-dock {
   background: var(--bg-surface);
+  border-color: var(--border-default);
   padding: 11px;
   box-shadow: 0 4px 20px rgb(0 0 0 / .05);
   transition: box-shadow var(--dur-short) var(--ease-out);
 }
-.praxis-composer-dock:focus-within { box-shadow: 0 0 0 2px var(--accent-border), 0 6px 25px rgb(0 0 0 / .07); }
+.praxis-composer-dock:focus-within {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 8%, transparent), 0 4px 20px rgb(0 0 0 / .05);
+}
 .phone-input textarea::placeholder { color: var(--text-muted); }
 [data-phone-action=send] { border-radius: 10px; min-height: 32px; }
 @media (min-width: 64rem) and (min-height: 600px) {
@@ -70,7 +74,9 @@
   .composer-actions[data-busy] .composer-submit [data-phone-action=stop] span { display: none; }
   .composer-actions[data-busy] .composer-model { max-width: 135px; }
 }
-@container composer (width < 770px) or (width < 46rem) {
+.composer-column[data-secondary] { --secondary-composer: 1; }
+@container composer (width < 770px) or (width < 46rem) or style(--secondary-composer: 1) {
+  .permission-suffix { display: none; }
   .composer-generation-toggle { display: inline-flex; }
   .composer-actions:not([data-expanded]) .generation-option { display: none; }
   .composer-actions[data-expanded] .generation-option { order: 1; }
@@ -78,6 +84,10 @@
   .composer-actions { align-items: flex-start; }
   .composer-submit [data-phone-action]:not([data-phone-action=send]) span,
   .composer-submit .queue-only-label { display: none; }
+}
+@container composer (width >= 560px) and style(--secondary-composer: 1) {
+  .composer-actions:not([data-expanded]) .composer-mode { display: inline-flex; }
+  .composer-model { max-width: min(35cqw, 220px); }
 }
 @container composer (width < 560px) {
   .composer-generation-toggle > span, .composer-primary svg { display: none; }

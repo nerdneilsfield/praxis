@@ -23,6 +23,8 @@
         "highlight.js": "^11.13.0",
         "katex": "^0.16.47",
         "lucide-react": "^1.96.0",
+        "mdast-util-from-markdown": "2.1.0",
+        "mdast-util-to-string": "4.0.0",
         "mermaid": "^13.0.0",
         "monaco-editor": "0.58.0",
         "papaparse": "^5.7.2",

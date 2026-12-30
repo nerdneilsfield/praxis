@@ -86,6 +86,22 @@ export function TabMenu({
   );
 }
 
+export function MoreActions({ label, children }: { label: string; children: React.ReactNode }) {
+  const [anchor, setAnchor] = useState<MenuAnchor | null>(null);
+  return <>
+    <button type="button" aria-haspopup="menu" aria-expanded={!!anchor} aria-label={label} title={label}
+      className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+      onClick={e => {
+        const trigger = e.currentTarget;
+        const rect = trigger.getBoundingClientRect();
+        setAnchor({trigger, x: rect.left, y: rect.bottom + 4});
+      }}>
+      <Ellipsis size={16} />
+    </button>
+    {anchor && <TabMenu anchor={anchor} label={label} dismiss={() => setAnchor(null)}>{children}</TabMenu>}
+  </>;
+}
+
 export function TabAction({
   children,
   onClick,

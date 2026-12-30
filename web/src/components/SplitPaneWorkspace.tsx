@@ -1,9 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Columns2, FileCode2, Globe, MessageSquare, Terminal as TerminalIcon, X } from "lucide-react";
+import { X } from "lucide-react";
 
 export interface SplitPaneWorkspaceProps {
   enabled: boolean;
-  secondaryKind: "session" | "terminal" | "port" | "files";
   primary: React.ReactNode;
   secondary: React.ReactNode;
   secondaryHeader?: React.ReactNode;
@@ -40,25 +39,8 @@ function saveSplitRatio(ratio: number): void {
   }
 }
 
-function secondaryKindMeta(kind: SplitPaneWorkspaceProps["secondaryKind"]): {
-  label: string;
-  icon: React.ReactNode;
-} {
-  switch (kind) {
-    case "session":
-      return { label: "分屏会话", icon: <MessageSquare size={12} /> };
-    case "terminal":
-      return { label: "分屏终端", icon: <TerminalIcon size={12} /> };
-    case "port":
-      return { label: "分屏预览", icon: <Globe size={12} /> };
-    case "files":
-      return { label: "分屏文件", icon: <FileCode2 size={12} /> };
-  }
-}
-
 export const SplitPaneWorkspace: React.FC<SplitPaneWorkspaceProps> = ({
   enabled,
-  secondaryKind,
   primary,
   secondary,
   secondaryHeader,
@@ -136,7 +118,6 @@ export const SplitPaneWorkspace: React.FC<SplitPaneWorkspaceProps> = ({
     window.addEventListener("pointercancel", cleanup);
   };
 
-  const meta = secondaryKindMeta(secondaryKind);
   const primaryPct = `${(ratio * 100).toFixed(2)}%`;
 
   return (
@@ -190,26 +171,14 @@ export const SplitPaneWorkspace: React.FC<SplitPaneWorkspaceProps> = ({
       >
         {/* Top Secondary Mini-Header */}
         <div
-          className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5 text-xs"
+          className="flex shrink-0 items-center justify-between gap-1 border-b px-2 py-1 text-xs"
           style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
         >
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
-            <span
-              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium"
-              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-            >
-              <Columns2 size={10} />
-              {meta.icon}
-              <span>{meta.label}</span>
-            </span>
-            {secondaryHeader && (
-              <div className="min-w-0 flex-1">{secondaryHeader}</div>
-            )}
-          </div>
+          <div className="min-w-0 flex-1">{secondaryHeader}</div>
           <button
             type="button"
             onClick={onCloseSecondary}
-            className="shrink-0 rounded p-1 hover:bg-[var(--bg-hover)]"
+            className="shrink-0 rounded p-2 hover:bg-[var(--bg-hover)]"
             style={{ color: "var(--text-secondary)" }}
             title="关闭分屏"
             aria-label="关闭分屏"

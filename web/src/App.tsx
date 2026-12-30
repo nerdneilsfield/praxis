@@ -99,6 +99,7 @@ import {
   type ViewportPresetId,
 } from "./components/PinnedAppsModal";
 import { ResizeHandle } from "./components/ResizeHandle";
+import { MoreActions, TabAction } from "./components/TabInteractions";
 import { SplitPaneWorkspace } from "./components/SplitPaneWorkspace";
 import { SubagentTrack, SubagentTrackPill } from "./components/SubagentTrack";
 import { SplitSessionPicker } from "./components/SplitSessionPicker";
@@ -3200,7 +3201,7 @@ export const App: React.FC = () => {
 
       <div className="workspace-body relative flex min-h-0 flex-1 overflow-hidden" inert={phoneTools}>
         {!sidebarOpen && !isMobile && <aside className="side-strip">{stageNavigation}
-          <div className="strip-tasks"><TaskCenter sessions={sessionsData?.sessions ?? []} waiting={new Map()} /></div>
+          <div className="strip-tasks"><TaskCenter sessions={sessionsData?.sessions ?? []} waiting={new Map(Object.values(decisions).map(d => [d.session_id, 1]))} /></div>
           {utilities}</aside>}
         {/* Left Sidebar (overlay on narrow screens, recessed tray column on desktop) */}
         {sidebarOpen && (
@@ -3400,12 +3401,11 @@ export const App: React.FC = () => {
 
               <SplitPaneWorkspace
                 enabled={Boolean(splitSecondary)}
-                secondaryKind={splitSecondary?.kind ?? "session"}
                 onCloseSecondary={() => setSplitSecondary(null)}
                 secondaryHeader={(() => {
                   if (!splitSecondary) return null;
                   const kindButtons = (
-                    <div className="inline-flex shrink-0 items-center gap-0.5 rounded border p-0.5 text-[10px]" style={{ borderColor: "var(--border-subtle)" }}>
+                    <div className="inline-flex shrink-0 items-center gap-0.5 text-xs" role="group" aria-label="副栏内容">
                       {(
                         [
                           ["session", "会话"],
@@ -3427,7 +3427,8 @@ export const App: React.FC = () => {
                               url: k === "port" ? splitSecondary.url : undefined,
                             })
                           }
-                          className="rounded px-1.5 py-0.5"
+                          aria-pressed={splitSecondary.kind === k}
+                          className="min-h-8 rounded-md px-1.5 hover:bg-[var(--bg-hover)]"
                           style={
                             splitSecondary.kind === k
                               ? { background: "var(--accent-soft)", color: "var(--accent)" }
@@ -3449,35 +3450,21 @@ export const App: React.FC = () => {
                           primary={activeSessionId}
                           onSelect={(targetId) => setSplitSecondary({ ...splitSecondary, targetId })}
                         />
+                        {kindButtons}
                         {secSid && secSid !== activeSessionId && (
-                          <button
-                            type="button"
-                            onClick={() => {
+                          <MoreActions label="更多副栏操作">
+                            {activeSessionId && !activeSummary?.archived_at && (
+                              <TabAction onClick={() => {
+                                setSplitSecondary({ kind: "session", targetId: activeSessionId });
+                                selectSession(secSid);
+                              }}><ArrowLeftRight size={14} />交换主副栏</TabAction>
+                            )}
+                            <TabAction onClick={() => {
                               selectSession(secSid);
                               setViewMode("chat");
-                            }}
-                            className="inline-flex shrink-0 items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
-                            style={{
-                              borderColor: "var(--border-default)",
-                              color: "var(--text-secondary)",
-                            }}
-                            title="在主栏打开此会话"
-                          >
-                            <ArrowUpRight size={10} />
-                            <span>主栏</span>
-                          </button>
+                            }}><ArrowUpRight size={14} />在主栏打开此会话</TabAction>
+                          </MoreActions>
                         )}
-                        {secSid && secSid !== activeSessionId && activeSessionId && !activeSummary?.archived_at && (
-                          <button type="button" title="交换主栏与分屏会话" aria-label="交换主栏与分屏会话"
-                            className="rounded p-1 hover:bg-[var(--bg-hover)]"
-                            onClick={() => {
-                              setSplitSecondary({ kind: "session", targetId: activeSessionId });
-                              selectSession(secSid);
-                            }}>
-                            <ArrowLeftRight size={13} />
-                          </button>
-                        )}
-                        {kindButtons}
                       </div>
                     );
                   }

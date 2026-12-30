@@ -97,6 +97,7 @@ interface ExecPair {
   exitCode?: number | null;
   durationMs?: number;
   output?: string;
+  stderr?: string;
   error?: string;
   outputId?: string | null;
   truncated?: boolean;
@@ -450,6 +451,7 @@ function getItemSearchText(item: TimelineItem): string {
 
 function parseExecutionOutput(raw: unknown): {
   display?: string;
+  stderr?: string;
   outputId?: string | null;
   truncated?: boolean;
   error?: string;
@@ -469,11 +471,13 @@ function parseExecutionOutput(raw: unknown): {
       const parts: string[] = [];
       if (typeof obj.output === "string" && obj.output) parts.push(obj.output);
       if (typeof obj.stdout === "string" && obj.stdout) parts.push(obj.stdout);
-      if (typeof obj.stderr === "string" && obj.stderr) parts.push(obj.stderr);
+      const stderr = typeof obj.stderr === "string" ? obj.stderr : undefined;
+      if (stderr) parts.push(stderr);
       const errStr = typeof obj.error === "string" && obj.error ? obj.error : undefined;
       if (parts.length > 0 || errStr || outputId) {
         return {
           display: parts.join("\n") || errStr || trimmed,
+          stderr,
           outputId,
           truncated,
           error: errStr,
@@ -724,6 +728,7 @@ export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailCo
           exitCode,
           durationMs: typeof p.duration_ms === "number" ? p.duration_ms : undefined,
           output: parsedOut.display,
+          stderr: parsedOut.stderr,
           error: typeof p.error === "string" ? p.error : parsedOut.error,
           outputId:
             typeof p.output_id === "string"
@@ -1328,7 +1333,12 @@ const ExecCard: React.FC<{
 
   const defaultExpanded = expandByDefault || !item.ok;
   const showDetails = expandedOverride ?? defaultExpanded;
-  const firstLine = (item.command || "").split("\n")[0]?.slice(0, 140) || "(command)";
+  const failed = !item.running && !item.ok;
+  const output = fullOutput ?? item.output;
+  const error = failed ? item.stderr || item.error : undefined;
+  const log = error && output?.endsWith(error)
+    ? output.slice(0, -error.length).trimEnd() : output;
+  const firstLine = (error || output || item.command || "").trimStart().slice(0, 140).split("\n")[0];
   const dur =
     item.durationMs !== undefined
       ? item.durationMs >= 1000
@@ -1388,7 +1398,10 @@ const ExecCard: React.FC<{
           <span className="mono shrink-0" style={{ color: "var(--text-secondary)" }}>
             {item.tool}
           </span>
-          <span className="mono truncate" style={{ color: "var(--text-primary)" }}>
+          {failed && <span className="shrink-0 font-medium text-[var(--danger)]">
+            {item.exitCode != null ? `退出码 ${item.exitCode}` : "执行失败"}
+          </span>}
+          <span className="mono truncate" title={item.command} style={{ color: "var(--text-primary)" }}>
             {firstLine}
           </span>
           <span
@@ -1396,18 +1409,15 @@ const ExecCard: React.FC<{
             style={{ color: "var(--text-muted)" }}
             title={formatFullDateTime(item.at)}
           >
-            {!item.ok && item.exitCode !== null && item.exitCode !== undefined
-              ? `exit ${item.exitCode} `
-              : ""}
             {dur}
             {item.at ? ` · ${formatShortTime(item.at)}` : ""}
           </span>
         </button>
         <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
           {item.command && <CopyBtn text={item.command} title="复制命令" />}
-          {(fullOutput ?? item.output) && (
+          {(output || error) && (
             <span className={showDetails ? "inline-flex" : "hidden sm:inline-flex"}>
-              <CopyBtn text={fullOutput ?? item.output ?? ""} title="复制输出" label="输出" />
+              <CopyBtn text={output || error || ""} title="复制输出" label="输出" />
             </span>
           )}
         </div>
@@ -1415,27 +1425,12 @@ const ExecCard: React.FC<{
 
       {showDetails && (
         <div
-          className="mt-1 space-y-2 rounded-md border p-2.5 text-xs"
-          style={{
-            background: "var(--bg-code)",
-            borderColor: "var(--border-subtle)",
-          }}
+          className="mt-1 max-h-[min(42dvh,28rem)] space-y-2 overflow-auto overscroll-contain rounded-md border border-[var(--border-subtle)] bg-[var(--bg-code)] p-2.5 text-xs text-[var(--text-secondary)]"
         >
-          {item.command && (
-            <pre className="mono m-0 max-h-[12dvh] sm:max-h-60 overflow-auto whitespace-pre-wrap break-all text-xs">
-              {item.command}
-            </pre>
-          )}
-          {(fullOutput ?? item.output ?? item.error) && (
-            <div className="border-t pt-2" style={{ borderColor: "var(--border-subtle)" }}>
-              <pre
-                className="mono m-0 max-h-[20dvh] sm:max-h-80 overflow-auto whitespace-pre-wrap break-all text-xs"
-                style={{ color: item.ok ? "var(--text-secondary)" : "var(--danger)" }}
-              >
-                {fullOutput ?? item.output ?? item.error}
-              </pre>
-            </div>
-          )}
+          {failed && <div className="font-medium text-[var(--danger)]">{error || log ? "错误输出" : "没有错误输出"}</div>}
+          {failed && item.error && item.error !== error && <pre className="mono m-0 whitespace-pre-wrap break-all">{item.error}</pre>}
+          {error && <pre className="mono m-0 whitespace-pre-wrap break-all">{error}</pre>}
+          {log && <pre className="mono m-0 whitespace-pre-wrap break-all">{log}</pre>}
           {((fullOutput === null && (item.truncated || (item.outputId && !item.output && !item.error))) ||
             hasMoreOutput) && (
             <button
@@ -1456,6 +1451,12 @@ const ExecCard: React.FC<{
                   ? "加载完整输出 (session/callOutput)"
                   : "继续加载更多输出"}
             </button>
+          )}
+          {item.command && (
+            <details open={item.running || (!failed && !output)} className="border-t border-[var(--border-subtle)] pt-1">
+              <summary className="cursor-pointer py-1 text-[var(--text-primary)]">命令</summary>
+              <pre className="mono m-0 whitespace-pre-wrap break-all">{item.command}</pre>
+            </details>
           )}
         </div>
       )}
@@ -1708,13 +1709,7 @@ interface TimelineRowProps {
   onReuseUserText: (text: string) => void;
   onPinSeq: (seq: number) => void;
   onFoldSeq: (seq: number) => void;
-  onAskBtwAbout: (snippet: string) => void;
-  onVerifyMessage: (text: string) => void;
-  onFavoriteMessage: (seq: number, answer: string) => void;
-  onOpenFavoritePost: (postId: string, replyId: string) => void;
   onMenu: (event: React.MouseEvent, message: Message, checkpoint?: boolean) => void;
-  favoritedTarget?: { postId: string; replyId: string };
-  favoriteBusy?: boolean;
   execCount?: number;
   suggestions?: { memory: boolean; forum: boolean };
   showCheckpoint?: boolean;
@@ -1744,16 +1739,10 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     onReuseUserText,
     onPinSeq,
     onFoldSeq,
-    onAskBtwAbout,
-    onVerifyMessage,
     exportSelected,
     exportSelecting,
     onSelectExport,
-    onFavoriteMessage,
-    onOpenFavoritePost,
     onMenu,
-    favoritedTarget,
-    favoriteBusy = false,
     execCount = 0,
     suggestions,
     showCheckpoint = false,
@@ -1788,13 +1777,13 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
       <div className={`flex items-center gap-1 ${exportSelecting ? "" : "opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100"}`}>
         <button type="button" aria-label="更多消息操作" onMouseDown={(event) => event.preventDefault()} className="rounded px-1 hover:bg-[var(--bg-hover)]"
           onClick={(event) => onMenu(event, item)}>•••</button>
-        <button type="button" title="导出此消息为 Markdown" aria-label="导出此消息为 Markdown"
+        {item.kind === "user" && <button type="button" title="导出此消息为 Markdown" aria-label="导出此消息为 Markdown"
           className="message-export rounded p-1 hover:bg-[var(--bg-hover)]" onClick={() => downloadChat(sessionId, [item], true)}>
           <Download size={13} />
-        </button>
-        <input type="checkbox" title="多选导出 Markdown" aria-label="多选导出 Markdown"
+        </button>}
+        {(item.kind === "user" || exportSelecting) && <input type="checkbox" title="多选导出 Markdown" aria-label="多选导出 Markdown"
           checked={exportSelected} onChange={() => onSelectExport(item)}
-          className={`${exportSelecting ? "" : "message-export"} mr-1 cursor-pointer accent-[var(--accent)]`} />
+          className={`${exportSelecting ? "" : "message-export"} mr-1 cursor-pointer accent-[var(--accent)]`} />}
       </div>
     ) : null;
 
@@ -1993,96 +1982,12 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
               )}
             </div>
             <div className="praxis-answer-actions flex shrink-0 items-center gap-0.5">
-              {exportActions}
-              <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
-                {item.text && <CopyBtn text={item.text} title="复制 Markdown 回复" label="复制" />}
-                <div className="message-shortcuts contents">
-                  {!isAcp && item.text && (
-                    <button
-                      type="button"
-                      onClick={() => onVerifyMessage(item.text)}
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                      style={{ color: "var(--ok)" }}
-                      title="只读核验本回复引用的路径、符号、命令与 URL (BTW)"
-                    >
-                      <ShieldCheck size={12} />
-                      <span>核验</span>
-                    </button>
-                  )}
-                  {item.text && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        window.dispatchEvent(
-                          new CustomEvent("praxis:open-send-im", {
-                            detail: { title: `Praxis 回复 #${item.seq}`, text: item.text },
-                          }),
-                        )
-                      }
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                      style={{ color: "var(--text-muted)" }}
-                      title="推送到飞书 / IM / 论坛"
-                    >
-                      <Share2 size={12} />
-                      <span>推送</span>
-                    </button>
-                  )}
-                  {!isAcp && item.turnId && (
-                    <button
-                      type="button"
-                      onClick={() => onForkAt(item.turnId, "after")}
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                      style={{ color: "var(--text-muted)" }}
-                      title="从此处之后分叉新会话"
-                    >
-                      <GitFork size={12} />
-                      <span>分叉</span>
-                    </button>
-                  )}
-                  {item.text && !favoritedTarget && (
-                    <button
-                      type="button"
-                      disabled={favoriteBusy}
-                      onClick={() => onFavoriteMessage(item.seq, item.text)}
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                      style={{ color: "var(--text-muted)" }}
-                      title="收藏此回答到工作区论坛帖"
-                    >
-                      {favoriteBusy ? (
-                        <Loader2 size={12} className="animate-spin" />
-                      ) : (
-                        <Star size={12} />
-                      )}
-                      <span>收藏</span>
-                    </button>
-                  )}
-                  {item.text && (
-                    <button
-                      type="button"
-                      onClick={() => onAskBtwAbout(item.text.slice(0, 240))}
-                      className="rounded p-1 hover:bg-[var(--bg-hover)]"
-                      style={{ color: "var(--text-muted)" }}
-                      title="在 BTW 旁路中针对此答复追问"
-                    >
-                      <MessageSquarePlus size={12} />
-                    </button>
-                  )}
+              {item.text && (
+                <div className="opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+                  <CopyBtn text={item.text} title="复制 Markdown 回复" label="复制" />
                 </div>
-              </div>
-              {favoritedTarget && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    onOpenFavoritePost(favoritedTarget.postId, favoritedTarget.replyId)
-                  }
-                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
-                  style={{ color: "var(--signal)" }}
-                  title="已收藏到工作区论坛帖，点击查看"
-                >
-                  <Star size={12} fill="currentColor" />
-                  <span>已收藏</span>
-                </button>
               )}
+              {exportActions}
               <span className="message-seq mono tabular ml-1 text-[length:var(--meta-size)] text-[var(--text-muted)]">
                 #{item.seq}
               </span>
@@ -3728,13 +3633,6 @@ export const Timeline: React.FC<TimelineProps> = ({
     [sessionId, workspace, queryClient, pushToast],
   );
 
-  const handleOpenFavoritePost = useCallback(
-    (postId: string, replyId: string) => {
-      openForumPost(postId, replyId);
-    },
-    [openForumPost],
-  );
-
   const handleRevertTurn = useCallback(() => {
     if (onRevert) {
       onRevert();
@@ -3760,6 +3658,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   });
   const [menu, setMenu] = useState<{ message: Message; selection: string; x: number; y: number; checkpoint?: boolean }>();
   const [handoff, setHandoff] = useState<{ message: Message; selection: string }>();
+  const favorite = menu && favoritedByKey[`${sessionId}:${menu.message.seq}`];
   const quoteText = menu?.selection || (menu?.message.kind === "user"
     ? parseUserAttachments(menu.message.text).body : menu?.message.text);
   const inBot = useAppStore((s) => s.botRoute === sessionId);
@@ -3843,9 +3742,9 @@ export const Timeline: React.FC<TimelineProps> = ({
         <dialog ref={dialog} className="fixed m-auto rounded-lg bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xl backdrop:bg-black/30"
           aria-label={menu?.checkpoint ? "检查点操作" : menu ? "消息操作" : "检查文件变更"}
           style={menu ? {
-            margin: 0, left: Math.max(8, Math.min(menu.x, innerWidth - 200)),
-            top: Math.max(8, Math.min(menu.y, innerHeight - (menu.checkpoint ? 112 : 464))),
-            maxHeight: "min(448px, calc(100dvh - 16px))", overflowY: "auto",
+            margin: 0, left: Math.max(8, Math.min(menu.x, innerWidth - 228)),
+            top: Math.max(8, Math.min(menu.y, innerHeight - (menu.checkpoint ? 112 : 584))),
+            maxHeight: "min(568px, calc(100dvh - 16px))", overflowY: "auto",
           } : undefined}
           onCancel={() => { setMenu(undefined); setPreview(undefined); }}
           onClick={(event) => {
@@ -3855,7 +3754,7 @@ export const Timeline: React.FC<TimelineProps> = ({
             }
           }}>
           {menu && (
-            <div className="grid w-[192px] p-1 text-sm [&_button]:min-h-10 [&_button]:rounded [&_button]:p-2 [&_button]:text-left [&_button:hover]:bg-[var(--bg-hover)] [&_button:disabled]:opacity-40"
+            <div className="grid w-[min(220px,92vw)] p-1 text-[13px] [&_button]:flex [&_button]:items-center [&_button]:gap-2 [&_button]:min-h-8 [@media(pointer:coarse)]:[&_button]:min-h-10 [&_button]:rounded [&_button]:p-2 [&_button]:text-left [&_button:hover]:bg-[var(--bg-hover)] [&_button:disabled]:opacity-40"
               onClick={() => setMenu(undefined)}>
               {menu.checkpoint ? <>
                 {!isAcp && menu.message.turnId && (
@@ -3876,30 +3775,34 @@ export const Timeline: React.FC<TimelineProps> = ({
                 <CopyMessageId sessionId={sessionId} seq={menu.message.seq} />
                 {quoteText?.trim() && <CopyMessageId sessionId={sessionId} seq={menu.message.seq}
                   text={quoteText} selection={Boolean(menu.selection)} />}
+                <div className="mt-1 border-t border-[var(--border-subtle)] px-2 pt-2 text-xs text-[var(--text-muted)]">继续使用</div>
                 {!inBot && <button onClick={() => setHandoff(menu)}>交给 Bot</button>}
-                <button onClick={() => downloadChat(sessionId, [menu.message], true)}>导出 Markdown</button>
-                <button onClick={() => selectExport(menu.message)}>{exportSelection.has(menu.message.seq) ? "取消选择" : "多选导出"}</button>
                 {menu.message.kind === "user" ? <>
                   <button onClick={() => handleReuseUserText(menu.message.text)}>重新编辑</button>
                   <button onClick={() => handlePinSeq(menu.message.seq)}>置顶消息</button>
                   <button onClick={() => handleFoldSeq(menu.message.seq)}>折叠至此消息</button>
-                </> : <>
-                  {menu.message.text && <>
-                    <button onClick={() => handleAskBtwAbout(menu.message.text.slice(0, 240))}>旁白追问</button>
-                    <button onClick={() => handleVerifyMessage(menu.message.text)}>核验回复</button>
-                  </>}
-                <button onClick={() => window.dispatchEvent(new CustomEvent("praxis:open-send-im", {
-                  detail: { title: `Praxis 回复 #${menu.message.seq}`, text: menu.message.text },
-                }))}>推送到飞书 / IM / 论坛</button>
-                {!favoritedByKey[`${sessionId}:${menu.message.seq}`] && (
-                  <button disabled={favoritingKeys.has(`${sessionId}:${menu.message.seq}`)}
-                    onClick={() => void handleFavoriteMessage(menu.message.seq, menu.message.text)}>收藏到论坛</button>
-                )}
-              </>}
-              <button disabled={isAcp || !menu.message.turnId} onClick={() =>
-                handleForkAt(menu.message.turnId, menu.message.kind === "user" ? "before" : "after")}>分叉</button>
-              <button disabled={isAcp || busy || pending || !menu.message.turnId}
-                onClick={() => void runChange(menu.message.turnId)}>回退到提问前</button>
+                </> : menu.message.text && <>
+                  <button onClick={() => handleAskBtwAbout(menu.message.text.slice(0, 240))}><MessageSquarePlus size={14} />旁白追问</button>
+                  {favorite ? (
+                    <button onClick={() => openForumPost(favorite.postId, favorite.replyId)}><Star size={14} fill="currentColor" />查看收藏</button>
+                  ) : (
+                    <button disabled={favoritingKeys.has(`${sessionId}:${menu.message.seq}`)}
+                      onClick={() => void handleFavoriteMessage(menu.message.seq, menu.message.text)}><Star size={14} />收藏到论坛</button>
+                  )}
+                </>}
+                <button disabled={isAcp || !menu.message.turnId} onClick={() =>
+                  handleForkAt(menu.message.turnId, menu.message.kind === "user" ? "before" : "after")}><GitFork size={14} />分叉</button>
+                <button disabled={isAcp || busy || pending || !menu.message.turnId}
+                  onClick={() => void runChange(menu.message.turnId)}>回退到提问前</button>
+                <div className="mt-1 border-t border-[var(--border-subtle)] px-2 pt-2 text-xs text-[var(--text-muted)]">分享与诊断</div>
+                {menu.message.kind === "assistant" && menu.message.text && <>
+                  <button onClick={() => window.dispatchEvent(new CustomEvent("praxis:open-send-im", {
+                    detail: { title: `Praxis 回复 #${menu.message.seq}`, text: menu.message.text },
+                  }))}><Share2 size={14} />推送到飞书 / IM / 论坛</button>
+                  {!isAcp && <button onClick={() => handleVerifyMessage(menu.message.text)}><ShieldCheck size={14} />核验回复</button>}
+                </>}
+                <button onClick={() => downloadChat(sessionId, [menu.message], true)}><Download size={14} />导出 Markdown</button>
+                <button onClick={() => selectExport(menu.message)}>{exportSelection.has(menu.message.seq) ? "取消选择" : "多选导出"}</button>
               </>}
             </div>
           )}
@@ -4180,13 +4083,9 @@ export const Timeline: React.FC<TimelineProps> = ({
                       onReuseUserText={handleReuseUserText}
                       onPinSeq={handlePinSeq}
                       onFoldSeq={handleFoldSeq}
-                      onAskBtwAbout={handleAskBtwAbout}
-                      onVerifyMessage={handleVerifyMessage}
                       exportSelected={"seq" in item && exportSelection.has(item.seq)}
                       exportSelecting={exportSelection.size > 0}
                       onSelectExport={selectExport}
-                      onFavoriteMessage={handleFavoriteMessage}
-                      onOpenFavoritePost={handleOpenFavoritePost}
                       onMenu={(event, message, checkpoint) => {
                         const range = window.getSelection();
                         const card = event.currentTarget.closest(".praxis-timeline-card");
@@ -4197,15 +4096,6 @@ export const Timeline: React.FC<TimelineProps> = ({
                           x: event.detail ? event.clientX : rect.left,
                           y: event.detail ? event.clientY : rect.bottom });
                       }}
-                      favoritedTarget={
-                        item.kind === "assistant"
-                          ? favoritedByKey[`${sessionId}:${item.seq}`]
-                          : undefined
-                      }
-                      favoriteBusy={
-                        item.kind === "assistant" &&
-                        favoritingKeys.has(`${sessionId}:${item.seq}`)
-                      }
                       execCount={execCount}
                       suggestions={item.kind === "assistant" && latestSuggestions?.turnId === item.turnId &&
                         lastAssistantSeqByTurn.get(item.turnId) === item.seq ? latestSuggestions.suggestions : undefined}

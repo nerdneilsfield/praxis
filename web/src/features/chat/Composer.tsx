@@ -2136,7 +2136,7 @@ export const Composer: React.FC<ComposerProps> = ({
         }
       }}
     >
-      <div className={`composer-column relative mx-auto ${chatWide ? "max-w-7xl" : "conversation-column"}`}>
+      <div data-secondary={!isPrimary || undefined} className={`composer-column relative mx-auto ${chatWide ? "max-w-7xl" : "conversation-column"}`}>
         {/* Inline Pending Approval & Question Dock */}
         <InlineDecisionDock sessionId={sessionId} onRefreshSession={onRefreshSession} />
 
@@ -2329,7 +2329,7 @@ export const Composer: React.FC<ComposerProps> = ({
               ? "var(--accent)"
               : editingQueueSeq !== null
                 ? "var(--warn)"
-                : "var(--border-default)",
+                : undefined,
           }}
         >
           {/* Slash completion popover */}
@@ -2773,11 +2773,13 @@ export const Composer: React.FC<ComposerProps> = ({
                 <>
                   <button ref={permissionsButton} type="button" aria-haspopup="dialog"
                     aria-label={`切换权限，当前${permissionLabel}`} aria-expanded={permissionsOpen}
-                    title={preset?.hint ?? "当前会话权限"}
+                    title={preset ? `${permissionLabel} · ${preset.hint}` : "当前会话权限"}
                     className="composer-tool composer-permission"
                     style={{ color: preset?.id === "full-access" ? "var(--danger)" : preset?.id === "auto" ? "var(--warn)" : "var(--text-secondary)" }}
                     onClick={() => setPermissionsOpen(v => !v)}>
-                    <Shield size={14} />{permissionLabel}<ChevronDown size={11} />
+                    <Shield size={14} />
+                    {preset?.id === "low" ? <span>低权限<span className="permission-suffix">模式</span></span> : permissionLabel}
+                    <ChevronDown size={11} />
                   </button>
                   {permissionsOpen && permissionsStyle && createPortal(
                     <div ref={permissionsPanel} role="dialog" aria-label="当前会话权限"
@@ -3028,7 +3030,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 title={[currentEffort, activeShow?.fast ? "Fast" : "", currentMode, live.btw.open ? "BTW" : ""].filter(Boolean).join(" · ") || "生成设置"}>
                 <SlidersHorizontal size={14} />
                 <span>生成设置</span>
-                {(activeShow?.fast === true || currentMode === "plan" || currentEffort || live.btw.open ||
+                {(activeShow?.fast === true || activeShow?.fast_override != null || currentMode === "plan" || currentEffort || live.btw.open ||
                   acpExtraOpts.some(opt => opt.current_value === "fast")) && (
                   <i className="size-1.5 rounded-full bg-[var(--accent)]" />
                 )}
@@ -3195,7 +3197,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         pushToast("error", err instanceof Error ? err.message : String(err)),
                       )
                   }
-                  className="composer-picker generation-option"
+                  className="composer-picker generation-option composer-mode"
                   style={{
                     borderColor: currentMode === "plan" ? "var(--signal)" : "var(--border-subtle)",
                     background: currentMode === "plan" ? "var(--signal-soft)" : "var(--bg-elevated)",
