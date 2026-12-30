@@ -1691,6 +1691,8 @@ mod tests {
                 .unwrap();
             holders.push((id, name));
         }
+        // These rows predate name provenance. Classify them before testing reclamation.
+        crate::nickname::fill_missing(&fx.state).unwrap();
         // Holder 0 was created first. Its event is written last, so creation
         // order and recency pick it, and only the oldest event picks holder 1.
         let mut order: Vec<usize> = (1..holders.len()).collect();

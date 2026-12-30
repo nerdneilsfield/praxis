@@ -1436,6 +1436,8 @@ async fn web_chat_subtitle_updates_without_renaming_or_blocking_answers() -> Res
         .await?;
     let id = &created.session_id;
     assert_eq!(created.name.unwrap().split('-').count(), 2);
+    let initial: Value = client.request("sessions/list", json!({"all":true})).await?;
+    assert_eq!(initial["sessions"][0]["manual_name"], false);
     let mut reader = BufReader::new(UnixStream::connect(&sock)?);
     reader
         .get_ref()
@@ -1484,7 +1486,7 @@ async fn web_chat_subtitle_updates_without_renaming_or_blocking_answers() -> Res
         assert_eq!(finished["text"], "actual reply");
         call(
             "session/name",
-            json!({"session_id":id,"name":"manual-label"}),
+            json!({"session_id":id,"name":"mango-otter"}),
         )?;
         start_sse(&mut label.1)?;
         finish_sse(&mut label.1, caption)?;
@@ -1502,7 +1504,8 @@ async fn web_chat_subtitle_updates_without_renaming_or_blocking_answers() -> Res
         }
         let rows = call("sessions/list", json!({"all":true}))?;
         assert_eq!(rows["sessions"][0]["title"], caption);
-        assert_eq!(rows["sessions"][0]["name"], "manual-label");
+        assert_eq!(rows["sessions"][0]["manual_name"], true);
+        assert_eq!(rows["sessions"][0]["name"], "mango-otter");
     }
     let usage = call("session/usage", json!({"session_id":id}))?;
     assert_eq!(
