@@ -7,103 +7,74 @@ inputs:
   variant:
     required: true
     description: full or remote
+  prebuild:
+    description: Completed prebuild run containing this archive, if available
+    default: ''
+  desktop:
+    description: Prepare Desktop alongside the CLI build
+    default: 'false'
 runs:
   using: composite
   steps:
-    - name: Check release version
-      shell: bash
-      run: |
-        version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
-        if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
-        echo "VERSION=$version" >> "$GITHUB_ENV"
-    - name: Look up an existing CLI archive without waiting
-      if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
-      id: cli
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-        ARCHIVE: praxis-${{ inputs.variant }}-${{ inputs.target }}
-      run: |
-        api="repos/$GITHUB_REPOSITORY/actions"
-        source_sha=$GITHUB_SHA
-        status=success
-        if [[ $GITHUB_REF_TYPE == branch ]]; then
-          # Only manual prebuilds run on master. Check unchanged inputs against the parent.
-          BEFORE=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha // empty')
-          [[ -z $BEFORE || $BEFORE =~ ^0+$ ]] && exit 0
-          git fetch --no-tags --depth=1 origin "$BEFORE"
-          action=.github/actions/package-cli/action.yml
-          git diff --quiet "$BEFORE" HEAD -- . ':!tests' ':!docs' ':!.github/workflows/ci.yml' ":!$action" || exit 0
-          # A change in artifact discovery must not invalidate the compiler steps.
-          git show "$BEFORE:$action" > "$RUNNER_TEMP/previous-package.yml" || exit 0
-          diff -q <(sed -n '/uses: dtolnay\/rust-toolchain/,$p' "$RUNNER_TEMP/previous-package.yml") \
-                  <(sed -n '/uses: dtolnay\/rust-toolchain/,$p' "$action") || exit 0
-          source_sha=$BEFORE
-          status=completed
-        fi
-        # Tags use an already completed manual prebuild or build immediately.
-        run=$(gh api "$api/workflows/release.yml/runs?branch=master&event=workflow_dispatch&head_sha=$source_sha&status=$status" \
-          --jq '.workflow_runs[0].id // empty')
-        if [[ -n $run ]]; then
-          if [[ $GITHUB_REF_TYPE == branch ]]; then
-            job='build (${{ inputs.variant }}, ${{ inputs.target }})'
-            if [[ $RUNNER_OS == Windows ]]; then job=build-remote-windows; fi
-            jobs=$(gh api "$api/runs/$run/jobs" --jq '.jobs[] | select(.conclusion == "success") | .name')
-            grep -Fxq "$job" <<< "$jobs" || exit 0
-          fi
-          artifact=$(gh api "$api/runs/$run/artifacts?name=$ARCHIVE" --jq '.artifacts[] | select(.expired == false) | .id')
-          if [[ -n $artifact ]]; then echo "run=$run" >> "$GITHUB_OUTPUT"; fi
-        fi
     - name: Reuse the existing CLI archive
-      if: steps.cli.outputs.run != ''
+      if: inputs.prebuild != ''
       uses: actions/download-artifact@v8
       with:
         github-token: ${{ github.token }}
-        run-id: ${{ steps.cli.outputs.run }}
+        run-id: ${{ inputs.prebuild }}
         name: praxis-${{ inputs.variant }}-${{ inputs.target }}
         path: dist/cli
-    - if: steps.cli.outputs.run == ''
+    - if: inputs.prebuild == ''
       uses: dtolnay/rust-toolchain@stable
       with:
         targets: ${{ inputs.target }}
-    - if: steps.cli.outputs.run == ''
+    - if: inputs.prebuild == ''
       uses: ./.github/actions/rust-cache
       with:
         # Both variants restore the same third-party dependencies. Keep the
         # pre-existing release cache names so upgrades start with a warm cache.
         shared-key: ${{ runner.os == 'Windows' && 'build-remote-windows' || format('{0}-full-build', inputs.target) }}
-    - if: steps.cli.outputs.run == '' && runner.os == 'Linux'
+    - if: inputs.prebuild == '' && runner.os == 'Linux'
       uses: mlugg/setup-zig@v2
       with:
         version: 0.17.1
-    - if: steps.cli.outputs.run == '' && runner.os == 'Linux'
+    - if: inputs.prebuild == '' && runner.os == 'Linux'
       uses: taiki-e/install-action@v2
       with:
         tool: cargo-zigbuild@0.25.0
-    - if: steps.cli.outputs.run == ''
+    - if: inputs.prebuild == ''
       uses: actions/download-artifact@v8
       with:
         name: web-dist
         path: web/dist
-    - name: Compile and package
-      if: steps.cli.outputs.run == ''
+    - name: Build CLI and prepare Desktop in parallel
+      if: inputs.prebuild == '' || inputs.desktop == 'true'
       shell: bash
       env:
         TARGET: ${{ inputs.target }}
         VARIANT: ${{ inputs.variant }}
+        DESKTOP: ${{ inputs.desktop }}
+        REUSED: ${{ inputs.prebuild }}
       run: |
-        builder=build
-        if [[ $RUNNER_OS == Linux ]]; then builder=zigbuild; fi
-        flags=()
-        package=()
-        if [[ $VARIANT == remote ]]; then
-          flags=(--no-default-features --features web)
-          package=(--remote)
+        if [[ $DESKTOP == true ]]; then
+          (cd desktop && bun install --frozen-lockfile && bun run build) &
+          desktop_pid=$!
         fi
-        cargo "$builder" --release --locked --target "$TARGET" "${flags[@]}"
-        ./scripts/package-release.sh "${package[@]}" "$TARGET"
-        mkdir -p dist/cli
-        if [[ $RUNNER_OS == Windows ]]; then mv praxis-*.zip dist/cli/; else mv praxis-*.tar.gz dist/cli/; fi
+        if [[ -z $REUSED ]]; then
+          builder=build
+          if [[ $RUNNER_OS == Linux ]]; then builder=zigbuild; fi
+          flags=()
+          package=()
+          if [[ $VARIANT == remote ]]; then
+            flags=(--no-default-features --features web)
+            package=(--remote)
+          fi
+          cargo "$builder" --release --locked --target "$TARGET" "${flags[@]}"
+          ./scripts/package-release.sh "${package[@]}" "$TARGET"
+          mkdir -p dist/cli
+          if [[ $RUNNER_OS == Windows ]]; then mv praxis-*.zip dist/cli/; else mv praxis-*.tar.gz dist/cli/; fi
+        fi
+        if [[ $DESKTOP == true ]]; then wait "$desktop_pid"; fi
     - uses: actions/upload-artifact@v7
       with:
         compression-level: 0

@@ -16,19 +16,64 @@ permissions:
   actions: read
 
 jobs:
-  web-dist:
+  prepare:
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    outputs:
+      available: ${{ steps.lookup.outputs.available }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - id: lookup
+        # The archive index is optional. A failed lookup must not block compilation.
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions"
+          source_sha=$GITHUB_SHA
+          status=success
+          if [[ $GITHUB_REF_TYPE == branch ]]; then
+            # Only manual prebuilds run on master. Check unchanged inputs against the parent.
+            BEFORE=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha // empty')
+            [[ -z $BEFORE || $BEFORE =~ ^0+$ ]] && exit 0
+            git fetch --no-tags --depth=1 origin "$BEFORE"
+            action=.github/actions/package-cli/action.yml
+            git diff --quiet "$BEFORE" HEAD -- . ':!tests' ':!docs' ':!.github/workflows/ci.yml' ":!$action" || exit 0
+            # A change in artifact discovery must not invalidate the compiler steps.
+            git show "$BEFORE:$action" > "$RUNNER_TEMP/previous-package.yml" || exit 0
+            diff -q <(sed -n '/uses: dtolnay\/rust-toolchain/,$p' "$RUNNER_TEMP/previous-package.yml") \
+                    <(sed -n '/uses: dtolnay\/rust-toolchain/,$p' "$action") || exit 0
+            source_sha=$BEFORE
+            status=completed
+          fi
+          # Query once for the entire matrix. Never poll for a prebuild.
+          run=$(timeout 5s gh api "$api/workflows/release.yml/runs?branch=master&event=workflow_dispatch&head_sha=$source_sha&status=$status" \
+            --jq '.workflow_runs[0].id // empty')
+          [[ -n $run ]] || exit 0
+          names=$(timeout 5s gh api "$api/runs/$run/artifacts" | jq -c '[.artifacts[] | select(.expired == false) | .name |
+            select(test("^praxis-(full|remote)-(x86_64-unknown-linux-musl|aarch64-unknown-linux-musl|aarch64-apple-darwin)$")
+              or . == "praxis-remote-x86_64-pc-windows-msvc")] | unique')
+          # For a parent commit, only carry forward successful packaging jobs.
+          if [[ $GITHUB_REF_TYPE == branch ]]; then
+            jobs=$(timeout 5s gh api "$api/runs/$run/jobs" | jq -c '[.jobs[] | select(.conclusion == "success") | .name]')
+            names=$(jq -c --argjson jobs "$jobs" 'map(select(
+              (if . == "praxis-remote-x86_64-pc-windows-msvc" then "build-remote-windows"
+               else capture("^praxis-(?<variant>full|remote)-(?<target>.+)$") | "build (\(.variant), \(.target))" end)
+              as $job | $jobs | index($job)))' <<< "$names")
+          fi
+          jq -r --arg run "$run" '
+            "available=\(map({key: ., value: $run}) | from_entries | tojson)",
+            "complete=\(length == 7)"' <<< "$names" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/web-dist
+        if: steps.lookup.outputs.complete != 'true'
 
   # Build each CLI once and stage Desktop from the same archive.
   build:
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
-    needs: web-dist
+    needs: prepare
     strategy:
       matrix:
         variant: [full, remote]
@@ -59,11 +104,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/package-cli
-        with:
-          target: ${{ matrix.target }}
-          variant: ${{ matrix.variant }}
-
       - uses: oven-sh/setup-bun@v2
         if: github.ref_type == 'tag' && matrix.variant == 'full' && matrix.desktop_target != ''
 
@@ -75,14 +115,19 @@ jobs:
           restore-keys: |
             desktop-cache-${{ matrix.desktop_target }}-
 
+      - uses: ./.github/actions/package-cli
+        with:
+          target: ${{ matrix.target }}
+          variant: ${{ matrix.variant }}
+          prebuild: ${{ fromJSON(needs.prepare.outputs.available || '{}')[format('praxis-{0}-{1}', matrix.variant, matrix.target)] || '' }}
+          desktop: ${{ github.ref_type == 'tag' && matrix.variant == 'full' && matrix.desktop_target != '' }}
+
       - name: Package Praxis Desktop directly from built binary
         if: github.ref_type == 'tag' && matrix.variant == 'full' && matrix.desktop_target != ''
         working-directory: desktop
         run: |
-          bun install --frozen-lockfile || bun install
           bun run stage:bin -- --target "${{ matrix.desktop_target }}" --from ../dist/cli/*.tar.gz --force
-          bun run build
-          bun run electron-builder ${{ matrix.builder_args }} "-c.extraMetadata.version=${{ env.VERSION }}" --publish never
+          bun run electron-builder ${{ matrix.builder_args }} --publish never
 
       - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag' && matrix.variant == 'full' && matrix.desktop_target != ''
@@ -97,16 +142,12 @@ jobs:
 
   build-remote-windows:
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
-    needs: web-dist
+    needs: prepare
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/package-cli
-        with:
-          target: x86_64-pc-windows-msvc
-          variant: remote
 
       - uses: oven-sh/setup-bun@v2
         if: github.ref_type == 'tag'
@@ -122,15 +163,20 @@ jobs:
           restore-keys: |
             desktop-cache-win32-x64-
 
+      - uses: ./.github/actions/package-cli
+        with:
+          target: x86_64-pc-windows-msvc
+          variant: remote
+          prebuild: ${{ fromJSON(needs.prepare.outputs.available || '{}')['praxis-remote-x86_64-pc-windows-msvc'] || '' }}
+          desktop: ${{ github.ref_type == 'tag' }}
+
       - name: Package Praxis Desktop directly from built binary
         if: github.ref_type == 'tag'
         working-directory: desktop
         shell: bash
         run: |
-          bun install --frozen-lockfile || bun install
           bun run stage:bin -- --target win32-x64 --from ../dist/cli/*.zip --force
-          bun run build
-          bun run electron-builder --win --x64 "-c.extraMetadata.version=${{ env.VERSION }}" --publish never
+          bun run electron-builder --win --x64 --publish never
 
       - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag'
@@ -141,6 +187,8 @@ jobs:
           if-no-files-found: error
 
   release:
+    outputs:
+      sums: ${{ steps.publish.outputs.sums }}
     if: github.ref_type == 'tag'
     needs: [build, build-remote-windows]
     runs-on: ubuntu-latest
@@ -155,15 +203,15 @@ jobs:
           merge-multiple: true
 
       - name: Create GitHub Release
+        id: publish
         working-directory: release-assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          shopt -s nullglob
           assets=(praxis-*.tar.gz praxis-remote-*.zip *.dmg *.AppImage *.deb *.exe)
-          test ${#assets[@]} -eq 11
           sha256sum "${assets[@]}" > SHA256SUMS
+          { echo 'sums<<END'; cat SHA256SUMS; echo 'END'; } >> "$GITHUB_OUTPUT"
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
@@ -182,9 +230,10 @@ jobs:
       - name: Update the cask in nerdneilsfield/homebrew-apps
         env:
           GH_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+          SUMS: ${{ needs.release.outputs.sums }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
+          printf '%s\n' "$SUMS" > SHA256SUMS
           gh auth setup-git
           gh repo clone nerdneilsfield/homebrew-apps tap -- --depth 1
           mkdir -p tap/Casks tap/bucket

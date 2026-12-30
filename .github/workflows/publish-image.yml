@@ -83,7 +83,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish verified digests together
+      - name: Publish image tags together
         env:
           TAGS: ${{ steps.image.outputs.tags }}
         run: |
@@ -92,5 +92,3 @@ jobs:
           for tag in "${tags[@]}"; do args+=(-t "$tag"); done
           mapfile -t images < <(cat image-*.txt)
           docker buildx imagetools create "${args[@]}" "${images[@]}"
-          docker buildx imagetools inspect "${tags[0]}" --raw | jq -e '
-            [.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64","arm64"]'

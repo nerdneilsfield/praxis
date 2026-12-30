@@ -5,7 +5,7 @@ RUN bun install --frozen-lockfile
 COPY index.html vite.config.ts tsconfig.json ./
 COPY public/ ./public/
 COPY src/ ./src/
-RUN VITE_PRAXIS_HOSTED=1 bun run build && \
+RUN VITE_PRAXIS_HOSTED=1 bun run vite build && \
     cp src/relay/noise/LICENSE dist/paseo-LICENSE.txt && \
     cp src/relay/noise/NOTICE dist/paseo-NOTICE.txt
 

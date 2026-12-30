@@ -6,7 +6,7 @@ protocols:
       - praxis
 npmRebuild: false
 buildDependenciesFromSource: false
-compression: maximum
+compression: normal
 electronLanguages: ["en", "zh_CN"]
 directories:
   output: release
@@ -43,6 +43,8 @@ linux:
   target:
     - AppImage
     - deb
+deb:
+  compression: gz
 win:
   icon: assets/icon.png
   signAndEditExecutable: false
