@@ -1,3 +1,4 @@
+import { secondaryTitle, sessionTitle } from "../utils/sessionTitle";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import type { SessionSummary } from "../rpc/types.generated";
 import { fuzzyMatch } from "./fuzzyMatch";
@@ -21,7 +22,7 @@ export function SplitSessionPicker({ sessions, current, primary, onSelect }: Pro
   const index = Math.max(0, matches.findIndex((s) => s.session_id === highlight));
   const selected = sessions.find((s) => s.session_id === current);
   const label = (s: SessionSummary) =>
-    (s.title || s.name || s.session_id.slice(0, 8)) +
+    sessionTitle(s) +
     (s.session_id === primary ? " (主栏)" : "");
 
   useLayoutEffect(() => {
@@ -103,7 +104,7 @@ export function SplitSessionPicker({ sessions, current, primary, onSelect }: Pro
             >
               {label(s)} {s.session_id === current && "✓ 当前"}
               <div className="text-xs" style={{ color: "var(--text-muted)" }}>
-                {s.name && s.name !== s.title && s.title ? `${s.name} · ` : ""}{s.workspace} · {s.session_id}
+                {secondaryTitle(s) ? `${secondaryTitle(s)} · ` : ""}{s.workspace} · {s.session_id}
               </div>
             </div>
           ))}

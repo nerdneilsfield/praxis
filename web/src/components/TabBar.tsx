@@ -1,3 +1,4 @@
+import { secondaryTitle, sessionTitle } from "../utils/sessionTitle";
 import { TabAction, TabMenu, tabStripWheel, useTabStrip, type MenuAnchor } from "./TabInteractions";
 import { sortByTabOrder } from "../utils/tabOrder";
 import { fuzzyMatch } from "./fuzzyMatch";
@@ -196,7 +197,7 @@ export function computeVisibleTabs(input: ComputeTabsInput): {
       pinned: pinnedSet.has(key),
       active: view === (input.activeView ?? input.activeSessionId) && input.activeTerminalTabId === null,
       name,
-      title: summary?.title || name,
+      title: summary ? sessionTitle(summary) : name,
       workspace: summary?.workspace || fallbackWorkspace,
       project: summary?.project || "",
       summary,
@@ -672,7 +673,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         t.title,
         t.workspace,
         ...(t.kind === "session"
-          ? [t.name, t.summary?.backend_profile, t.summary?.backend, t.model]
+          ? [t.name, t.summary?.title, t.summary?.backend_profile, t.summary?.backend, t.model]
           : [t.info?.shell]),
       ),
     );
@@ -921,7 +922,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               <button
                 type="button"
                 onClick={() => activateTab(tab)}
-                aria-description={tab.kind === "session" && tab.name !== tab.title ? tab.name : undefined}
+                aria-description={tab.kind === "session" && tab.summary ? secondaryTitle(tab.summary) : undefined}
                 aria-current={tab.active ? "page" : undefined}
                 className="flex min-w-0 items-center gap-1.5 truncate text-left"
               >
@@ -1038,9 +1039,9 @@ export const TabBar: React.FC<TabBarProps> = ({
                 {renderSessionStatusPill(hoverState.tab)}
               </div>
 
-              {hoverState.tab.title !== hoverState.tab.name && (
+              {hoverState.tab.summary?.title && hoverState.tab.summary.title !== hoverState.tab.name && (
                 <div className="break-words text-[13px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  {hoverState.tab.title}
+                  {hoverState.tab.summary.title}
                 </div>
               )}
 
@@ -1587,9 +1588,9 @@ export const TabBar: React.FC<TabBarProps> = ({
                                   </span>
                                 )}
                               </div>
-                              {tab.kind === "session" && tab.name !== tab.title && (
+                              {tab.kind === "session" && tab.summary && secondaryTitle(tab.summary) && (
                                 <div className="truncate text-xs" style={{ color: "var(--text-secondary)" }}>
-                                  {tab.name}
+                                  {secondaryTitle(tab.summary)}
                                 </div>
                               )}
                               <div

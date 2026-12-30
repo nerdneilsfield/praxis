@@ -1,3 +1,4 @@
+import { sessionTitle } from "../../utils/sessionTitle";
 import { renderHighlightedSnippet } from "../../components/SearchSnippet";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -819,7 +820,7 @@ export const Modals: React.FC<{
                     }
                     const s = sessionMap.get(tabSession(parsed.id));
                     const isActive = activeTerminalTabId === null && activeView === parsed.id;
-                    const title = s?.title || s?.name || parsed.id.slice(0, 8);
+                    const title = s ? sessionTitle(s) : parsed.id.slice(0, 8);
                     const ws = s?.workspace || "";
                     const wsShort = ws ? ws.replace(/\/+$/, "").split("/").pop() || ws : "";
                     return (
@@ -986,7 +987,7 @@ export const Modals: React.FC<{
                       }}
                     >
                       <span className="min-w-0 flex-1 truncate font-medium" title={s.name || undefined}>
-                        {s.title || s.name || s.session_id.slice(0, 8)}
+                        {sessionTitle(s)}
                       </span>
                       <span className="mono shrink-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
                         {s.state} · #{s.last_seq}

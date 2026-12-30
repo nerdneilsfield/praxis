@@ -1,3 +1,4 @@
+import { secondaryTitle, sessionTitle } from "./utils/sessionTitle";
 import { workspaceUrl } from "@/rpc/workspaceUrl";
 import { contextMeter } from "./utils/contextMeter";
 import { BotWelcome } from "./features/bots/BotTasks";
@@ -2890,7 +2891,7 @@ export const App: React.FC = () => {
 
           {!sidebarBot && <button type="button" ref={toolsTrigger} className="flex min-w-0 flex-1 items-center gap-1 text-sm font-medium lg:hidden"
             aria-label="会话与工作区工具" aria-expanded={phoneTools} onClick={() => setPhoneTools(!phoneTools)}>
-            <span className="truncate">{isChatStageActive ? activeSummary?.title || activeSummary?.name || "对话" : activeTerminalTab?.title || STAGE_VIEWS.find(v => v.id === viewMode)?.label}</span>
+            <span className="truncate">{isChatStageActive ? (activeSummary ? sessionTitle(activeSummary) : "对话") : activeTerminalTab?.title || STAGE_VIEWS.find(v => v.id === viewMode)?.label}</span>
             <ChevronDown size={14} className={`shrink-0 ${phoneTools ? "rotate-180" : ""}`} />
           </button>}
         </div>
@@ -2901,8 +2902,8 @@ export const App: React.FC = () => {
           {phoneTools && <div className="tools-heading">
             <div className="min-w-0">
               <strong>会话工具</strong>
-              {isChatStageActive && activeSummary?.title && activeSummary.name && activeSummary.title !== activeSummary.name && (
-                <div className="mt-1 line-clamp-2 break-words text-xs" style={{ color: "var(--text-secondary)" }}>{activeSummary.name}</div>
+              {isChatStageActive && activeSummary && secondaryTitle(activeSummary) && (
+                <div className="mt-1 line-clamp-2 break-words text-xs" style={{ color: "var(--text-secondary)" }}>{secondaryTitle(activeSummary)}</div>
               )}
             </div>
             <button aria-label="收起会话工具" onClick={() => setPhoneTools(false)}><X size={18} /></button>
