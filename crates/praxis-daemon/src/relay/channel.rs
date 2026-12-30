@@ -26,6 +26,9 @@ use tokio_util::io::StreamReader;
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 const CHUNK: usize = 60_000;
 const BATCH: usize = 256 * 1024;
+// Final records smaller than 2 KiB can hide their exact length within 128-byte buckets.
+const PAD_LIMIT: usize = 2048;
+const PAD_BLOCK: usize = 128;
 type Keys = Mutex<snow::TransportState>;
 
 fn heartbeat() -> Duration {
@@ -70,15 +73,18 @@ pub(super) async fn control(host: Arc<Host>) -> Result<()> {
     loop {
         if let Ok(stream) = download(&host, "control", &host.settings.secret).await {
             host.access.lock().unwrap().online = true;
-            let mut notices = BufReader::new(stream).lines();
+            let mut notices = BufReader::new(stream).take(512);
+            let mut line = Vec::with_capacity(192);
             let mut clients = FuturesUnordered::new();
             loop {
                 tokio::select! {
-                    notice=notices.next_line()=>{
-                        let Ok(Some(line))=notice else {break};
+                    notice=notices.read_until(b'\n', &mut line)=>{
+                        if notice.is_err() || line.last() != Some(&b'\n') {break;}
+                        notices.set_limit(512);
                         delay=1000;
-                        if line.is_empty(){continue;}
-                        let Ok(offer)=serde_json::from_str::<Notice>(&line) else{break};
+                        if line.len() == 1 {line.clear();continue;}
+                        let Ok(offer)=serde_json::from_slice::<Notice>(&line) else{break};
+                        line.clear();
                         if clients.len()<8 {clients.push(session(&host,offer));}
                     }
                     Some(result)=clients.next(),if !clients.is_empty()=>{
@@ -101,6 +107,7 @@ struct Upload<'a> {
     host: &'a Host,
     ticket: String,
     sequence: u64,
+    padding: bool,
 }
 impl Upload<'_> {
     async fn post(&mut self, bytes: Vec<u8>) -> Result<()> {
@@ -134,9 +141,20 @@ impl Upload<'_> {
         let mut rest = bytes;
         loop {
             let (part, next) = rest.split_at(rest.len().min(CHUNK));
-            let mut clear = Vec::with_capacity(1 + part.len());
-            clear.push(u8::from(!next.is_empty()));
-            clear.extend_from_slice(part);
+            let clear = if self.padding && bytes.len() < PAD_LIMIT {
+                // Flag 2, padding count, content, zeroes. All fields are inside the AEAD.
+                let size = (part.len() + 2).next_multiple_of(PAD_BLOCK);
+                let mut clear = vec![0; size];
+                clear[0] = 2;
+                clear[1] = (size - part.len() - 2) as u8;
+                clear[2..2 + part.len()].copy_from_slice(part);
+                clear
+            } else {
+                let mut clear = Vec::with_capacity(1 + part.len());
+                clear.push(u8::from(!next.is_empty()));
+                clear.extend_from_slice(part);
+                clear
+            };
             let size = clear.len() + 16;
             if batch.len() + 2 + size > BATCH {
                 self.post(std::mem::take(batch)).await?;
@@ -169,18 +187,32 @@ async fn receive(
     let mut data = Vec::new();
     loop {
         let encrypted = record(reader).await?;
+        // Keep the small proof/confirmation limits effective before decryption too.
         if !(17..=CHUNK + 17).contains(&encrypted.len())
-            || encrypted.len() - 17 > limit - data.len()
+            || encrypted.len() > limit - data.len() + 17 + PAD_BLOCK
         {
             return Err("invalid relay record size".into());
         }
         let mut clear = vec![0; encrypted.len() - 16];
         keys.lock().unwrap().read_message(&encrypted, &mut clear)?;
-        data.extend_from_slice(&clear[1..]);
-        match clear[0] {
-            0 => return Ok(data),
-            1 if clear.len() > 1 => (),
-            _ => return Err("invalid record flag".into()),
+        let content = match clear.as_slice() {
+            [0, tail @ ..] => tail,
+            [1, tail @ ..] if !tail.is_empty() => tail,
+            [2, pad, tail @ ..]
+                if data.is_empty()
+                    && (*pad as usize) < PAD_BLOCK
+                    && (*pad as usize) <= tail.len() =>
+            {
+                &tail[..tail.len() - *pad as usize]
+            }
+            _ => return Err("invalid relay record".into()),
+        };
+        if content.len() > limit - data.len() {
+            return Err("oversized RPC message".into());
+        }
+        data.extend_from_slice(content);
+        if clear[0] != 1 {
+            return Ok(data);
         }
     }
 }
@@ -190,6 +222,8 @@ struct Proof {
     key: String,
     signature: String,
     invite: Option<String>,
+    #[serde(default)]
+    padding: bool,
 }
 async fn handshake(
     host: &Host,
@@ -352,12 +386,14 @@ async fn session(host: &Host, offer: Notice) -> Result<()> {
         host,
         ticket: offer.ticket,
         sequence: 0,
+        padding: false,
     };
     let (keys, proof, id) = timeout(
         Duration::from_secs(30),
         handshake(host, &offer.id, &mut up, &mut reader),
     )
     .await??;
+    up.padding = proof.padding;
     let device = match authorize(&mut up, &mut reader, &keys, proof, &id).await {
         Ok(device) => device,
         Err(err) => {
@@ -373,7 +409,8 @@ async fn session(host: &Host, offer: Notice) -> Result<()> {
         let web = super::web::Gateway::new(&host.state, host.web_config.as_deref());
         let socket = UnixStream::connect(crate::daemon::socket_path(&host.state)).await?;
         let (rx, mut tx) = socket.into_split();
-        up.send(&keys, br#"{"owner":true}"#).await?;
+        let ready = json!({"owner":true, "padding":up.padding});
+        up.send(&keys, ready.to_string().as_bytes()).await?;
         let (_responses, mut replies) = tokio::sync::mpsc::channel::<String>(8);
         let input = async {
             #[cfg(feature = "web")]
@@ -441,6 +478,7 @@ mod tests {
             key: B64.encode(public),
             signature: B64.encode(&signature),
             invite: None,
+            padding: true,
         };
         assert!(verify_device(&proof, &hash).is_ok());
         assert!(verify_device(&proof, &[8; 32]).is_err());

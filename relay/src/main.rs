@@ -20,7 +20,7 @@ use axum::{
     routing::{get, post},
 };
 use clap::Parser;
-use live::{Live, Offer};
+use live::{Live, Offer, Side};
 use registry::{Registration, Registry};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -45,6 +45,7 @@ enum Cli {
 struct Config {
     bind: SocketAddr,
     public_bind: Option<SocketAddr>,
+    public_path: Option<String>,
     state_dir: PathBuf,
     app_origins: Vec<String>,
     max_routes: Option<usize>,
@@ -53,6 +54,7 @@ struct Config {
 
 #[derive(Clone)]
 struct Relay {
+    side: Option<Side>,
     registration_token: Option<String>,
     registry: Arc<Mutex<Registry>>,
     live: Arc<Mutex<Live>>,
@@ -101,6 +103,23 @@ fn routers(
     if origins.is_empty() {
         return Err("app_origins must list at least one trusted Web origin".into());
     }
+    let prefix = config.public_path.as_deref().unwrap_or("");
+    if !prefix.is_empty()
+        && (!prefix.starts_with('/')
+            || prefix[1..].split('/').any(|segment| {
+                segment.is_empty()
+                    || !segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            }))
+    {
+        return Err("public_path must have the form /name or /group/name".into());
+    }
+    if config.public_bind.is_none() && !prefix.is_empty() {
+        return Err(
+            "public_path requires public_bind to keep the connector endpoints separate".into(),
+        );
+    }
     let cors = CorsLayer::new()
         .allow_origin(origins.clone())
         .max_age(Duration::from_secs(600))
@@ -114,7 +133,8 @@ fn routers(
             "Registration disabled. Set PRAXIS_RELAY_REGISTRATION_TOKEN to register new hosts."
         );
     }
-    let relay = Relay {
+    let mut relay = Relay {
+        side: config.public_bind.map(|_| Side::Connector),
         registration_token,
         registry: Arc::new(Mutex::new(Registry::open(
             &config.state_dir,
@@ -139,52 +159,92 @@ fn routers(
         .route("/v1/up", post(up).layer(DefaultBodyLimit::max(MAX_BATCH)));
     let browser = data
         .clone()
-        .route("/v1/open", post(open).layer(DefaultBodyLimit::max(1024)));
+        .route("/v1/open", post(open).layer(DefaultBodyLimit::max(1024)))
+        .route_layer(cors)
+        .route_layer(middleware::from_fn(move |req: Request, next: Next| {
+            let origin = req.headers().get(header::ORIGIN);
+            let allowed = origin.is_none_or(|v| origins.contains(v));
+            let preflight = req.method() == Method::OPTIONS;
+            let method = if req.uri().path().ends_with("/down") {
+                Method::GET
+            } else {
+                Method::POST
+            };
+            let valid = allowed
+                && if preflight {
+                    origin.is_some()
+                        && req
+                            .headers()
+                            .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+                            .is_some_and(|m| m == method.as_str())
+                } else {
+                    req.method() == method
+                };
+            async move {
+                if !valid {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                next.run(req).await
+            }
+        }));
     let host = if config.public_bind.is_some() {
         data
     } else {
         browser.clone()
     }
-    .route("/v1/register", post(register))
-    .route("/v1/control", get(control));
-    let serve = |router: Router<Relay>| {
-        let origins = origins.clone();
-        router
-            .layer(middleware::from_fn(move |req: Request, next: Next| {
-                let allowed = req
-                    .headers()
-                    .get(header::ORIGIN)
-                    .is_none_or(|v| origins.contains(v));
-                async move {
-                    if !allowed {
-                        return StatusCode::FORBIDDEN.into_response();
-                    }
-                    // Axum otherwise dispatches HEAD to GET, consuming the ticket.
-                    if req.method() == Method::HEAD {
-                        return StatusCode::METHOD_NOT_ALLOWED.into_response();
-                    }
-                    next.run(req).await
-                }
-            }))
-            .layer(cors.clone())
-            .layer(middleware::map_response(
-                |mut response: Response| async move {
-                    // Do not expose JSON extractor diagnostics or cache ticket responses.
-                    if response.status().is_client_error() {
-                        *response.body_mut() = Body::empty();
-                        response.headers_mut().remove(header::CONTENT_TYPE);
-                        response.headers_mut().remove(header::CONTENT_LENGTH);
-                    }
-                    response.headers_mut().insert(
-                        header::CACHE_CONTROL,
-                        HeaderValue::from_static("no-store, no-transform"),
-                    );
-                    response
-                },
-            ))
-            .with_state(relay.clone())
+    .merge(
+        Router::new()
+            .route("/v1/register", post(register))
+            .route("/v1/control", get(control))
+            .route_layer(middleware::from_fn(host_only)),
+    );
+    let public = if prefix.is_empty() {
+        browser
+    } else {
+        Router::new().nest(prefix, browser)
     };
-    Ok((serve(host), serve(browser)))
+    let host = host
+        .with_state(relay.clone())
+        .layer(middleware::from_fn(protect));
+    relay.side = Some(Side::Browser);
+    Ok((
+        host,
+        public.with_state(relay).layer(middleware::from_fn(protect)),
+    ))
+}
+
+async fn host_only(req: Request, next: Next) -> Response {
+    if req.headers().contains_key(header::ORIGIN) || req.method() == Method::OPTIONS {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(req).await
+}
+
+async fn protect(mut req: Request, next: Next) -> Response {
+    if let Some(auth) = req.headers_mut().get_mut(header::AUTHORIZATION) {
+        auth.set_sensitive(true);
+    }
+    // A HEAD request dispatched as GET would consume a download ticket.
+    let mut response = if req.method() == Method::HEAD || req.uri().query().is_some() {
+        StatusCode::NOT_FOUND.into_response()
+    } else {
+        next.run(req).await
+    };
+    // A rejected request and an unknown path have the same empty response,
+    // including Allow, Vary and CORS headers. Preserve operational errors for clients.
+    match response.status() {
+        StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS | StatusCode::PAYLOAD_TOO_LARGE => {
+            *response.body_mut() = Body::empty();
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+        }
+        status if status.is_client_error() => response = StatusCode::NOT_FOUND.into_response(),
+        _ => {}
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-transform"),
+    );
+    response
 }
 
 fn token() -> String {
@@ -235,21 +295,34 @@ struct Open {
     route: String,
 }
 
-async fn open(
-    State(relay): State<Relay>,
-    Json(request): Json<Open>,
-) -> Result<Json<Offer>, StatusCode> {
-    relay.live.lock().unwrap().open(&request.route).map(Json)
+async fn open(State(relay): State<Relay>, request: Request) -> Result<Json<Offer>, StatusCode> {
+    use axum::extract::FromRequest;
+    let Json(open) = tokio::time::timeout(
+        Duration::from_secs(5),
+        Json::<Open>::from_request(request, &()),
+    )
+    .await
+    .map_err(|_| StatusCode::NOT_FOUND)?
+    .map_err(|_| StatusCode::NOT_FOUND)?;
+    relay.live.lock().unwrap().open(&open.route).map(Json)
 }
 
 async fn down(State(relay): State<Relay>, headers: HeaderMap) -> Result<Response, StatusCode> {
-    let body = relay.live.lock().unwrap().down(bearer(&headers)?)?;
+    let body = relay
+        .live
+        .lock()
+        .unwrap()
+        .down(bearer(&headers)?, relay.side)?;
     Ok(streaming(body, "application/octet-stream"))
 }
 
 async fn up(State(relay): State<Relay>, request: Request) -> Result<StatusCode, StatusCode> {
     let headers = request.headers();
-    let upload = relay.live.lock().unwrap().upload(bearer(headers)?)?;
+    let upload = relay
+        .live
+        .lock()
+        .unwrap()
+        .upload(bearer(headers)?, relay.side)?;
     let sequence = headers
         .get(SEQUENCE)
         .and_then(|v| v.to_str().ok())

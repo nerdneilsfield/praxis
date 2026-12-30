@@ -40,6 +40,7 @@ async fn registration_survives_restart_and_tickets_forward_ordered_binary_batche
     let dir = tempfile::tempdir().unwrap();
     let mut config = Config {
         public_bind: None,
+        public_path: None,
         bind: "127.0.0.1:0".parse().unwrap(),
         state_dir: dir.path().into(),
         max_routes: Some(1),
@@ -68,11 +69,11 @@ async fn registration_survives_restart_and_tickets_forward_ordered_binary_batche
         .header(header::ORIGIN, "https://other.example")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(call(&app, foreign).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, foreign).await.status(), StatusCode::NOT_FOUND);
     let unauthorized = Request::post("/v1/register").body(Body::empty()).unwrap();
     assert_eq!(
         call(&app, unauthorized).await.status(),
-        StatusCode::UNAUTHORIZED
+        StatusCode::NOT_FOUND
     );
     let register = Request::post("/v1/register")
         .header(header::AUTHORIZATION, "Bearer registration")
@@ -84,7 +85,7 @@ async fn registration_survives_restart_and_tickets_forward_ordered_binary_batche
     config.public_bind = Some("127.0.0.1:0".parse().unwrap());
     let (app, public) = routers(&config, None).unwrap();
     let register = Request::post("/v1/register").body(Body::empty()).unwrap();
-    assert_eq!(call(&app, register).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, register).await.status(), StatusCode::NOT_FOUND);
     let request = Request::post("/v1/register").body(Body::empty()).unwrap();
     assert_eq!(call(&public, request).await.status(), StatusCode::NOT_FOUND);
     let bad = Request::post("/v1/open")
@@ -92,7 +93,7 @@ async fn registration_survives_restart_and_tickets_forward_ordered_binary_batche
         .body(Body::from("{}"))
         .unwrap();
     let error = call(&public, bad).await;
-    assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(error.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         error.headers()[header::CACHE_CONTROL],
         "no-store, no-transform"
@@ -106,7 +107,7 @@ async fn registration_survives_restart_and_tickets_forward_ordered_binary_batche
         )
         .body(Body::empty())
         .unwrap();
-    assert_eq!(call(&app, invalid).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&app, invalid).await.status(), StatusCode::NOT_FOUND);
     let private = Request::get("/v1/control")
         .header(header::AUTHORIZATION, format!("Bearer {secret}"))
         .body(Body::empty())
@@ -127,6 +128,12 @@ async fn registration_survives_restart_and_tickets_forward_ordered_binary_batche
     let a = browser["ticket"].as_str().unwrap();
     let b = connector["ticket"].as_str().unwrap();
     assert_ne!(a, b);
+    assert_eq!(upload(&public, b, 0, vec![1]).await, StatusCode::NOT_FOUND);
+    let wrong = Request::get("/v1/down")
+        .header(header::AUTHORIZATION, format!("Bearer {a}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(call(&app, wrong).await.status(), StatusCode::NOT_FOUND);
 
     assert_eq!(
         upload(&public, a, 0, vec![0; MAX_BATCH + 1]).await,
@@ -149,5 +156,5 @@ async fn registration_survives_restart_and_tickets_forward_ordered_binary_batche
     assert_eq!(first.next().await.unwrap().unwrap().as_ref(), &[7]);
     drop(first);
     assert!(second.next().await.is_none());
-    assert_eq!(upload(&app, b, 1, vec![1]).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(upload(&app, b, 1, vec![1]).await, StatusCode::NOT_FOUND);
 }

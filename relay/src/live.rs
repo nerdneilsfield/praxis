@@ -33,6 +33,12 @@ pub struct Offer {
     ticket: String,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Side {
+    Browser,
+    Connector,
+}
+
 pub struct Live {
     max_connections: usize,
     routes: HashMap<String, Control>,
@@ -43,9 +49,11 @@ struct Control {
     notices: mpsc::Sender<Bytes>,
     stream: Lease,
     pairs: Vec<[String; 2]>,
+    next_open: Instant,
 }
 
 struct Endpoint {
+    side: Side,
     incoming: Option<mpsc::Receiver<Bytes>>,
     outgoing: Arc<AsyncMutex<Upload>>,
     stream: Lease,
@@ -147,6 +155,7 @@ impl Live {
                 notices,
                 stream,
                 pairs: Vec::new(),
+                next_open: Instant::now(),
             },
         );
         body
@@ -164,7 +173,11 @@ impl Live {
             .iter()
             .filter(|pair| pair.iter().any(|key| self.tickets[key].incoming.is_some()))
             .count();
-        if self.tickets.len() / 2 >= self.max_connections
+        // Allow a full set of tabs at once, then replenish one opening per second.
+        // Count accepted opens even when a peer immediately drops its tickets.
+        let now = Instant::now();
+        if control.next_open > now + Duration::from_secs((CONNECTIONS - 1) as u64)
+            || self.tickets.len() / 2 >= self.max_connections
             || control.pairs.len() >= CONNECTIONS
             || pending >= PENDING
         {
@@ -186,16 +199,18 @@ impl Live {
             .try_send(notice.into())
             .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
 
+        control.next_open = control.next_open.max(now) + Duration::from_secs(1);
         let closed = control.stream.closed.child_token();
         let (to_browser, browser_rx) = mpsc::channel(QUEUE);
         let (to_connector, connector_rx) = mpsc::channel(QUEUE);
-        for (ticket, incoming, peer) in [
-            (&browser.ticket, browser_rx, to_connector),
-            (&connector.ticket, connector_rx, to_browser),
+        for (ticket, side, incoming, peer) in [
+            (&browser.ticket, Side::Browser, browser_rx, to_connector),
+            (&connector.ticket, Side::Connector, connector_rx, to_browser),
         ] {
             self.tickets.insert(
                 ticket.clone(),
                 Endpoint {
+                    side,
                     incoming: Some(incoming),
                     outgoing: Arc::new(AsyncMutex::new(Upload {
                         peer,
@@ -212,21 +227,25 @@ impl Live {
         Ok(browser)
     }
 
-    fn endpoint(&mut self, ticket: &str) -> Result<&mut Endpoint, StatusCode> {
+    fn endpoint(&mut self, ticket: &str, side: Option<Side>) -> Result<&mut Endpoint, StatusCode> {
         self.tickets
             .get_mut(ticket)
-            .filter(|ep| !ep.stream.expired())
+            .filter(|ep| side.is_none_or(|s| s == ep.side) && !ep.stream.expired())
             .ok_or(StatusCode::UNAUTHORIZED)
     }
 
-    pub fn down(&mut self, ticket: &str) -> Result<Body, StatusCode> {
-        let ep = self.endpoint(ticket)?;
+    pub fn down(&mut self, ticket: &str, side: Option<Side>) -> Result<Body, StatusCode> {
+        let ep = self.endpoint(ticket, side)?;
         let rx = ep.incoming.take().ok_or(StatusCode::CONFLICT)?;
         Ok(ep.stream.body(rx, false))
     }
 
-    pub fn upload(&mut self, ticket: &str) -> Result<Arc<AsyncMutex<Upload>>, StatusCode> {
-        Ok(self.endpoint(ticket)?.outgoing.clone())
+    pub fn upload(
+        &mut self,
+        ticket: &str,
+        side: Option<Side>,
+    ) -> Result<Arc<AsyncMutex<Upload>>, StatusCode> {
+        Ok(self.endpoint(ticket, side)?.outgoing.clone())
     }
 }
 
@@ -274,8 +293,8 @@ mod tests {
         let mut live = Live::new(128);
         let _control = live.control("route".into());
         let offer = live.open("route").unwrap();
-        let mut download = live.down(&offer.ticket).unwrap().into_data_stream();
-        let upload = live.upload(&offer.ticket).unwrap();
+        let mut download = live.down(&offer.ticket, None).unwrap().into_data_stream();
+        let upload = live.upload(&offer.ticket, None).unwrap();
         let mut upload = upload.lock().await;
         for seq in 0..QUEUE {
             upload
@@ -288,7 +307,7 @@ mod tests {
             .await;
         assert_eq!(result, Err(StatusCode::GATEWAY_TIMEOUT));
         assert!(download.next().await.is_none());
-        assert!(live.upload(&offer.ticket).is_err());
+        assert!(live.upload(&offer.ticket, None).is_err());
         assert!(live.open("route").is_ok());
     }
 
@@ -307,13 +326,13 @@ mod tests {
         tokio::time::advance(CLAIM_TIMEOUT).await;
         live.reap();
         let offer = live.open("route").unwrap();
-        let mut download = live.down(&offer.ticket).unwrap().into_data_stream();
+        let mut download = live.down(&offer.ticket, None).unwrap().into_data_stream();
         let new = live.control("route".into());
         assert!(download.next().await.is_none());
-        assert!(live.upload(&offer.ticket).is_err());
+        assert!(live.upload(&offer.ticket, None).is_err());
         drop(old);
         let fresh = live.open("route").unwrap();
         drop(new);
-        assert!(live.down(&fresh.ticket).is_err());
+        assert!(live.down(&fresh.ticket, None).is_err());
     }
 }

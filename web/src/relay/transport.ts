@@ -98,6 +98,7 @@ async function deviceProof(host: Host, hash: Uint8Array, invite?: string) {
     key: base64url(publicKey),
     signature: base64url(concat(new Uint8Array(ec), pqSignature)),
     invite,
+    padding: true,
   });
 }
 
@@ -239,10 +240,11 @@ export async function connect(
     ) {
       throw new HostAuthenticationError("主机后量子身份验证失败，请在主机上核对配对信息。");
     }
+    let padding = false;
     const write = messageWriter(keys.send, post, close, signal);
     // Outgoing traffic already keeps the peer's download alive, including during pairing.
     function send(json: string) {
-      write(json);
+      write(json, padding);
       clearTimeout(ping);
       ping = setTimeout(() => {
         try {
@@ -267,7 +269,7 @@ export async function connect(
     }
     if (typeof result.error === "string") throw new AccessDenied(result.error);
     switch (result.owner) {
-      case true: break;
+      case true: padding = result.padding === true; break;
       default: throw new Error("主机未确认配对，请重新配对。");
     }
     signal.throwIfAborted();
