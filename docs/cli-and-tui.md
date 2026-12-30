@@ -139,7 +139,7 @@
 | `praxis doctor [--json]` | 检查工作区、配置、项目信任、Daemon 与依赖工具，存在 `FAIL` 时退出码为 `1` |
 | `praxis init [--global] [--update]` | 创建当前项目还没有的 `.praxis/project.toml` 与根目录 `AGENTS.md`；`--global` 改为创建全局 `config.toml`、`AGENTS.md` 与空的 `skills/`，并在首次生成 `config.toml` 时自动探测本机已安装的外部 ACP Agent（覆盖 `opencode`、`kimi`、`command-code`、`agy`、`codex`、`claude`、`copilot`、`gemini`、`goose`、`qwen`、`factory-droid`、`cursor`、`traecli`、`kilo`、`minimax-code`、`auggie`、`cline`、`kiro`、`qoder`、`junie`、`codebuddy-code`、`devin`、`grok`、`hermes`、`vtcode`、`stakpak`、`amp`、`pi` 等）写入 `[agents.profiles.*]`。加入 `--update` 时将新增默认配置段与键值无损合并到已有配置文件中（同时补充新探测到的 ACP profile），保留已有注释与编辑 |
 | `praxis open <PATH[:LINE]> [--preview]` | 不创建会话、无需模型配置，直接在 TUI 文件工作台打开工作区文件；`--preview` 以浮层快看打开（按 `Enter` 固定为标签页）。配合 `--remote` 时需指定 `--workspace` |
-| `praxis acp` | 通过 stdio 启动 Agent Client Protocol 服务端。`session/new` 与 `session/load` 返回 `model`、`mode`、`effort` 与 `permissions` 配置项，编辑器用 `session/set_config_option` 修改，等同 TUI 的 `/model`、`/plan`、`/effort` 与 `/permissions`；计划获批使会话切回 build 或权限变更时，服务端发出配置项更新通知 |
+| `praxis acp` | 通过 stdio 启动 Agent Client Protocol 服务端。`session/new` 与 `session/load` 返回 `model`、`mode`、`effort`、`fast` 与 `permissions` 配置项，编辑器用 `session/set_config_option` 修改，等同 TUI 的 `/model`、`/plan`、`/effort`、`/fast` 与 `/permissions`；计划获批使会话切回 build 或权限变更时，服务端发出配置项更新通知 |
 | `praxis web [--bind <ADDR>] [--open]` | 启动嵌入式 Web UI 网关（`praxis-remote --remote <HOST> web` 同样支持）；支持 `--token`（`PRAXIS_WEB_TOKEN`）、`--no-auth`（`PRAXIS_WEB_NO_AUTH`）、`--unsafe-no-auth`（`PRAXIS_WEB_UNSAFE_NO_AUTH`）、`--trust-proxy`（`PRAXIS_WEB_TRUST_PROXY`）、`--trust-proxies <LIST>`（`PRAXIS_WEB_TRUST_PROXIES`，支持 IP/CIDR/域名）、`--trust-clients <LIST>`（别名 `--trust-client`，`PRAXIS_WEB_TRUST_CLIENTS`，局域网免密白名单）、`--allowed-origin <ORIGIN>`（可重复）、`--dev-origin <ORIGIN>`、`--allow-daemon-stop` 与 `--no-qr`。详见 [Web 工作台文档](design/web.md) |
 | `praxis host <COMMAND>` | 在运行中的模型代码内访问宿主（`output`、`history`、`process`、`jobs`、`skills`、`mcp`、`agent`、`session`、`handoff`、`schedule`、`web`、`sleep`、`memory`、`ports`）；在回合外调用会报错 |
 
@@ -258,6 +258,10 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 ### 斜杠命令
 
+`/effort` 显示推理强度和 Fast 状态，空闲时可就近切换 Fast。`/fast` 或 `/fast on` 开启，`/fast off` 关闭，`/fast default` 恢复模型默认值。上游决定是否加速及实际费用。外部 ACP 只支持其声明的档位。
+
+生图后用 `/artifacts <ID>` 查看归档，或 `/artifacts <ID> <本地路径>` 保存。配置与费用见[生图模型](configuration.md#单独配置生图模型)。
+
 输入框输入 `/` 会打开补全菜单，列出匹配的命令，并把当前选中项（默认第一项）的说明段落显示在菜单下方（暗色）；菜单打开时按 `Enter` 直接执行无参命令或应用 `/model` 候选，需要参数的命令则填入 `<cmd> ` 等待继续输入；继续输入参数（如 `/steer fix the test`）后菜单只保留该命令并继续显示它的说明，直到输入不再以该命令开头。垂直空间不足时先去掉说明，再缩短菜单。输入 `$` 会触发技能名补全（`↑`/`↓` 选择，`Tab`/`Enter` 插入 `$<name> `）。`/help` 仍按一行摘要列出全部命令。
 
 在 TUI 或 Web 输入 `/compact 保留实验结果和下一步`，原生会话把说明交给摘要模型。ACP 会话只向声明了 `/compact` 并接受参数的 Agent 发送这条指令。若命令不接受参数，可直接输入 `/compact`。`praxis session <ID> compact "保留实验结果"` 也使用同一入口。
@@ -272,7 +276,7 @@ ACP 会话可以补全外部 Agent 声明的命令。与内置命令重名时，
 | --- | --- |
 | 帮助与诊断 | `/help`、`/palette`（命令面板，`Ctrl+X k`）、`/doctor`、`/version`、`/quit`（别名 `/exit`） |
 | 状态与界面 | `/status`（分页显示 Daemon 的进程资源、活动时长、工作区与会话计数、各时间窗口用量，以及当前会话的模型、模式、上下文与费用；`--remote` 下显示远端 Daemon 状态）、`/sidebar [auto\|off\|compact\|full]`（切换右侧侧栏模式；`auto` 在 132 列显示窄版、180 列显示宽版）、`/images [auto\|halfblocks\|kitty\|sixel\|iterm2\|off]` |
-| 账户与模型 | `/login`（可选 `<provider> [--account <name>]` 或 `custom [<provider>] [--account <name>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models [refresh]`、`/model [<name>]`、`/effort [<level>]` |
+| 账户与模型 | `/login`（可选 `<provider> [--account <name>]` 或 `custom [<provider>] [--account <name>]`）、`/logout <provider> [--account <name>]`、`/auth use <provider> [--account <name>]`、`/auth status`、`/models [refresh]`、`/model [<name>]`、`/effort [<level>]`、`/fast [on|off|default]` |
 | 多会话与标签页 | `/new`、`/close`、`/board`、`/sessions [archived]`（别名 `/resume`；`archived` 参数或弹窗内 `Ctrl+A` 切换显示已归档会话）、`/archive [会话 ID]`、`/unarchive [会话 ID]`、`/agent [<profile>]`（打开已配置外部 ACP Agent 会话；无参打开选择器，同 `Ctrl+X a`）、`/name <名字>`、`/watches`、`/jobs`、`/worktree [<会话ID>]`（查看子会话隔离工作区起点、改动、未合入提交与作业）、`/schedule [<spec> <prompt>]`（`<spec>` 支持 `10m`、`every:30m`、`"cron:0 9 * * 1-5"`）、`/fork [<prompt>]`（带 `<prompt>` 时切换到分叉后立即把它作为分叉的第一条消息发送）、`/btw [<question>\|tab [prompt]\|fork [prompt]\|clear\|new]`（交互式多轮旁路对话浮层：无参打开或恢复、`<question>` 直接提问、`tab [prompt]` / `fork [prompt]` / `Ctrl+T` / 浮层 `/tab` 将旁路对话连同主历史派生为独立新标签页、`clear` / `new` 清空；`Ctrl+X b` 开合，`Esc` 收起后继续接收流式回答，动态行提示进度。每个标签页保留草稿、光标和阅读位置。`Ctrl+C` 取消请求，`Ctrl+R` 或 `/retry` 重试，`Ctrl+Y` 复制，`Ctrl+N` 新话题，`PgUp`/`PgDn` 滚动；不写入原会话历史、不影响运行中的回合，用量以 `purpose=btw` 计入总费用与 `/auto` 预算） |
 | 回合与收件箱控制 | `/cancel`、`/steer <text \| #seq \| #seq <text>>`、`/redirect <text \| #seq \| #seq <text>>`、`/interrupt [<text \| #seq \| #seq <text>>]`（无参同 `/cancel`，带参数同 `/redirect`）、`/queue [#seq <新内容> \| <text>]`（无参打开待交付队列面板，同 `Ctrl+X q`；`#seq <新内容>` 原位修改指定排队消息；`<text>` 排入队列）、`/requeue <seq> [新内容]`（支持 `seq` 或 `#seq`）、`/dequeue [seq]`（取回最近或指定序号待交付消息到草稿，支持 `#seq`）、`/drop [seq \| all]`（直接取消并丢弃待交付消息，不放回草稿；别名 `/delete`） |
 | 检索、导航与回溯 | `/find <关键词>`（在当前会话问题、回答、报告和错误中搜索，支持 `kind:`/`since:`/`until:`/`sort:`/`-排除`/`"短语"`，Enter 跳转、`Ctrl+P` 预览）、`/search [[--project <路径>] [--session <ID>] <关键词>]`（无参打开跨项目交互搜索，支持同上内联过滤语法与 `project:`/`group:`）、`/outline`（按回复倒序大纲搜索并跳转，`Ctrl+X o`）、`/jump <编号>`（用 `/outline` 中的回复编号跳转）、`/timeline`（会话时间轴，跳到回合、变更、错误或压缩原文）、`/source <seq>`（按 `/context history` 中的起始序号跳回原文）、`/sources`（查看本会话网络搜索来源与引用）、`/rewind`（选择历史回复并在新会话重新编辑原问题与图片，文件不回退）、`/recap [<会话ID>\|deep]`（快速回顾；`deep` 经计费的 `/btw` 旁路深度回顾并标注来源） |

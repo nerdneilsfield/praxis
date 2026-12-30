@@ -194,6 +194,12 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 只读查询由 Daemon 在 `spawn_blocking` 中通过只读 SQLite WAL 连接（带 `busy_timeout`）执行，不等待会话写锁，因此会话忙碌时仍立即返回。除 `praxis exec --foreground`、本机 `daemon status` 与无 Daemon 运行时的本机 `doctor` 外，客户端不直接打开状态库文件，本机与远程经过同一条协议路径。
 
+### Fast 与生图事件
+
+`control/apply` 的 `control` 接受 `{"set_fast":true}`、`{"set_fast":false}` 或 `{"set_fast":null}`。依次表示开启、显式关闭、恢复继承。需要 `control` 权限，忙碌时与 `set_effort` 一样返回 `busy`。原生 `session/show.fast` 表示请求档位，`fast_override` 为布尔值或 `null`。模型设置变更后，订阅端收到 `model_settings_changed`，可刷新当前主机的 `session/show`。外部 ACP 的可选值以 `acp_config_options` 为准。
+
+生图由回合内宿主操作 `images.generate` 发起。`artifact_added` 的 `generated_image=true` 表示可直接预览的生成结果，使用本会话的 `artifacts/read` 分片读取。`session/historyPage` 开启 `timeline` 后返回这些事件及带附件引用的原生 `model_output`。`model_usage.purpose=image` 单列生图用量，未知价格为 `null`，不更新聊天上下文和首 Token 延迟。
+
 ## 观察回调与持久作业
 
 `session/watch` 区分两类持久化回调（保存在 `watches` 表）：
@@ -298,4 +304,4 @@ praxis exec --remote devbox --workspace /srv/app "跑一下测试"
 - `agent/spawn`：新增可选 `profile`，支持原生会话派生外部 ACP 子会话，并在启动后同步继承的会话模式与有效权限。
 - 对于 `backend = "acp"`，`sessions/list` 和 `session/show` 中的 `acp_steer` 表示外部进程是否支持实时引导。列表省略该字段时按 `false` 处理。仅当值为 `true` 时，客户端才向正在运行的 ACP 消息回合发送 `inbox/steer`。传入 `turn_id` 可避免把迟到的消息发给下一回合。此字段由 Praxis 提供，ACP 初始化协议没有新增字段。
 - `sessions/list` 与 `session/show`：透出 `backend`、`backend_profile` 与 `archived_at`，ACP 会话的 `session/show` 附带 `acp_config_options`（活跃会话取实时选项，经 `AcpAgentKind` 按 Agent 增补权限/模式选项；非活跃会话回退读取历史记录的 `latest_acp_config_options`）。
-- `control/apply`：对 ACP 会话支持 `SetTodo`、`SetPermissions`，并将 `SetMode` / `SetModel` / `SetEffort` / `SetAcpConfig { config_id, value }` 映射到外部 Agent 声明的 `session/set_config_option`（同时保留旧版 `modes` 的 `SetSessionModeRequest` 兼容与伴随配置同步）；`SetPermissions` 与 `SetMode` 在 ACP 回合运行中返回 `busy`，`SetMode(Plan)` 同步下发只读约束。
+- `control/apply`：对 ACP 会话支持 `SetTodo`、`SetPermissions`，并将 `SetMode` / `SetModel` / `SetEffort` / `SetFast` / `SetAcpConfig { config_id, value }` 映射到外部 Agent 声明的 `session/set_config_option`（同时保留旧版 `modes` 的 `SetSessionModeRequest` 兼容与伴随配置同步）；`SetPermissions` 与 `SetMode` 在 ACP 回合运行中返回 `busy`，`SetMode(Plan)` 同步下发只读约束。

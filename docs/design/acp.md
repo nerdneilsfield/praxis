@@ -27,7 +27,7 @@
 
 ## 会话配置项
 
-`session/new` 与 `session/load` 的响应带四个下拉式 `configOptions`：`model`（类别 model，取模型目录里的 `<provider>/<id>`，当前模型不在目录里时补在最前）、`mode`（类别 mode，`build` 或 `plan`）、`effort`（类别 thought_level，`default` 加各推理强度）与 `permissions`（`read-only`、`low`、`auto`、`full-access`）。编辑器用 `session/set_config_option` 修改，`acp` 把它翻译成与 TUI 的 `/model`、`/plan`、`/effort`、`/permissions` 相同的 `control/apply`，再返回更新后的完整配置项；`effort` 取 `default` 时去掉会话级覆盖，回到配置文件的默认值。计划获批使会话从 `plan` 切回 `build` 或权限变更时，服务端主动通知编辑器更新配置项。
+`session/new` 与 `session/load` 的响应带五个下拉式 `configOptions`：`model`（类别 model，取模型目录里的 `<provider>/<id>`，当前模型不在目录里时补在最前）、`mode`（类别 mode，`build` 或 `plan`）、`effort`（类别 thought_level，`default` 加各推理强度）、`fast`（`default`、`on`、`off`）与 `permissions`（`read-only`、`low`、`auto`、`full-access`）。编辑器用 `session/set_config_option` 修改，`acp` 把它翻译成与 TUI 的 `/model`、`/plan`、`/effort`、`/fast`、`/permissions` 相同的 `control/apply`，再返回更新后的完整配置项；`effort` 取 `default` 时去掉会话级覆盖，回到配置文件的默认值。计划获批使会话从 `plan` 切回 `build` 或权限变更时，服务端主动通知编辑器更新配置项。
 
 ## 事件到 `session/update`
 

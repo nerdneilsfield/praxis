@@ -349,7 +349,9 @@ command = "if ! git diff --quiet --check; then echo 'whitespace errors: run carg
 
 目录中的模型统一以 `<provider>/<id>` 注册；通过 `[model].name`、`--model`、`PRAXIS_MODEL` 或 `/model` 选择时可传入 `<provider>/<id>`，当某个 `id` 在目录中唯一时可直接传 `<id>`。每个 provider 支持配置 `name`、`baseUrl`、`defaultModel`、`api`、`apiKey`、`apiKeyEnv`、`fast` 与 `headers`（为内置 provider 设置 `baseUrl` 时，该 provider 下未在 `models.json` 列出的内置模型也改用这个地址，密钥不会发往内置地址），单个模型条目可覆盖 `baseUrl`、`api` 与 `fast`，并配置 `name`、`contextWindow`、`maxTokens` 与 `cost`；未配置时先按[模型元数据](#上下文窗口与价格的默认来源)补齐，仍无数据时 `contextWindow` 取 `128000`、`maxTokens` 取 `16384`、价格为未知；`api` 可取 `"openai-responses"`、`"openai-completions"`、`"anthropic-messages"`、`"google-generative-ai"`（Gemini `generateContent`）、`"google-interactions"`（Gemini Interactions API）或 `"openai-codex-responses"`。
 
-### 为 provider 或单个模型开启 Fast
+### 会话 Fast 与模型默认值
+
+在空闲会话中输入 `/fast` 或 `/fast on` 开启，`/fast off` 显式关闭，`/fast default` 恢复继承。会话覆盖保存在当前会话，优先于模型和 provider。切换主模型时清除覆盖。显式关闭也会抑制备用模型的 Fast 请求，显式开启只作用于主模型，后台标题请求不继承显式开启。
 
 在 `models.json` 中设置布尔字段 `fast`。模型条目优先，省略时继承 provider 的设置，两处都省略时关闭。只想加速一个模型时，直接在该模型的 `id` 旁加上 `"fast": true` 即可。内置 provider 的默认值也适用于未在文件中列出的模型。
 
@@ -371,7 +373,7 @@ command = "if ! git diff --quiet --check; then echo 'whitespace errors: run carg
 }
 ```
 
-`praxis models` 在开启的条目旁显示 `· fast`。`praxis models --json` 与 `praxis.models()` 返回每个模型合并后的 `fast` 值。刷新自定义目录会保留仍在列表中的模型设置，新模型继承 provider 默认值。切换或故障转移到其他模型时，按目标模型自己的设置发送。
+`praxis models` 在开启的条目旁显示 `· fast`。`praxis models --json` 与 `praxis.models()` 返回每个模型合并后的 `fast` 值。刷新自定义目录会保留仍在列表中的模型设置，新模型继承 provider 默认值。模型目录不包含会话覆盖。
 
 Praxis 按 `api` 选择请求字段，保留原模型 ID 和推理强度。通过 magpie 等网关时，按 Praxis 连接网关所用的协议处理。
 
@@ -382,6 +384,40 @@ Praxis 按 `api` 选择请求字段，保留原模型 ID 和推理强度。通�
 | `google-generative-ai` | 请求体 `"serviceTier": "priority"` |
 
 `fast: false` 只让 Praxis 省略加速参数。网关仍可应用自己的默认策略。模型列表显示的是请求设置，实际档位、可用性、额外费用和限流由上游决定。费用估算沿用模型的 `cost`，不会自动套用加价倍数。
+
+### 单独配置生图模型
+
+将 `images` 合并到现有 `models.json` 顶层。示例中的模型 ID 和网关名称要换成账户实际可用的值，只保留需要的路由。图片输入能力与生图能力分别配置。当前聊天模型负责调用工具，生图模型不会因为列在 `images` 中而进入聊天菜单。
+
+```json
+{
+  "images": {
+    "default": "openai/gpt-image-1",
+    "models": {
+      "openai/gpt-image-1": "openai-images",
+      "xai/grok-imagine-image": "xai-images",
+      "google/gemini-2.5-flash-image": "google-generative-ai"
+    },
+    "magpie": ["magpie"]
+  }
+}
+```
+
+`images.models` 的键是 `provider/模型ID`，值选择请求协议。使用该 provider 的 `baseUrl`、API key 和请求头。OAuth 账户不能直接用作图片路由。`images.default` 可省略，省略时每次都要指定 `model`。未配置 Magpie 时删除 `magpie` 数组。
+
+| 协议 | 请求方式 |
+| --- | --- |
+| `openai-images` | 生成用 `/images/generations`，有参考图时用 `/images/edits` 上传 multipart |
+| `openai-responses` | `/responses` 调用 `image_generation` 工具，键中填写支持该工具的 Responses 主模型 ID |
+| `xai-images` | 生成或编辑使用 Images JSON 请求，优先获取 Base64 |
+| `google-generative-ai` | `generateContent` 只取最终图片，跳过思考草稿 |
+| `google-interactions` | `/interactions` 读取最终 `model_output` 中的图片 |
+
+Magpie 复用已配置的网关 provider，其 `baseUrl` 应指向 `/v1`。`await praxis.images.models()` 按需查询 `GET /v1/models?kind=image`。例如网关返回 `group/art`，则在 Praxis 里指定 `magpie/group/art`，发往网关的 ID 仍是 `group/art`。显式配置的静态路由按 `images.models` 直接调用。
+
+`await praxis.capabilities('images')` 显示当前权限、静态路由和默认值。它不会试用密钥或验证上游配额。仅在受信任工作区、允许写入和联网的原生会话中使用。远程 Bridge 来源、其他会话代发和钩子不能直接调用。修改配置后用 `/reload` 刷新。
+
+**费用与数据**　只有用户明确要求生图或编辑时才调用。例如 `await praxis.images.generate("画一棵水彩松树")`。用户指定本轮第一张附件时，可传 `reference=1`。工具会把提示词和指定图片发给所选上游，每次交付一张图，不会自动换供应商。取消或超时不能保证上游停止计费。图片以会话附件保存，未知费用保持未知。查看已有图片用 `praxis.show_image`，数据图表优先使用内联卡片。
 
 ### 密钥与请求头
 
