@@ -1,3 +1,4 @@
+import type { PinnedPort } from "../features/ports/presets";
 import { changePhase } from "../utils/activity";
 import { type BtwState, type BtwTurn, type Topic, emptyBtw, newTopic, restoreDiscussion, topicOf } from "../features/chat/discussion";
 import { useEffect } from "react";
@@ -76,11 +77,12 @@ export interface PinnedApp {
   id: string;
   title: string;
   kind: "port" | "html";
+  portTarget?: PinnedPort;
   url?: string;
   html?: string;
   createdAt: number;
 }
-export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "external" | "outline" | "fingerprint";
+export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "external" | "outline" | "fingerprint" | "toolbox";
 export type SidebarSessionFilter = "all" | "active" | "pinned" | "archived";
 export type TabKey = `session:${string}` | `terminal:${string}`;
 
@@ -3020,9 +3022,9 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
         createdAt: Date.now(),
       };
       const filtered =
-        app.kind === "port" && app.url
-          ? s.pinnedApps.filter((x) => !(x.kind === "port" && x.url === app.url))
-          : s.pinnedApps;
+        app.portTarget
+          ? s.pinnedApps.filter(x => x.portTarget?.id !== app.portTarget?.id || x.portTarget?.workspace !== app.portTarget?.workspace)
+          : s.pinnedApps.filter(x => !app.url || x.url !== app.url);
       const next = [nextItem, ...filtered];
       savePinnedApps(storage, next);
       return { pinnedApps: next };

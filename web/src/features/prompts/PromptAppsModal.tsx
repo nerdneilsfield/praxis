@@ -1,3 +1,4 @@
+import { FavoriteButton, useToolShelf, type ShelfItem } from "../../components/ToolShelf";
 import { enhancerTemplate } from "./enhancer";
 import { library, inferFields, recipeCategories, recipeSource, templateCategories, templateParts } from "./library";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -112,6 +113,8 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
   const [customRecipes, setCustomRecipes] = useState<PromptAppRecipe[]>(() => loadCustomRecipes());
   const allRecipes = useMemo(() => [...library, ...customRecipes], [customRecipes]);
 
+  const shelf = useToolShelf<ShelfItem>("prompts");
+  const [list, setList] = useState("全部");
   const [query, setQuery] = useState("");
   const [collection, setCollection] = useState("");
   const [category, setCategory] = useState("");
@@ -121,7 +124,9 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     const terms = query.trim().toLowerCase().split(/\s+/);
     const categories = new Map<string, number>();
     const authors = new Map<string, number>();
-    const visible = allRecipes.filter((r) => {
+    const subset = list === "全部" ? allRecipes : (list === "收藏" ? shelf.favorites : shelf.recent)
+      .flatMap(item => allRecipes.filter(r => r.id === item.id));
+    const visible = subset.filter((r) => {
       const source = recipeSource(r);
       const topics = recipeCategories(r);
       const matchesAuthor = !author || author === r.author;
@@ -140,7 +145,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
       return terms.every((term) => text.includes(term));
     });
     return { visible, categories, authors, sources };
-  }, [query, collection, category, author, allRecipes]);
+  }, [query, collection, category, author, allRecipes, list, shelf.favorites, shelf.recent]);
   const [selectedId, setSelectedId] = useState<string>(library[0].id);
   const [values, setValues] = useState<Record<string, string>>(() =>
     initialValuesForRecipe(library[0]),
@@ -220,6 +225,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
   };
 
   function resetFilters(nextCollection = "") {
+    setList("全部");
     setCollection(nextCollection);
     setCategory("");
     setAuthor("");
@@ -358,6 +364,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
 
   const handleInsertToComposer = () => {
     if (!renderedPrompt || !validateRequiredFields()) return;
+    if (activeRecipe) shelf.remember({ id:activeRecipe.id, name:activeRecipe.name });
     if (onInsert) {
       onInsert(renderedPrompt);
     } else {
@@ -368,6 +375,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
 
   const handleSendDirectly = () => {
     if (!renderedPrompt || !validateRequiredFields()) return;
+    if (activeRecipe) shelf.remember({ id:activeRecipe.id, name:activeRecipe.name });
     onRun(renderedPrompt, { ...runOpts, autoSend: true });
     onClose();
   };
@@ -461,6 +469,11 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
             </div>
 
             <div className="mb-2 grid grid-cols-2 gap-1.5 px-2 text-xs">
+              <div className="col-span-2 flex gap-1">
+                {["全部", "收藏", "最近使用"].map(name => <button type="button" key={name} aria-pressed={list === name}
+                  className="min-h-8 flex-1 rounded-md hover:bg-[var(--bg-hover)] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]"
+                  onClick={() => {setList(name); setCreating(false);}}>{name}</button>)}
+              </div>
               <input
                 type="search"
                 placeholder="搜索作者、分类、模板或原文"
@@ -545,6 +558,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                       </div>
                       {!r.author && <div className="mt-1 line-clamp-2 text-[11px] text-[var(--text-muted)]">{r.description}</div>}
                     </button>
+                    <FavoriteButton name={r.name} active={shelf.has(r.id)} onToggle={()=>shelf.favorite({id:r.id,name:r.name}, !shelf.has(r.id))}/>
                     {!r.builtin && (
                       <button
                         type="button"

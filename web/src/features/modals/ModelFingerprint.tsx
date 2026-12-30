@@ -1,3 +1,4 @@
+import { PresetPicker, useToolShelf, type ShelfItem } from "../../components/ToolShelf";
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Fingerprint, LoaderCircle, RefreshCw, Square } from "lucide-react";
@@ -14,12 +15,14 @@ const muted = "text-xs leading-5 text-[var(--text-muted)]";
 
 export function ModelFingerprint({workspace, initialProfile}: {workspace?: string; initialProfile?: string | null}) {
   const {client} = useConnection();
-  const [acp, setAcp] = useState(!!initialProfile);
-  const [selected, setSelected] = useState("");
-  const [profileId, setProfile] = useState(initialProfile ?? "");
+  const shelf = useToolShelf<ShelfItem & {profile?:string; model:string; quick:boolean; match?:string}>("fingerprint");
+  const last = shelf.recent[0];
+  const [acp, setAcp] = useState(!!(initialProfile || last?.profile));
+  const [selected, setSelected] = useState(last && !last.profile ? last.model : "");
+  const [profileId, setProfile] = useState(initialProfile || last?.profile || "");
   const [choices, setChoices] = useState<EventOf<"acp_models">>();
-  const [acpModel, setAcpModel] = useState("");
-  const [quick, setQuick] = useState(false);
+  const [acpModel, setAcpModel] = useState(last?.profile && (!initialProfile || initialProfile === last.profile) ? last.model : "");
+  const [quick, setQuick] = useState(last?.quick ?? false);
   const [busy, setBusy] = useState<FingerprintAction["type"]>();
   const [version, setVersion] = useState("");
   const [samples, setSamples] = useState<EventOf<"sample">[]>([]);
@@ -36,6 +39,13 @@ export function ModelFingerprint({workspace, initialProfile}: {workspace?: strin
   const profile = profileId || agents[0]?.id || "";
   const source = acp ? profiles : native;
   const total = quick ? 1 : 3;
+  const target = acp ? profile : model;
+  const available = acp ? agents.some(a=>a.id === profile) : models.some(m=>m.key === model);
+  const preset = {
+    id:JSON.stringify([acp, target, acp ? acpModel : "", quick]),
+    name:`${acp ? `ACP · ${profile} · ${acpModel || "默认"}` : model} · ${quick ? "初筛" : "标准"}`,
+    model:acp ? acpModel : model, profile:acp ? profile : undefined, quick,
+  };
 
   function clear() {
     setSamples([]); setResult(undefined); setError(""); setNotice("");
@@ -69,7 +79,9 @@ export function ModelFingerprint({workspace, initialProfile}: {workspace?: strin
           setChoices(event); setAcpModel(event.current ?? "");
           break;
         case "sample": setSamples(prev => [...prev, event]); return;
-        case "result": setResult(event); setNotice(""); break;
+        case "result":
+          shelf.remember({...preset, match:event.matches[0]?.name || event.matches[0]?.model});
+          setResult(event); setNotice(""); break;
         case "error": setError(event.message); setNotice(""); break;
       }
       stop();
@@ -79,11 +91,16 @@ export function ModelFingerprint({workspace, initialProfile}: {workspace?: strin
       if (active.current === request) { stop(); setError(String(err)); }
     });
   }
-  const target = acp ? profile : model;
   const status = busy === "acp_models" ? "正在读取 ACP 模型" : busy === "update" ? "正在更新指纹库"
     : busy ? (notice ? `采样 ${samples.length} / ${total}` : "正在加载指纹库") : notice;
   return <div className="space-y-4 p-4 text-[13px]">
     <fieldset disabled={!!busy} className="min-w-0 space-y-3">
+      <PresetPicker shelf={shelf} item={available ? preset : null} label="检测预设" onPick={p=>{
+        clear();setAcp(!!p.profile);setQuick(p.quick);setChoices(undefined);
+        if (p.profile) {setProfile(p.profile);setAcpModel(p.model);} else setSelected(p.model);
+        const lastMatch = shelf.recent.find(x => x.id === p.id)?.match;
+        if (lastMatch) setNotice(`上次首位候选 ${lastMatch}`);
+      }}/>
       <div className="flex gap-1 rounded-lg bg-[var(--bg-input)] p-1" role="group" aria-label="检测来源">
         <button className={tab} aria-pressed={!acp} onClick={() => {clear(); setAcp(false);}}>原生模型</button>
         <button className={tab} aria-pressed={acp} onClick={() => {clear(); setAcp(true);}}>临时 ACP 会话</button>
@@ -96,12 +113,12 @@ export function ModelFingerprint({workspace, initialProfile}: {workspace?: strin
             {!agents.length && <option value="">{profiles.isLoading ? "正在加载…" : "未找到 ACP Agent"}</option>}
             {agents.map(a => <option key={a.id} value={a.id}>{a.name || a.id}</option>)}
           </select>
-          <button className={`${link} shrink-0`} disabled={!profile} onClick={() => start({type:"acp_models",profile})}>读取模型</button>
+          <button className={`${link} shrink-0`} disabled={!available} onClick={() => start({type:"acp_models",profile})}>读取模型</button>
         </div>
         <select className={field} aria-label="ACP 模型" disabled={!choices || !Object.keys(choices.models).length}
           value={acpModel} onChange={e => {clear(); setAcpModel(e.target.value);}}>
           <option value="">使用 Agent 默认模型</option>
-          {choices?.current && !(choices.current in choices.models) && <option value={choices.current}>{choices.current}</option>}
+          {acpModel && !choices?.models[acpModel] && <option value={acpModel}>{acpModel}</option>}
           {Object.entries(choices?.models ?? {}).map(([id,name]) => <option key={id} value={id}>{name === id ? id : `${name} · ${id}`}</option>)}
         </select>
         <p className={muted}>{choices && !Object.keys(choices.models).length && "该 Agent 未提供可切换的模型。"}读取模型会启动一次临时会话。每次采样都在新目录里新建会话，不注入 Praxis 工具。外部 Agent 可能保留自己的记录。</p>
@@ -109,6 +126,7 @@ export function ModelFingerprint({workspace, initialProfile}: {workspace?: strin
         {!models.length && <option value="">{native.isLoading ? "正在读取模型…" : "暂无可用模型"}</option>}
         {models.map(m => <option key={m.key}>{m.key}</option>)}
       </select>}
+      {target && !source.isLoading && !available && <p role="alert">预设目标 {target} 已不可用，请重新选择。</p>}
       {source.error && <p role="alert" className="text-[var(--danger)]">{source.error.message}</p>}
       <div className="flex items-center gap-4">
         {[false,true].map(one => <label key={String(one)} className="inline-flex min-h-8 cursor-pointer items-center gap-1.5">
@@ -119,7 +137,7 @@ export function ModelFingerprint({workspace, initialProfile}: {workspace?: strin
     </fieldset>
     <div className="flex flex-wrap items-center gap-2">
       {busy ? <button className={link} onClick={() => {stop(); setNotice("已停止");}}><Square size={13}/>停止</button>
-        : <button disabled={!target} className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 font-medium text-[var(--text-inverse)] disabled:opacity-50"
+        : <button disabled={!available} className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 font-medium text-[var(--text-inverse)] disabled:opacity-50"
           onClick={() => start(acp ? {type:"acp",profile,model:acpModel || null,quick} : {type:"detect",model,quick})}>
           <Fingerprint size={16}/>开始检测
         </button>}

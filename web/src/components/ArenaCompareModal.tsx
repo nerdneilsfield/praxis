@@ -1,3 +1,4 @@
+import { PresetPicker, useToolShelf, type ShelfItem } from "./ToolShelf";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -100,6 +101,8 @@ function combineSlotText(slot: ArenaSlotState): string {
   return slot.committedText || slot.streamText;
 }
 
+type ArenaPreset = ShelfItem & { modelA: string; modelB: string; prompt?: string };
+
 export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
   open,
   workspace,
@@ -110,9 +113,12 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
   const selectSession = useAppStore((s) => s.selectSession);
   const setViewMode = useAppStore((s) => s.setViewMode);
 
-  const [modelA, setModelA] = useState("");
-  const [modelB, setModelB] = useState("");
+  const shelf = useToolShelf<ArenaPreset>("arena",workspace);
+  const [modelA, setModelA] = useState(shelf.recent[0]?.modelA ?? "");
+  const [modelB, setModelB] = useState(shelf.recent[0]?.modelB ?? "");
   const [prompt, setPrompt] = useState("");
+  const pair: ArenaPreset = {modelA, modelB, name:`${modelA} × ${modelB}`, id:JSON.stringify([modelA,modelB])};
+  const preset = prompt.trim() ? {...pair, prompt, id: JSON.stringify([modelA,modelB,prompt]), name:`${prompt.trim().slice(0,28)} · ${pair.name}`} : pair;
   const [starting, setStarting] = useState(false);
 
   const [slotA, setSlotA] = useState<ArenaSlotState>(() => createInitialSlot());
@@ -377,6 +383,7 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
         runSide("A", modelA, promptText, gen),
         runSide("B", modelB, promptText, gen),
       ]);
+      shelf.remember(pair);
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     } finally {
       if (runGenRef.current === gen) {
@@ -454,6 +461,13 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
           className="shrink-0 space-y-2.5 border-b p-3 text-xs"
           style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
         >
+          <fieldset disabled={isRunning} className="min-w-0">
+            <PresetPicker shelf={shelf} label="对比预设" item={modelA && modelB ? preset : null} onPick={p=>{
+              if (![p.modelA,p.modelB].every(id=>models.some(m=>m.key===id))) {pushToast("warn","预设中的模型不在当前目录");return;}
+              setModelA(p.modelA);setModelB(p.modelB);if(p.prompt != null) setPrompt(p.prompt);
+            }}/>
+            {!!prompt.trim() && <p className="mt-1 text-[var(--text-muted)]">点星标会同时保存当前提示词和模型组合。</p>}
+          </fieldset>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <label className="flex items-center gap-2">
               <span className="mono shrink-0 font-semibold" style={{ color: "var(--accent)" }}>

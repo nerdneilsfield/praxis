@@ -1,3 +1,6 @@
+import { useQuery } from "@tanstack/react-query";
+import { rpc } from "../rpc/connection";
+import { forwardPort, pinTarget, proxyPath } from "../features/ports/presets";
 import { workspaceUrl } from "@/rpc/workspaceUrl";
 import React, { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
@@ -121,11 +124,31 @@ export const PinnedAppsModal: React.FC<PinnedAppsModalProps> = ({ open, onClose 
     return pinnedApps.find((a) => a.id === selectedId) ?? pinnedApps[0];
   }, [pinnedApps, selectedId]);
 
+  const target = activeApp?.portTarget;
+  const legacy = activeApp?.url?.match(/^\/api\/ports\/([^/]+)(\/.*)?$/);
+  const ports = useQuery({
+    queryKey: ["ports-list"], queryFn: () => rpc.call("ports/list", {}),
+    enabled: open && !!(target || legacy), refetchOnMount: "always",
+  });
+  const forwarded = ports.data?.ports.find(item => target
+    ? item.port === target.port && (item.session_id ?? null) === (target.sessionId ?? null)
+    : item.id === legacy?.[1]);
+  const url = target ? (forwarded && proxyPath(forwarded.id, target.path)) : legacy && !forwarded ? undefined : activeApp?.url;
+  const [starting, setStarting] = useState(false);
   useEffect(() => {
-    if (activeApp && activeApp.id !== selectedId) {
-      setSelectedId(activeApp.id);
-    }
-  }, [activeApp, selectedId]);
+    setViewport(target?.viewport ?? "desktop");
+  }, [activeApp?.id]);
+
+  async function restore() {
+    if (!target) return;
+    setStarting(true);
+    try {
+      await forwardPort(target, target.workspace, target.sessionId);
+      await ports.refetch();
+    } catch (err) {
+      useAppStore.getState().pushToast("error", `重新转发失败 ${String(err)}`);
+    } finally { setStarting(false); }
+  }
 
   if (!open || typeof document === "undefined") {
     return null;
@@ -170,7 +193,7 @@ export const PinnedAppsModal: React.FC<PinnedAppsModalProps> = ({ open, onClose 
                 <ResponsiveViewportBar value={viewport} onChange={setViewport} />
                 <button
                   type="button"
-                  onClick={() => setReloadNonce((n) => n + 1)}
+                  onClick={() => { if (target || legacy) void ports.refetch(); setReloadNonce(n => n + 1); }}
                   className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
                   style={{ borderColor: "var(--border-default)" }}
                   title="重新加载"
@@ -178,10 +201,10 @@ export const PinnedAppsModal: React.FC<PinnedAppsModalProps> = ({ open, onClose 
                   <RefreshCw size={12} />
                   <span>刷新</span>
                 </button>
-                {activeApp.kind === "port" && isSafePortUrl(activeApp.url) && (
+                {activeApp.kind === "port" && isSafePortUrl(url) && (
                   <button
                     type="button"
-                    onClick={() => window.open(workspaceUrl(activeApp.url!.trim()), "_blank", "noopener,noreferrer")}
+                    onClick={() => window.open(workspaceUrl(url.trim()), "_blank", "noopener,noreferrer")}
                     className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
                     style={{ borderColor: "var(--border-default)" }}
                     title="在新标签页打开"
@@ -217,10 +240,10 @@ export const PinnedAppsModal: React.FC<PinnedAppsModalProps> = ({ open, onClose 
             </div>
           </div>
         ) : (
-          <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[240px_1fr]">
+          <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] md:grid-cols-[240px_minmax(0,1fr)] md:grid-rows-1">
             {/* Left sidebar */}
             <aside
-              className="flex flex-col border-b md:border-r md:border-b-0"
+              className="flex min-h-0 max-h-[26dvh] flex-col border-b md:max-h-none md:border-r md:border-b-0"
               style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
             >
               <div
@@ -277,12 +300,12 @@ export const PinnedAppsModal: React.FC<PinnedAppsModalProps> = ({ open, onClose 
                             >
                               {app.kind === "port" ? "端口" : "HTML"}
                             </span>
-                            {app.url && (
+                            {(app.portTarget || app.url) && (
                               <span
                                 className="mono truncate text-[10px]"
                                 style={{ color: "var(--text-muted)" }}
                               >
-                                {app.url}
+                                {app.portTarget ? `:${app.portTarget.port}${app.portTarget.path}` : app.url}
                               </span>
                             )}
                           </div>
@@ -326,16 +349,32 @@ export const PinnedAppsModal: React.FC<PinnedAppsModalProps> = ({ open, onClose 
                       title={activeApp.title}
                       className="h-full w-full border-0 bg-white"
                     />
-                  ) : isSafePortUrl(activeApp.url) ? (
+                  ) : isSafePortUrl(url) ? (
                     <iframe
                       key={`${activeApp.id}-${reloadNonce}`}
-                      src={workspaceUrl(activeApp.url.trim())}
+                      src={workspaceUrl(url.trim())}
                       title={activeApp.title}
                       className="h-full w-full border-0 bg-white"
                     />
                   ) : (
-                    <div className="flex h-full items-center justify-center p-6 text-center text-xs text-red-600">
-                      无效或不受支持的端口 URL，已拒绝加载。
+                    <div className="flex h-full flex-col items-center justify-center gap-3 bg-[var(--bg-surface)] p-6 text-center text-xs">
+                      {ports.isFetching ? "正在读取转发…" : ports.error ? ports.error.message : target ? <>
+                        <span>端口 {target.port} 的转发已关闭</span>
+                        <button className="rounded-lg bg-[var(--accent)] px-3 py-2 text-[var(--text-inverse)]" disabled={starting} onClick={() => void restore()}>重新转发并打开</button>
+                      </> : legacy ? <>
+                        <span>旧链接已失效，请选择对应的运行中端口</span>
+                        <select aria-label="重新关联端口" className="max-w-full rounded border bg-[var(--bg-input)] p-2" value="" onChange={e => {
+                          const item = ports.data?.ports.find(x => x.id === e.target.value);
+                          if (!item) return;
+                          const store = useAppStore.getState();
+                          store.pinApp({kind:"port",title:activeApp.title,portTarget:pinTarget(item,legacy[2] || "/",viewport)});
+                          unpinApp(activeApp.id);
+                          setSelectedId(null);
+                        }}>
+                          <option disabled value="">选择已转发端口</option>
+                          {ports.data?.ports.map(p => <option key={p.id} value={p.id}>:{p.port} {p.label} {p.workspace}</option>)}
+                        </select>
+                      </> : "无效或不受支持的端口 URL，已拒绝加载。"}
                     </div>
                   )}
                 </div>

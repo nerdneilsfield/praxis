@@ -1,3 +1,5 @@
+import { pinTarget } from "./features/ports/presets";
+import { Toolbox } from "./components/Toolbox";
 import { secondaryTitle, sessionTitle } from "./utils/sessionTitle";
 import { workspaceUrl } from "@/rpc/workspaceUrl";
 import { contextMeter } from "./utils/contextMeter";
@@ -24,6 +26,7 @@ import {
   ArrowUpRight,
   ArrowLeftRight,
   BookOpen,
+  BriefcaseBusiness,
   ChevronDown,
   Columns2,
   Command,
@@ -221,6 +224,8 @@ const GLOBAL_PALETTE_COMMANDS = new Set([
   "/committee",
   "/handoff-open",
   "/distill-wizard",
+  "/toolbox",
+  "/ports",
   "/scripts",
   "/split",
 ]);
@@ -260,12 +265,6 @@ const NativeBrowserErrorBadge: React.FC = () => {
     </span>
   );
 };
-
-interface SplitPortItem {
-  id: string;
-  port: number;
-  label?: string | null;
-}
 
 const SplitSecondarySessionPane: React.FC<{
   sessionId: string;
@@ -431,24 +430,11 @@ const SplitSecondaryPortPane: React.FC<{
     setUrlInput(url ?? "");
   }, [url]);
 
-  const { data: portsRaw, refetch } = useQuery({
+  const { data, refetch } = useQuery({
     queryKey: ["ports-list"],
-    queryFn: () =>
-      (
-        conn.client as unknown as {
-          call: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
-        }
-      ).call("ports/list", {}),
-    staleTime: 10_000,
+    queryFn: () => conn.client.call("ports/list", {}),
   });
-
-  const ports = useMemo<SplitPortItem[]>(() => {
-    if (Array.isArray(portsRaw)) return portsRaw as SplitPortItem[];
-    if (portsRaw && typeof portsRaw === "object" && Array.isArray((portsRaw as { ports?: unknown }).ports)) {
-      return (portsRaw as { ports: SplitPortItem[] }).ports;
-    }
-    return [];
-  }, [portsRaw]);
+  const ports = data?.ports ?? [];
 
   const rawEffectiveUrl = (url ?? "").trim();
   const effectiveUrl = isAllowedPortPreviewUrl(rawEffectiveUrl) ? rawEffectiveUrl : "";
@@ -476,6 +462,8 @@ const SplitSecondaryPortPane: React.FC<{
             }}
           >
             <option value="">选择已转发端口...</option>
+            {effectiveUrl && !ports.some(p => `/api/ports/${encodeURIComponent(p.id)}/` === effectiveUrl) &&
+              <option value={effectiveUrl}>{title || effectiveUrl}</option>}
             {ports.map((p) => {
               const portUrl = `/api/ports/${encodeURIComponent(p.id)}/`;
               return (
@@ -2731,6 +2719,7 @@ export const App: React.FC = () => {
         }}
       />
 
+      <button type="button" aria-label="工具箱" title="工具箱" onClick={() => setActiveModal("toolbox")}><BriefcaseBusiness size={16}/></button>
       <WorkbenchMenu
         connectionState={connectionState} connColor={connColor} pinnedAppsCount={pinnedApps.length}
         onCommand={() => { leaveSidebarBot(); setActiveModal("palette"); }} onPair={() => setPairOpen(true)}
@@ -3987,7 +3976,7 @@ export const App: React.FC = () => {
                       }}
                     />
                   ) : rightDrawerTab === "ports" ? (
-                    <PortsPanel sessionId={activeSessionId} workspace={activeWorkspace} />
+                    <PortsPanel key={activeWorkspace} sessionId={activeSessionId} workspace={activeWorkspace} />
                   ) : rightDrawerTab === "browser" && desktopBridge?.supportsNativeBrowser ? (
                     <NativeBrowserPanel
                       sessionId={activeSessionId}
@@ -3999,6 +3988,7 @@ export const App: React.FC = () => {
                     />
                   ) : rightDrawerTab === "scripts" ? (
                     <WorkspaceScriptsPanel
+                      key={activeWorkspace}
                       workspace={activeWorkspace}
                       sessionId={activeSessionId}
                       onOpenTerminalTab={(terminalId) => {
@@ -4075,7 +4065,14 @@ export const App: React.FC = () => {
       </nav>
 
       {/* Modals (mounted on demand) */}
-      {activeModal !== null && (
+      {activeModal === "toolbox" ? (
+        <Toolbox
+          openPanel={tab => { leaveSidebarBot(); openRightTab(tab); }}
+          onTerminal={() => { leaveSidebarBot(); void createStandaloneTerminal(); }}
+          onPrompts={() => window.dispatchEvent(new CustomEvent("praxis:open-prompts"))}
+          onArena={() => setArenaOpen(true)} onPinned={() => setPinnedAppsOpen(true)}
+          onAutomations={() => setAutomationsOpen(true)} />
+      ) : activeModal !== null && (
         <Suspense fallback={null}>
           <Modals key={activeModal}
             onJumpToSeq={(sid, seq) => void conn.sync.jumpToSeq(sid, seq)}
@@ -4094,6 +4091,7 @@ export const App: React.FC = () => {
       {arenaOpen && (
         <Suspense fallback={null}>
           <ArenaCompareModal
+            key={activeProjectWorkspace}
             open={arenaOpen}
             workspace={activeProjectWorkspace}
             onClose={() => setArenaOpen(false)}
@@ -4256,13 +4254,17 @@ export const App: React.FC = () => {
                   />
                   <button
                     type="button"
-                    onClick={() => {
-                      conn.store.getState().pinApp({
-                        title: portPreview.label || portPreview.url,
-                        kind: "port",
-                        url: portPreview.url,
-                      });
-                      conn.store.getState().pushToast("ok", "已固定到微应用");
+                    onClick={async () => {
+                      const match = portPreview.url.match(/^\/api\/ports\/([^/]+)(\/.*)?$/);
+                      try {
+                        const item = match && (await conn.client.call("ports/list", {})).ports.find(p => p.id === match[1]);
+                        conn.store.getState().pinApp({
+                          title: portPreview.label || item?.label || (item ? `端口 ${item.port}` : portPreview.url),
+                          kind: "port",
+                          ...(item ? { portTarget: pinTarget(item, match[2] || "/", portPreviewViewport) } : { url: portPreview.url }),
+                        });
+                        conn.store.getState().pushToast("ok", "已固定到微应用");
+                      } catch (err) { conn.store.getState().pushToast("error", String(err)); }
                     }}
                     className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
                     style={{ borderColor: "var(--border-default)" }}

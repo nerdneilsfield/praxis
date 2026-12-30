@@ -1,3 +1,5 @@
+import { FavoriteButton, useToolShelf, type ShelfItem } from "../../components/ToolShelf";
+import { forwardPort, portPreset, usePortPresets } from "../ports/presets";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -252,6 +254,10 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
   const selectSession = useAppStore((s) => s.selectSession);
   const pushToast = useAppStore((s) => s.pushToast);
 
+  const shelf = useToolShelf<ShelfItem & {args?:string}>("scripts",workspace);
+  const ports = usePortPresets(workspace);
+  const [args, setArgs] = useState<Record<string,string>>({});
+  const [expanded, setExpanded] = useState("");
   const [subTab, setSubTab] = useState<"scripts" | "profiles">("scripts");
 
   // Discovered workspace scripts
@@ -398,10 +404,8 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
 
   const acpProfiles = useMemo(() => acpProfilesData?.profiles ?? [], [acpProfilesData]);
 
-  const allScripts = useMemo(
-    () => [...customScripts, ...discoveredScripts],
-    [customScripts, discoveredScripts],
-  );
+  const allScripts = [...customScripts, ...discoveredScripts].sort((a,b) => Number(shelf.has(b.id))-Number(shelf.has(a.id)));
+  const argumentsFor = (script:WorkspaceScriptItem) => args[script.id] ?? shelf.favorites.find(x=>x.id===script.id)?.args ?? "";
 
   const handleRunScript = async (script: WorkspaceScriptItem) => {
     if (!workspace) {
@@ -417,10 +421,12 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
         cols: 120,
         rows: 32,
       });
+      const extra = argumentsFor(script).trim();
       await rpc.call("terminal/write", {
         terminal_id: info.terminal_id,
-        data_base64: encodeUtf8Base64(`${script.command}\n`),
+        data_base64: encodeUtf8Base64(`${script.command}${extra ? ` ${extra}` : ""}\n`),
       });
+      shelf.remember({id:script.id,name:script.name});
       openTerminalTab({
         id: info.terminal_id,
         title: info.title || script.name,
@@ -442,16 +448,9 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
     }
     setForwardingId(script.id);
     try {
-      await (
-        rpc as unknown as {
-          call: (method: string, params: Record<string, unknown>) => Promise<unknown>;
-        }
-      ).call("ports/forward", {
-        port: portNum,
-        label: script.name,
-        session_id: sessionId || undefined,
-        workspace: workspace || undefined,
-      });
+      const preset = portPreset(portNum,script.name);
+      await forwardPort(preset, workspace,sessionId);
+      ports.remember(preset);
       setPortPromptScriptId(null);
       pushToast("ok", `已转发端口 127.0.0.1:${portNum} (${script.name})`);
     } catch (err) {
@@ -723,6 +722,9 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
               </form>
             )}
 
+            {shelf.recent.length > 0 && <div className="flex flex-wrap items-center gap-1">最近使用
+              {shelf.recent.map(r => allScripts.some(s=>s.id===r.id) && <button key={r.id} className="max-w-full truncate rounded-md bg-[var(--bg-hover)] px-2 py-1.5" onClick={()=>{setExpanded(r.id);document.getElementById(`script-${r.id}`)?.scrollIntoView({block:"nearest"});}}>{r.name}</button>)}
+            </div>}
             {allScripts.length === 0 && !loadingScripts ? (
               <div
                 className="rounded-lg border border-dashed py-8 text-center text-[11px]"
@@ -734,11 +736,14 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
               <div className="space-y-2">
                 {allScripts.map((script) => {
                   const isRunning = runningScriptId === script.id;
+                  const favorite = shelf.favorites.find(x=>x.id===script.id);
+                  const extra = argumentsFor(script);
+                  const preset = script.port && portPreset(script.port,script.name);
                   const isPortPrompting = portPromptScriptId === script.id;
                   const isForwarding = forwardingId === script.id;
                   return (
                     <div
-                      key={script.id}
+                      key={script.id} id={`script-${script.id}`}
                       className="space-y-1.5 rounded-lg border p-2.5"
                       style={{
                         borderColor: "var(--border-subtle)",
@@ -777,7 +782,7 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
                             style={{ color: "var(--text-secondary)" }}
                             title={script.description || script.command}
                           >
-                            {script.command}
+                            {script.command} {extra}
                             {script.description && script.description !== script.command
                               ? ` — ${script.description}`
                               : ""}
@@ -785,7 +790,14 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
                         </div>
                       </div>
 
+                      {expanded === script.id && <div className="flex gap-1">
+                        <input className="mono min-w-0 flex-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] p-2" placeholder="追加命令参数" value={extra} onChange={e=>setArgs({...args,[script.id]:e.target.value})}/>
+                        {favorite && <button className="text-[var(--accent)]" onClick={()=>shelf.favorite({...favorite,args:extra})}>保存参数</button>}
+                      </div>}
                       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <FavoriteButton name={script.name} active={!!favorite} onToggle={()=>shelf.favorite({id:script.id,name:script.name,args:extra},!favorite)} />
+                        <button onClick={()=>setExpanded(expanded === script.id ? "" : script.id)} className="min-h-8 px-1">参数</button>
+                        {preset && <button className="min-h-8 px-1 text-[var(--accent)]" onClick={()=>ports.favorite(preset,!ports.has(preset.id))}>{ports.has(preset.id)?"取消端口收藏":"收藏端口"}</button>}
                         <button
                           type="button"
                           disabled={isRunning}
@@ -860,6 +872,12 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
                             }}
                             placeholder="端口号"
                           />
+                          <FavoriteButton name="脚本端口" disabled={!Number.isInteger(Number(portPromptValue)) || Number(portPromptValue)<1 || Number(portPromptValue)>65535}
+                            active={ports.has(portPreset(Number(portPromptValue)).id)} onToggle={()=>{
+                              const item = portPreset(Number(portPromptValue),script.name);
+                              ports.favorite(item, !ports.has(item.id));
+                            }}/>
+
                           <button
                             type="submit"
                             className="rounded px-2 py-0.5 text-[11px] font-medium"

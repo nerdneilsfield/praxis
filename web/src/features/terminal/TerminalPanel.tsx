@@ -1,3 +1,4 @@
+import { PresetPicker, useToolShelf, type ShelfItem } from "../../components/ToolShelf";
 import { copyText } from "../../utils/clipboard";
 import { base64ToBytes } from "../../utils/base64";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -533,6 +534,10 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     if (selectionRef && activeTerminalId) selectionRef.current.set(workspace, activeTerminalId);
   }, [activeTerminalId, selectionRef, workspace]);
 
+  const commands = useToolShelf<ShelfItem>("terminal",activeTerminal?.workspace || workspace);
+  const [showCommands,setShowCommands] = useState(false);
+  const [snippet,setSnippet] = useState("");
+  useEffect(() => {setSnippet("");setShowCommands(false);}, [effectiveTerminalId]);
   // A standalone PTY does not change when the background chat changes.
   const spawnSessionId = isStandalone ? undefined : sessionId;
   const createTerminal = useCallback(async () => {
@@ -1373,6 +1378,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
         {/* Right Terminal Actions */}
         <div className="flex shrink-0 items-center gap-1">
+          <button aria-label="常用命令" title="常用命令" aria-expanded={showCommands} onClick={()=>setShowCommands(!showCommands)} className="inline-flex size-7 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] aria-expanded:bg-[var(--accent-soft)]"><TerminalIcon size={14}/></button>
           {connectionState === "reconnecting" && (
             <span
               className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px]"
@@ -1521,6 +1527,16 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
           )}
         </div>
       </div>
+
+      {showCommands && <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 text-xs">
+        <div className="min-w-0 max-w-full flex-[1_1_180px]">
+          <PresetPicker label="常用命令" shelf={commands} item={snippet.trim()?{id:snippet,name:snippet}:null} onPick={x=>setSnippet(x.id)} />
+        </div>
+        <input className="mono h-8 min-w-0 flex-[2_1_180px] rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2" placeholder="输入常用命令，不含密钥" value={snippet} onChange={e=>setSnippet(e.target.value)}/>
+        <button className="min-h-8 px-1 text-[var(--accent)] disabled:opacity-40" disabled={!activeTerminal?.alive || !snippet.trim()} onClick={()=>{
+          termRef.current?.paste(snippet); termRef.current?.focus();
+        }}>填入终端</button>
+      </div>}
 
       {/* Terminal Viewport or Architectural Empty State */}
       <div className="relative min-h-0 flex-1 overflow-hidden">

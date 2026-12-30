@@ -102,6 +102,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "/artifacts", usage: "/artifacts", desc: "查看与预览会话归档产物", group: "tools" },
   { name: "/memory", usage: "/memory", desc: "打开右侧项目记忆与沉淀抽屉", group: "context" },
   { name: "/digest", usage: "/digest", desc: "打开记忆面板并触发会话摘要提炼", group: "context" },
+  { name: "/toolbox", usage: "/toolbox", desc: "打开工具箱、我的收藏与最近使用", group: "tools" },
   { name: "/ports", usage: "/ports", desc: "打开右侧本地端口转发与预览面板", group: "tools" },
   { name: "/trace", usage: "/trace", desc: "打开右侧调用链与执行追踪面板", group: "tools" },
   { name: "/prompts", usage: "/prompts", desc: "打开常用 Prompt 模板与微应用库", group: "tools" },
@@ -396,6 +397,9 @@ export async function executeSlashOrBang(
       return true;
     case "/memory":
       store.openRightTab("memory");
+      return true;
+    case "/toolbox":
+      store.setActiveModal("toolbox");
       return true;
     case "/ports":
       store.openRightTab("ports");

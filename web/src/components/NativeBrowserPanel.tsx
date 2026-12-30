@@ -1,3 +1,4 @@
+import { PresetPicker, useToolShelf, type ShelfItem } from "./ToolShelf";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -62,6 +63,15 @@ export const NativeBrowserPanel: React.FC<NativeBrowserPanelProps> = ({
   const setNativeBrowserState = useAppStore((s) => s.setNativeBrowserState);
   const pushToast = useAppStore((s) => s.pushToast);
 
+  const bookmarks = useToolShelf<ShelfItem>("browser");
+  function bookmark(raw: string) {
+    if (!URL.canParse(raw)) return null;
+    const url = new URL(raw);
+    if (!["http:","https:"].includes(url.protocol) || url.username || url.password) return null;
+    url.search = "";
+    url.hash = "";
+    return {id:url.href, name:url.host + url.pathname};
+  }
   const [activeUrl, setActiveUrl] = useState<string>(
     () => initialUrl || browserState?.url || "",
   );
@@ -87,6 +97,8 @@ export const NativeBrowserPanel: React.FC<NativeBrowserPanelProps> = ({
   useEffect(() => {
     const url = browserState?.url;
     if (!url) return;
+    const entry = bookmark(url);
+    if (entry) bookmarks.remember(entry);
     activeUrlRef.current = url;
     setActiveUrl(url);
     if (document.activeElement !== urlInputRef.current) {
@@ -443,7 +455,7 @@ export const NativeBrowserPanel: React.FC<NativeBrowserPanelProps> = ({
             }}
           />
         </form>
-
+        <PresetPicker label="页面书签" shelf={bookmarks} item={bookmark(activeUrl)} onPick={entry => void openOrNavigate(entry.id)} />
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <button
             type="button"

@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronsLeftRight,
+  BriefcaseBusiness,
   Clock,
   Columns2,
   Fingerprint,
@@ -520,7 +521,8 @@ export const WorkbenchMenu: React.FC<WorkbenchMenuProps> = ({
             </> : <>
               <button className="menu-row" onClick={() => {setOpen(false);onCommand()}}><Command size={15} />命令面板<kbd>⌘ / Ctrl K</kbd></button>
               <button className="menu-row" onClick={() => setAppearance(true)}><Palette size={15} />配色与外观<ChevronRight size={15} className="ml-auto" /></button>
-              <h3>项目工具</h3>
+              <h3>工具箱</h3>
+              <button className="menu-row" onClick={() => {setOpen(false); setActiveModal("toolbox");}}><BriefcaseBusiness size={15}/>全部工具与收藏<kbd>/toolbox</kbd></button>
               {[
                 {icon: Terminal, label:"新建终端标签", run:onTerminal},
                 {icon: MessageSquareText, label:"提示词库", run:onOpenPrompts},
