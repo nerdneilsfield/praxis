@@ -1,3 +1,4 @@
+import { sessionTitle } from "../utils/sessionTitle";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useShallow } from "zustand/react/shallow";
@@ -138,7 +139,7 @@ export function useAttention({
           : top.summary || top.program || "等待确认";
       decisionGroupsList.push({
         sessionId: sid,
-        title: summary?.title || summary?.name || `会话 ${sid.slice(0, 8)}`,
+        title: summary ? sessionTitle(summary) : `会话 ${sid.slice(0, 8)}`,
         workspace: summary?.workspace || top.workspace || "",
         count: sorted.length,
         kindLabel: DECISION_KIND_LABEL[top.kind] ?? top.kind,
@@ -177,7 +178,7 @@ export function useAttention({
             : "已达无人值守步数上限，等待介入";
         errorBlockedList.push({
           sessionId: s.session_id,
-          title: s.title || s.name || `会话 ${s.session_id.slice(0, 8)}`,
+          title: sessionTitle(s),
           workspace: s.workspace,
           reason,
           kind,
@@ -201,7 +202,7 @@ export function useAttention({
       if (groupedDecisions.has(s.session_id) || seenErrorOrBlocked.has(s.session_id)) continue;
       unreadList.push({
         sessionId: s.session_id,
-        title: s.title || s.name || `会话 ${s.session_id.slice(0, 8)}`,
+        title: sessionTitle(s),
         workspace: s.workspace,
         unreadCount: Math.max(1, s.unread_count),
         lastSeq: s.last_seq,

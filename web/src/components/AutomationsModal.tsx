@@ -1,3 +1,4 @@
+import { sessionTitle } from "../utils/sessionTitle";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -220,7 +221,7 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
 
   const sessionLabel = (sid: string): string => {
     const s = sessionMap.get(sid);
-    return s?.title || s?.name || `会话 ${sid.slice(0, 8)}`;
+    return s ? sessionTitle(s) : `会话 ${sid.slice(0, 8)}`;
   };
 
   const initSnapshotRef = useRef({
@@ -649,7 +650,7 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
                           )}
                         {selectableSessions.map((s) => (
                           <option key={s.session_id} value={s.session_id}>
-                            {s.title || s.name || s.session_id.slice(0, 8)}
+                            {sessionTitle(s)}
                           </option>
                         ))}
                       </select>

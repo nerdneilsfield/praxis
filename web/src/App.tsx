@@ -1579,10 +1579,7 @@ export const App: React.FC = () => {
       if (seen.has(sid)) return;
       seen.add(sid);
       const summary = sessionsById.get(sid);
-      const title =
-        summary?.title ||
-        (summary?.workspace ? shortDir(summary.workspace) : "") ||
-        sid.slice(0, 8);
+      const title = summary ? sessionTitle(summary) : sid.slice(0, 8);
       activeSessions.push({
         id: sid,
         title,

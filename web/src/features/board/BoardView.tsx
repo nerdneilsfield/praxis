@@ -1,3 +1,4 @@
+import { sessionTitle } from "../../utils/sessionTitle";
 import React, { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -99,7 +100,7 @@ const SessionPreviewPane: React.FC<{
       >
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 font-semibold">
-            <span className="truncate">{session.name || session.title || session.session_id.slice(0, 8)}</span>
+            <span className="truncate">{sessionTitle(session)}</span>
             {session.backend === "acp" && (
               <span
                 className="mono rounded px-1 text-[10px]"
@@ -391,7 +392,7 @@ export const BoardView: React.FC = () => {
                       <div className="flex items-center gap-1">
                         {pinned && <Pin size={10} style={{ color: "var(--signal)" }} className="shrink-0" />}
                         <span className="truncate font-medium">
-                          {s.name || s.title || s.session_id.slice(0, 8)}
+                          {sessionTitle(s)}
                         </span>
                         {waiting && (
                           <span

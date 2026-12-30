@@ -1,3 +1,4 @@
+import { sessionTitle } from "../utils/sessionTitle";
 import type { QueryClient } from "@tanstack/react-query";
 import type { StoreApi } from "zustand";
 import { getActiveConnection } from "./active";
@@ -883,7 +884,7 @@ export class SessionSyncManager {
     const basic = this.queryClient.getQueryData<SessionsListResult>(["sessions"]);
     const list = withArchived?.sessions ?? basic?.sessions;
     const match = list?.find((s) => s.session_id === sessionId);
-    return match?.name || match?.title || sessionId.slice(0, 8);
+    return match ? sessionTitle(match) : sessionId.slice(0, 8);
   }
 
   private startForumPolling(): void {
