@@ -1,36 +1,8 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Shield } from "lucide-react";
 import { rpc, setWorkspaceTrust } from "../../rpc/connection";
-import type { Approval, BotScope, ControlOp, SandboxMode } from "../../rpc/types.generated";
-import { permissionsPresetControl } from "../chat/slashCommands";
-
-export interface ShowPermissions {
-  mode?: SandboxMode;
-  approval?: Approval;
-  network?: boolean | null;
-  gpu?: boolean | null;
-  writable_roots?: string[] | null;
-}
-
-function derivePermissionsPreset(p: ShowPermissions | null | undefined): string | null {
-  if (!p?.mode || !p?.approval) return null;
-  if (p.mode === "read-only") return "read-only";
-  if (p.mode === "workspace-write" && p.approval === "on-request") return "low";
-  if (p.mode === "workspace-write" && p.approval === "auto") return "auto";
-  if (p.mode === "off") return "full-access";
-  return null;
-}
-
-const presets = [
-  { id: "read-only", label: "只读", hint: "工作区只读，仍可写入临时目录。" },
-  { id: "low", label: "低权限模式", hint: "允许写入工作区，越过沙箱限制时可请求批准。" },
-  { id: "auto", label: "自动", hint: "需要在沙箱外执行时自动放行。" },
-  { id: "full-access", label: "完全访问", hint: "关闭执行沙箱，命令可使用主机账户的权限。" },
-];
-
-export function permissionPreset(current: ShowPermissions | undefined) {
-  return presets.find(p => p.id === derivePermissionsPreset(current));
-}
+import type { BotScope, ControlOp } from "../../rpc/types.generated";
+import { presets, describePermissions, permissionPreset, permissionsPresetControl, type ShowPermissions } from "../../utils/permissions";
 
 export function PermissionControls({ permissions, busy, applyControl }: {
   permissions: unknown;
@@ -40,11 +12,11 @@ export function PermissionControls({ permissions, busy, applyControl }: {
   const current = permissions as ShowPermissions | undefined;
   const active = permissionPreset(current);
   return (
-    <fieldset disabled={busy || !current?.mode || !current.approval} className="min-w-0 space-y-2 text-xs disabled:opacity-60">
+    <fieldset disabled={busy || !current?.mode || !current.approval} className="min-w-0 space-y-2 text-[13px] disabled:opacity-60">
       <legend className="mb-1 flex items-center gap-1 text-[var(--text-secondary)]">
         <Shield size={12} /> 权限预设
       </legend>
-      <div className="grid grid-cols-4 gap-1">
+      <div className="grid grid-cols-2 gap-1.5">
         {presets.map((preset) => (
           <button
             key={preset.id}
@@ -55,14 +27,14 @@ export function PermissionControls({ permissions, busy, applyControl }: {
               const control = permissionsPresetControl(preset.id, current);
               if (control) applyControl(control);
             }}
-            className="rounded border border-[var(--border-subtle)] py-1.5 text-[11px] aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]"
+            className="rounded border border-[var(--border-subtle)] py-1.5 aria-pressed:border-[var(--accent)] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]"
           >
             {preset.label}
           </button>
         ))}
       </div>
       {current && (
-        <p className="text-[var(--text-secondary)]">{active?.hint ?? [current.mode, current.approval].join(" · ")}</p>
+        <p className="break-words text-xs leading-relaxed text-[var(--text-secondary)]">{describePermissions(current)}</p>
       )}
       {current?.mode !== "off" && <div className="flex gap-2">
         {(["network", "gpu"] as const).map((key) => (

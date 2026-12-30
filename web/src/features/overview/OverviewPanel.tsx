@@ -28,6 +28,7 @@ import type {
 } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { copyText } from "@/utils/clipboard";
+import { applySessionPermissions } from "../../rpc/connection";
 import { PermissionControls, WorkspaceTrust } from "./Permissions";
 import {
   clearWorkspaceTabCache,
@@ -293,6 +294,10 @@ export const OverviewPanel: React.FC<{
     setBusyOp(true);
     if (typeof control === "object" && "set_mode" in control) setSwitching(control.set_mode);
     try {
+      if (typeof control === "object" && "set_permissions" in control) {
+        pushToast("ok", await applySessionPermissions({ session_id: sessionId, workspace, control }));
+        return;
+      }
       const res = await rpc.call("control/apply", {
         session_id: sessionId,
         workspace,

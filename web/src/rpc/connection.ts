@@ -1,3 +1,4 @@
+import { describePermissions, type ShowPermissions } from "../utils/permissions";
 import { createStore } from "zustand/vanilla";
 import { createDecisionSpace, checkReply, answerOn } from "./replies";
 import { useSyncExternalStore } from "react";
@@ -395,6 +396,24 @@ export const rpc = {
     return { id: sub.id, unsubscribe: () => sub.unsubscribe() };
   },
 };
+
+export async function applySessionPermissions(params: RpcMethodMap["control/apply"]["params"]) {
+  const client = active().queryClient;
+  try {
+    await rpc.call("control/apply", params);
+  } catch (error) {
+    throw new Error(`切换权限失败，${error instanceof Error ? error.message : String(error)}`);
+  }
+  const key = ["session-show", params.session_id];
+  await client.cancelQueries({ queryKey: key });
+  try {
+    const show = await rpc.call("session/show", { session_id: params.session_id }) as { permissions?: ShowPermissions };
+    client.setQueryData(key, show);
+    return `当前权限 · ${describePermissions(show.permissions)}`;
+  } catch (error) {
+    throw new Error(`权限设置已提交，读取生效配置失败，${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 
 /** A toolbar action and a slash command must refresh the same host, including inactive views. */
 export async function setWorkspaceTrust(set: boolean, workspace?: string) {

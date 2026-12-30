@@ -39,7 +39,7 @@ import {
   X,
 } from "lucide-react";
 import { sendWithReceipt } from "../../rpc/send";
-import { rpc, useConnection } from "../../rpc/connection";
+import { applySessionPermissions, rpc, useConnection } from "../../rpc/connection";
 import { newClientMsgId } from "../../rpc/client";
 import {
   generateUploadId,
@@ -51,7 +51,8 @@ import type { InboxEntry, RpcMethodMap } from "../../rpc/types.generated";
 import type { DraftFile, LiveSessionState, SessionDraft } from "../../stores/app";
 import { useAppStore, useSuspendNativeBrowser } from "../../stores/app";
 import { formatDraftComments, type DraftComment } from "../../components/SelectionCommentBar";
-import { PermissionControls, permissionPreset, type ShowPermissions } from "../overview/Permissions";
+import { PermissionControls } from "../overview/Permissions";
+import { permissionPreset, type ShowPermissions } from "../../utils/permissions";
 import { usePopoverAnchor } from "../../components/HeaderTools";
 import { ScheduleSendPopover } from "../../components/ScheduleSendPopover";
 import { ZoomLightbox } from "../../components/ZoomLightbox";
@@ -2741,7 +2742,7 @@ export const Composer: React.FC<ComposerProps> = ({
             }
             style={{ borderColor: "var(--border-subtle)" }}
           >
-            <div className="praxis-no-scrollbar flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto sm:flex-wrap sm:overflow-visible">
+            <div className="praxis-no-scrollbar flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto sm:flex-wrap sm:overflow-visible">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -2755,7 +2756,7 @@ export const Composer: React.FC<ComposerProps> = ({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1 rounded-md text-xs hover:bg-[var(--bg-hover)] sm:h-7 sm:w-auto sm:px-2"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1 rounded-md text-[13px] hover:bg-[var(--bg-hover)] sm:h-7 sm:w-auto sm:px-2"
                 style={{ color: "var(--text-secondary)" }}
                 title="添加文件或图片（也支持粘贴或拖拽）"
                 aria-label="添加文件或图片"
@@ -2768,7 +2769,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   <button ref={permissionsButton} type="button" aria-haspopup="dialog"
                     aria-label={`切换权限，当前${permissionLabel}`} aria-expanded={permissionsOpen}
                     title={preset?.hint ?? "当前会话权限"}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-xs hover:bg-[var(--bg-hover)] sm:h-7"
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-[13px] hover:bg-[var(--bg-hover)] sm:h-7"
                     style={{ color: preset?.id === "full-access" ? "var(--danger)" : preset?.id === "auto" ? "var(--warn)" : "var(--text-secondary)" }}
                     onClick={() => setPermissionsOpen(v => !v)}>
                     <Shield size={14} />{permissionLabel}<ChevronDown size={11} />
@@ -2780,16 +2781,14 @@ export const Composer: React.FC<ComposerProps> = ({
                       <PermissionControls permissions={permissions} busy={permissionsBusy} applyControl={async control => {
                         setPermissionsBusy(true);
                         try {
-                          const result = await conn.client.call("control/apply", { session_id: sessionId, workspace, control });
-                          if (result.report) pushToast("ok", result.report);
-                          await onRefreshSession();
+                          pushToast("ok", await applySessionPermissions({ session_id: sessionId, workspace, control }));
                         } catch (error) {
                           pushToast("error", error instanceof Error ? error.message : String(error));
                         } finally {
                           setPermissionsBusy(false);
                         }
                       }} />
-                      {!permissions?.mode && <p className="mt-2 text-xs">尚未获取当前会话权限</p>}
+                      {!permissions?.mode && <p className="mt-2 text-[13px]">尚未获取当前会话权限</p>}
                     </div>, document.body,
                   )}
                 </>
@@ -2805,7 +2804,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       setModeMenuOpen(false);
                       setModelMenuOpen((v) => !v);
                     }}
-                    className="inline-flex h-8 max-w-[128px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:max-w-[170px]"
+                    className="inline-flex h-8 max-w-[128px] shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7 sm:max-w-[170px]"
                     style={{
                       borderColor: modelMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
                       background: modelMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
@@ -2821,7 +2820,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
                   {modelMenuOpen && (
                     <div
-                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 flex max-h-[45dvh] w-auto flex-col overflow-y-auto overscroll-contain rounded-xl border text-xs sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-[min(440px,calc(100vw-2rem))]"
+                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 flex max-h-[45dvh] w-auto flex-col overflow-y-auto overscroll-contain rounded-xl border text-[13px] sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-[min(440px,calc(100vw-2rem))]"
                       style={{
                         background: "var(--bg-surface)",
                         borderColor: "var(--border-default)",
@@ -2839,7 +2838,7 @@ export const Composer: React.FC<ComposerProps> = ({
                           value={modelSearch}
                           onChange={(e) => setModelSearch(e.target.value)}
                           placeholder="搜索已配置模型..."
-                          className="w-full bg-transparent text-xs focus:outline-none"
+                          className="w-full bg-transparent text-[13px] focus:outline-none"
                           style={{ color: "var(--text-primary)" }}
                         />
                         {modelSearch && (
@@ -2856,7 +2855,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1 sm:max-h-60">
                         {catalogModels.length === 0 ? (
                           <div
-                            className="px-3 py-4 text-center text-[11px]"
+                            className="px-3 py-4 text-center text-[13px]"
                             style={{ color: "var(--text-muted)" }}
                           >
                             {modelSearch.trim()
@@ -2879,11 +2878,11 @@ export const Composer: React.FC<ComposerProps> = ({
                                   color: active ? "var(--accent)" : "var(--text-primary)",
                                 }}
                               >
-                                <span className="mono min-w-0 truncate text-[11px]">{m.key}</span>
+                                <span className="mono min-w-0 truncate text-[13px]">{m.key}</span>
                                 <span className="flex shrink-0 items-center gap-1">
                                   {m.context_window && (
                                     <span
-                                      className="mono tabular text-[10px]"
+                                      className="mono tabular text-xs"
                                       style={{ color: "var(--text-muted)" }}
                                     >
                                       {Math.round(m.context_window / 1000)}K
@@ -2913,7 +2912,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       setOpenExtraOptId(null);
                       setModelMenuOpen((v) => !v);
                     }}
-                    className="inline-flex h-8 max-w-[128px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:max-w-[180px]"
+                    className="inline-flex h-8 max-w-[128px] shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7 sm:max-w-[180px]"
                     style={{
                       borderColor: modelMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
                       background: modelMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
@@ -2933,7 +2932,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
                   {modelMenuOpen && (
                     <div
-                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 flex max-h-[45dvh] w-auto flex-col overflow-y-auto overscroll-contain rounded-xl border text-xs sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-[min(440px,calc(100vw-2rem))]"
+                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 flex max-h-[45dvh] w-auto flex-col overflow-y-auto overscroll-contain rounded-xl border text-[13px] sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-[min(440px,calc(100vw-2rem))]"
                       style={{
                         background: "var(--bg-surface)",
                         borderColor: "var(--border-default)",
@@ -2951,7 +2950,7 @@ export const Composer: React.FC<ComposerProps> = ({
                           value={modelSearch}
                           onChange={(e) => setModelSearch(e.target.value)}
                           placeholder={`搜索 ${acpModelOpt.options.length} 个模型...`}
-                          className="w-full bg-transparent text-xs focus:outline-none"
+                          className="w-full bg-transparent text-[13px] focus:outline-none"
                           style={{ color: "var(--text-primary)" }}
                         />
                         {modelSearch && (
@@ -2968,7 +2967,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1 sm:max-h-60">
                         {acpModelMatches.items.length === 0 ? (
                           <div
-                            className="px-3 py-4 text-center text-[11px]"
+                            className="px-3 py-4 text-center text-[13px]"
                             style={{ color: "var(--text-muted)" }}
                           >
                             未找到匹配模型
@@ -2990,12 +2989,12 @@ export const Composer: React.FC<ComposerProps> = ({
                                 title={choice.description || choice.value}
                               >
                                 <div className="min-w-0 flex-1">
-                                  <div className="truncate text-[11px] font-medium">
+                                  <div className="truncate text-[13px] font-medium">
                                     {choice.name}
                                   </div>
                                   {choice.name !== choice.value && (
                                     <div
-                                      className="mono truncate text-[10px]"
+                                      className="mono truncate text-xs"
                                       style={{ color: "var(--text-muted)" }}
                                     >
                                       {choice.value}
@@ -3010,7 +3009,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       </div>
                       {acpModelMatches.total > acpModelMatches.items.length && (
                         <div
-                          className="border-t px-2.5 py-1.5 text-[10px]"
+                          className="border-t px-2.5 py-1.5 text-xs"
                           style={{
                             borderColor: "var(--border-subtle)",
                             color: "var(--text-muted)",
@@ -3035,7 +3034,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       setModeMenuOpen(false);
                       setEffortMenuOpen((v) => !v);
                     }}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6"
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7"
                     style={{
                       borderColor: effortMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
                       background: effortMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
@@ -3050,7 +3049,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
                   {effortMenuOpen && (
                     <div
-                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-xs sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-36"
+                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-[13px] sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-36"
                       style={{
                         background: "var(--bg-surface)",
                         borderColor: "var(--border-default)",
@@ -3058,7 +3057,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       }}
                     >
                       <div
-                        className="px-2 py-1 text-[10px] font-medium"
+                        className="px-2 py-1 text-xs font-medium"
                         style={{ color: "var(--text-muted)" }}
                       >
                         推理强度
@@ -3077,9 +3076,9 @@ export const Composer: React.FC<ComposerProps> = ({
                               color: active ? "var(--accent)" : "var(--text-primary)",
                             }}
                           >
-                            <span className="mono text-[11px]">{opt.value}</span>
+                            <span className="mono text-[13px]">{opt.value}</span>
                             <span className="flex items-center gap-1">
-                              <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                              <span className="text-xs" style={{ color: "var(--text-muted)" }}>
                                 {opt.label}
                               </span>
                               {active && <Check size={11} />}
@@ -3104,7 +3103,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       setOpenExtraOptId(null);
                       setEffortMenuOpen((v) => !v);
                     }}
-                    className="inline-flex h-8 max-w-[110px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:max-w-none"
+                    className="inline-flex h-8 max-w-[110px] shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7 sm:max-w-none"
                     style={{
                       borderColor: effortMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
                       background: effortMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
@@ -3123,7 +3122,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
                   {effortMenuOpen && (
                     <div
-                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-xs sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-44"
+                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-[13px] sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-44"
                       style={{
                         background: "var(--bg-surface)",
                         borderColor: "var(--border-default)",
@@ -3131,7 +3130,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       }}
                     >
                       <div
-                        className="px-2 py-1 text-[10px] font-medium"
+                        className="px-2 py-1 text-xs font-medium"
                         style={{ color: "var(--text-muted)" }}
                       >
                         {acpEffortOpt.name || "推理强度"}
@@ -3152,10 +3151,10 @@ export const Composer: React.FC<ComposerProps> = ({
                             title={choice.description || choice.value}
                           >
                             <div className="min-w-0 flex-1">
-                              <div className="truncate text-[11px]">{choice.name}</div>
+                              <div className="truncate text-[13px]">{choice.name}</div>
                               {choice.description && (
                                 <div
-                                  className="truncate text-[10px]"
+                                  className="truncate text-xs"
                                   style={{ color: "var(--text-muted)" }}
                                 >
                                   {choice.description}
@@ -3190,7 +3189,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         pushToast("error", err instanceof Error ? err.message : String(err)),
                       )
                   }
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] sm:h-6"
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] sm:h-7"
                   style={{
                     borderColor: currentMode === "plan" ? "var(--signal)" : "var(--border-subtle)",
                     background: currentMode === "plan" ? "var(--signal-soft)" : "var(--bg-elevated)",
@@ -3214,7 +3213,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         acpModeOpt.options[0];
                       if (nextChoice) void selectAcpConfig(acpModeOpt, nextChoice, "mode");
                     }}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6"
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7"
                     style={{
                       borderColor:
                         acpModeOpt.current_value === "plan"
@@ -3274,7 +3273,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         setOpenExtraOptId(null);
                         setModeMenuOpen((v) => !v);
                       }}
-                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6"
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7"
                       style={{
                         borderColor:
                           modeMenuOpen || isPlanMode
@@ -3307,7 +3306,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
                     {modeMenuOpen && (
                       <div
-                        className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-xs sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-48"
+                        className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-[13px] sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-48"
                         style={{
                           background: "var(--bg-surface)",
                           borderColor: "var(--border-default)",
@@ -3315,7 +3314,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         }}
                       >
                         <div
-                          className="px-2 py-1 text-[10px] font-medium"
+                          className="px-2 py-1 text-xs font-medium"
                           style={{ color: "var(--text-muted)" }}
                         >
                           {acpModeOpt.name || "工作模式"}
@@ -3336,10 +3335,10 @@ export const Composer: React.FC<ComposerProps> = ({
                               title={choice.description || choice.value}
                             >
                               <div className="min-w-0 flex-1">
-                                <div className="truncate text-[11px]">{choice.name}</div>
+                                <div className="truncate text-[13px]">{choice.name}</div>
                                 {choice.description && (
                                   <div
-                                    className="truncate text-[10px]"
+                                    className="truncate text-xs"
                                     style={{ color: "var(--text-muted)" }}
                                   >
                                     {choice.description}
@@ -3400,7 +3399,7 @@ export const Composer: React.FC<ComposerProps> = ({
                               opt.options[0];
                             if (nextChoice) void selectAcpExtraOpt(opt, nextChoice);
                           }}
-                          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6"
+                          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7"
                           style={{
                             borderColor: isHighlighted
                               ? "var(--signal)"
@@ -3433,7 +3432,7 @@ export const Composer: React.FC<ComposerProps> = ({
                             setModeMenuOpen(false);
                             setOpenExtraOptId(isOpen ? null : opt.id);
                           }}
-                          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6"
+                          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7"
                           style={{
                             borderColor: isHighlighted
                               ? "var(--accent-border)"
@@ -3453,7 +3452,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
                         {isOpen && (
                           <div
-                            className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-xs sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-56"
+                            className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-[13px] sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-56"
                             style={{
                               background: "var(--bg-surface)",
                               borderColor: "var(--border-default)",
@@ -3461,7 +3460,7 @@ export const Composer: React.FC<ComposerProps> = ({
                             }}
                           >
                             <div
-                              className="px-2 py-1 text-[10px] font-medium"
+                              className="px-2 py-1 text-xs font-medium"
                               style={{ color: "var(--text-muted)" }}
                             >
                               {opt.name || opt.id}
@@ -3482,12 +3481,12 @@ export const Composer: React.FC<ComposerProps> = ({
                                   title={choice.description || choice.value}
                                 >
                                   <div className="min-w-0 flex-1">
-                                    <div className="truncate text-[11px] font-medium">
+                                    <div className="truncate text-[13px] font-medium">
                                       {choice.name}
                                     </div>
                                     {choice.description && (
                                       <div
-                                        className="truncate text-[10px]"
+                                        className="truncate text-xs"
                                         style={{ color: "var(--text-muted)" }}
                                       >
                                         {choice.description}
@@ -3507,7 +3506,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 <button
                   type="button"
                   onClick={() => setBtwOpen(sessionId, !live.btw.open)}
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full px-2 text-[11px] hover:bg-[var(--bg-hover)] sm:h-7 sm:text-xs"
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full px-2 text-[13px] hover:bg-[var(--bg-hover)] sm:h-7"
                   style={{
                     color: live.btw.open ? "var(--accent)" : "var(--text-secondary)",
                     background: live.btw.open ? "var(--accent-soft)" : "transparent",

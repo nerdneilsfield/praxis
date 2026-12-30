@@ -1081,7 +1081,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
               />
               <span className="min-w-0 flex-1 leading-[18px]">
                 <span
-                  className="block truncate font-medium"
+                  className="block truncate text-sm font-medium"
                   style={{ color: isArchived && !isActive ? "var(--text-secondary)" : "var(--text-primary)" }}
                 >
                   {label}
@@ -2203,7 +2203,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
               <div
                 ref={contextMenuRef}
                 role="menu"
-                className="session-menu praxis-animate-in z-[110] overflow-y-auto rounded-lg border p-1 text-xs"
+                className="session-menu praxis-animate-in z-[110] overflow-y-auto rounded-lg border p-1 text-[13px]"
                 style={contextMenuStyle}
               >
                 <div className="mb-1 break-all border-b border-[var(--border-subtle)] px-2.5 py-1.5 font-medium">

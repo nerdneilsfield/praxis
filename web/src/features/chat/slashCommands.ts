@@ -1,5 +1,6 @@
 import { historyOf, topicOf } from "./discussion";
-import { rpc, setWorkspaceTrust } from "../../rpc/connection";
+import { permissionsPresetControl } from "../../utils/permissions";
+import { applySessionPermissions, rpc, setWorkspaceTrust } from "../../rpc/connection";
 import { newClientMsgId } from "../../rpc/client";
 import type { ControlOp, ImageInput } from "../../rpc/types.generated";
 import { activeChatTab, JAPANESE_PALETTES, useAppStore, type JapanesePaletteId } from "../../stores/app";
@@ -182,60 +183,6 @@ export interface SlashExecContext {
   onRefreshSession: () => void | Promise<unknown>;
   onOpenPermissions?: () => void;
   onJumpToSeq?: (sessionId: string, seq: number) => void;
-}
-
-export function permissionsPresetControl(
-  preset: string,
-  extra?: { network?: boolean | null; gpu?: boolean | null; writable_roots?: string[] | null },
-): ControlOp | null {
-  const network = extra?.network ?? null;
-  const gpu = extra?.gpu ?? null;
-  const writable_roots = extra?.writable_roots ?? null;
-  switch (preset.trim().toLowerCase()) {
-    case "read-only":
-      return {
-        set_permissions: {
-          sandbox: "read-only",
-          approval: "on-request",
-          network,
-          gpu,
-          writable_roots,
-        },
-      };
-    case "低权限模式":
-    case "low":
-      return {
-        set_permissions: {
-          sandbox: "workspace-write",
-          approval: "on-request",
-          network,
-          gpu,
-          writable_roots,
-        },
-      };
-    case "auto":
-      return {
-        set_permissions: {
-          sandbox: "workspace-write",
-          approval: "auto",
-          network,
-          gpu,
-          writable_roots,
-        },
-      };
-    case "full-access":
-      return {
-        set_permissions: {
-          sandbox: "off",
-          approval: "on-request",
-          network,
-          gpu,
-          writable_roots,
-        },
-      };
-    default:
-      return null;
-  }
 }
 
 function parseDurationMs(spec: string): number | null {
@@ -713,7 +660,7 @@ export async function executeSlashOrBang(
         store.pushToast("warn", "可选的权限预设有 read-only、low、auto 和 full-access");
         return true;
       }
-      await applyControl(ctrl);
+      store.pushToast("ok", await applySessionPermissions({ session_id: ctx.sessionId, workspace: ctx.workspace, control: ctrl }));
       return true;
     }
     case "/goal": {
