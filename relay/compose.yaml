@@ -9,18 +9,25 @@ services:
     ports:
       - "${PRAXIS_RELAY_PUBLISH:-127.0.0.1:43879}:43879"
       # With public_bind = "0.0.0.0:43881", also publish the browser listener:
-      # - "127.0.0.1:43881:43881"
+      # - "${PRAXIS_RELAY_PUBLIC_PUBLISH:-127.0.0.1:43881}:43881"
     environment:
+      PRAXIS_RELAY_BIND: ${PRAXIS_RELAY_BIND:-}
+      PRAXIS_RELAY_PUBLIC_BIND: ${PRAXIS_RELAY_PUBLIC_BIND:-}
+      PRAXIS_RELAY_PUBLIC_PATH: ${PRAXIS_RELAY_PUBLIC_PATH:-}
+      PRAXIS_RELAY_STATE_DIR: ${PRAXIS_RELAY_STATE_DIR:-}
+      PRAXIS_RELAY_APP_ORIGINS: ${PRAXIS_RELAY_APP_ORIGINS:-}
+      PRAXIS_RELAY_MAX_ROUTES: ${PRAXIS_RELAY_MAX_ROUTES:-}
+      PRAXIS_RELAY_MAX_CONNECTIONS: ${PRAXIS_RELAY_MAX_CONNECTIONS:-}
       PRAXIS_RELAY_REGISTRATION_TOKEN: ${PRAXIS_RELAY_REGISTRATION_TOKEN:?Set PRAXIS_RELAY_REGISTRATION_TOKEN}
     configs:
       - source: relay
         target: /etc/praxis-relay.toml
     volumes:
-      - routes:/var/lib/praxis-relay
+      - routes:${PRAXIS_RELAY_STATE_DIR:-/var/lib/praxis-relay}
 
 configs:
   relay:
-    file: ${HOME}/.config/praxis-relay/relay.toml
+    file: ${PRAXIS_RELAY_CONFIG:-${HOME}/.config/praxis-relay/relay.toml}
 
 volumes:
   routes:

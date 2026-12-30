@@ -2,6 +2,8 @@
 
 一个 Praxis Web 站点（Hosted Web）可以连接多个 Relay，每台主机也可以使用各自的中继服务器。打开站点首页查看已配对的主机，或直接访问 `/d/<alias>` 进入指定主机工作台。书签与设备密钥仅保存在当前浏览器在该站点的 IndexedDB 中，不会上传到站点；换浏览器或清除站点数据后需重新配对。
 
+快速入口 · [Relay 环境变量](#relay-环境变量) · [纯环境变量部署](#使用-relayenv-部署双入口) · [双入口与反向代理](#主机与浏览器使用不同入口)
+
 ## 直连登录与 Relay 配对怎么选
 
 | 项目 | 直连 Web 网关 | Relay 设备配对 |
@@ -94,18 +96,110 @@ praxis relay disable                      # 停用当前站点（可用 --site �
 
 `praxis relay revoke` 会遍历该状态目录下的所有 Relay 站点，撤销该设备公钥并立即取消其在线连接令牌，其他设备不受影响。`praxis relay disable` 仅清除对应站点的配置与设备记录，需在 Daemon 空闲时重启以移除托管连接器。
 
+## Relay 环境变量
+
+### 服务端 `praxis-relay serve`
+
+可以只用环境变量启动，也可以用环境变量覆盖 `relay.toml` 的单个字段。`--config` 优先于 `PRAXIS_RELAY_CONFIG`。选定文件后，非空的部署变量优先于文件中的对应值，其余字段沿用文件值。指定的文件必须可读。直接运行二进制时，`bind`、`state_dir` 和 `app_origins` 需要由文件或环境提供。配置在进程启动时读取。
+
+| 环境变量 | TOML 字段 | 含义和默认值 |
+| --- | --- | --- |
+| `PRAXIS_RELAY_CONFIG` | — | 可选配置文件路径。官方镜像内默认为 `/etc/praxis-relay.toml` |
+| `PRAXIS_RELAY_BIND` | `bind` | 主机监听地址。镜像默认为 `0.0.0.0:43879` |
+| `PRAXIS_RELAY_PUBLIC_BIND` | `public_bind` | 浏览器监听地址。省略时共用主机端口，双入口 Compose 预设 `0.0.0.0:43881` |
+| `PRAXIS_RELAY_PUBLIC_PATH` | `public_path` | 可选浏览器路径前缀，如 `/office/relay`，需要单独的浏览器监听端口 |
+| `PRAXIS_RELAY_STATE_DIR` | `state_dir` | 保存 `routes.sqlite3` 的目录。镜像默认为 `/var/lib/praxis-relay` |
+| `PRAXIS_RELAY_APP_ORIGINS` | `app_origins` | 用逗号分隔多个 Web 来源，如 `https://app.example,https://team.example:8443`。保留非默认端口，去掉路径和末尾斜杠 |
+| `PRAXIS_RELAY_MAX_ROUTES` | `max_routes` | 可注册路由总数，默认 `10000` |
+| `PRAXIS_RELAY_MAX_CONNECTIONS` | `max_connections` | 整个进程同时转发的连接数，默认 `128` |
+| `PRAXIS_RELAY_REGISTRATION_TOKEN` | — | 新主机注册令牌。只从环境读取。直接运行时留空会关闭新注册，现有路由继续工作 |
+
+下面用二进制启动双入口。新注册需要提前在当前进程环境中设置 `PRAXIS_RELAY_REGISTRATION_TOKEN`。
+
+```sh
+PRAXIS_RELAY_BIND=127.0.0.1:43879 \
+PRAXIS_RELAY_PUBLIC_BIND=127.0.0.1:43881 \
+PRAXIS_RELAY_PUBLIC_PATH=/office/relay \
+PRAXIS_RELAY_APP_ORIGINS=https://app.example \
+PRAXIS_RELAY_STATE_DIR="$HOME/.local/state/praxis-relay" \
+praxis-relay serve
+```
+
+只调整已有文件的连接上限时，运行 `PRAXIS_RELAY_MAX_CONNECTIONS=256 praxis-relay serve --config relay.toml`。空字符串不会移除文件中已有的 `public_path` 或 `public_bind`，要关闭相应设置请删除文件中的字段。
+
+### 主机端 `praxis relay`
+
+主机端的命令行参数优先于同名环境变量。`enable` 注册时保存该站点的地址、名称和凭证，不保存注册令牌。修改地址变量不会重写已有注册，也不会将其他站点的连接器切换到同一地址。
+
+| 环境变量 | 参数 | 适用范围 |
+| --- | --- | --- |
+| `PRAXIS_RELAY_SITE` | `--site` | 选择本机注册站点，默认 `default`。`revoke` 仍跨站点撤销 |
+| `PRAXIS_RELAY_URL` | `--relay-url` | `enable` 必填。主机注册、控制和上传地址 |
+| `PRAXIS_RELAY_DOWN_URL` | `--down-url` | `enable` 可选。主机下载地址 |
+| `PRAXIS_RELAY_PUBLIC_URL` | `--public-url` | `enable` 可选。邀请中的浏览器入口，使用前缀时须包含该前缀 |
+| `PRAXIS_RELAY_PUBLIC_DOWN_URL` | `--public-down-url` | `enable` 可选。浏览器独立下载地址 |
+| `PRAXIS_RELAY_APP_URL` | `--app-url` | `enable` 保存该站点的 Web 来源，`pair` 仅覆盖本次 CLI 邀请 |
+| `PRAXIS_RELAY_NAME` | `--name` | `enable` 设置显示名，默认 `Praxis` |
+| `PRAXIS_RELAY_REGISTRATION_TOKEN` | — | `enable` 使用与服务端相同的令牌，注册后可从主机环境移除 |
+
+例如，主机和浏览器使用不同的反向代理地址时，在主机上设置好注册令牌，然后执行以下命令。`PRAXIS_RELAY_APP_URL` 必须是服务端 `PRAXIS_RELAY_APP_ORIGINS` 中的一个来源。
+
+```sh
+PRAXIS_RELAY_SITE=office \
+PRAXIS_RELAY_URL=https://relay.internal.example \
+PRAXIS_RELAY_PUBLIC_URL=https://relay.example/office/relay \
+PRAXIS_RELAY_APP_URL=https://app.example \
+PRAXIS_RELAY_NAME=工作站 \
+praxis relay enable
+```
+
+下次 Daemon 启动后，用 `praxis relay status --site office` 查看状态，用 `praxis relay pair --site office` 配对。`PRAXIS_RELAY_CONFIG` 仅控制独立 Relay 服务器，主机端仍使用 `PRAXIS_CONFIG` 和 `PRAXIS_STATE_DIR`。
+
 ## 用 Docker Compose 部署 Relay 与 Hosted Web
 
 两个服务可部署在同一台服务器，也可分别部署。Web 镜像包含前端静态站点、Caddy HTTP 服务器及 Paseo 授权声明；浏览器直接连接邀请中指定的 Relay，只需在每个 Relay 的 `app_origins` 中列出允许配对的 Web 站点来源。
 
 | 服务 | GHCR 镜像 | 部署文件 | 宿主机默认监听 |
 | --- | --- | --- | --- |
-| Relay | `ghcr.io/nerdneilsfield/praxis-relay` | [relay/compose.yaml](../relay/compose.yaml) | `127.0.0.1:43879` |
+| Relay 双入口，纯环境变量 | `ghcr.io/nerdneilsfield/praxis-relay` | [relay/compose.env.yaml](../relay/compose.env.yaml) | 主机 `127.0.0.1:43879`，浏览器 `127.0.0.1:43881` |
+| Relay，TOML 加环境变量 | `ghcr.io/nerdneilsfield/praxis-relay` | [relay/compose.yaml](../relay/compose.yaml) | `127.0.0.1:43879` |
 | Web | `ghcr.io/nerdneilsfield/praxis-web` | [web/compose.yaml](../web/compose.yaml) | `127.0.0.1:43880` |
 
 在目标服务器安装 Docker Engine 与 Docker Compose，将上表所需的 `compose.yaml` 分别保存到 `~/.config/praxis-relay/` 与 `~/.config/praxis-web/`（无需克隆仓库或安装 Rust/Bun；私有镜像需先登录 GHCR，并将示例域名与 IP 替换为实际值）。
 
-### 部署 Relay 服务器
+两个 Relay 模板选一个，均使用项目名 `praxis-relay` 和命名卷 `praxis-relay_routes`。切换模板前保留现有卷和令牌，避免执行 `docker compose down -v`。下面的示例需要包含环境变量支持的 Relay 镜像。
+
+### 使用 relay.env 部署双入口
+
+将 `relay/compose.env.yaml` 保存为 `~/.config/praxis-relay/compose.yaml`。宿主机只需准备 `relay.env`，无需另建 `relay.toml`。新部署可以用以下命令创建文件，已有文件请直接编辑并保留原令牌。
+
+```sh
+cd "$HOME/.config/praxis-relay"
+if [ ! -e relay.env ]; then
+  (umask 077
+   printf 'PRAXIS_RELAY_REGISTRATION_TOKEN=%s\n' "$(openssl rand -hex 32)" > relay.env
+   cat >> relay.env <<'EOF_ENV'
+PRAXIS_RELAY_APP_ORIGINS=https://app.example
+PRAXIS_RELAY_PUBLIC_PATH=/office/relay
+PRAXIS_RELAY_PUBLISH=127.0.0.1:43879
+PRAXIS_RELAY_PUBLIC_PUBLISH=127.0.0.1:43881
+EOF_ENV
+  )
+fi
+```
+
+替换示例来源后运行以下命令。直接使用仓库中的文件时，加上 `-f relay/compose.env.yaml` 并指定 `relay.env` 的实际路径。
+
+```sh
+docker compose --env-file relay.env up -d
+docker compose --env-file relay.env logs --tail 20 relay
+```
+
+`PRAXIS_RELAY_PUBLISH` 和 `PRAXIS_RELAY_PUBLIC_PUBLISH` 控制宿主机映射。容器内分别监听 `43879` 和 `43881`，一般只改宿主机映射即可。若修改容器内端口，也要同步修改 `ports` 的目标端口。将主机和浏览器的 HTTPS 入口分别转发到对应端口，浏览器入口保留 `/office/relay` 前缀。详见[双入口说明](#主机与浏览器使用不同入口)。
+
+### 使用 TOML 部署 Relay 服务器
+
+将 `relay/compose.yaml` 保存为 `~/.config/praxis-relay/compose.yaml`。可在 `relay.env` 中通过 `PRAXIS_RELAY_CONFIG` 指定宿主机的 TOML 路径，Compose 会将其挂载到容器的 `/etc/praxis-relay.toml`。同一文件中也可设置其他服务端环境变量覆盖 TOML 字段。
 
 将 `https://app.example` 替换为实际 Web 站点来源（保留协议与非默认端口，去掉路径与末尾斜杠）。配置文件不含令牌，容器内 UID `65532` 须有读权限：
 
@@ -207,7 +301,7 @@ app_origins = ["https://app.example"]
 
 只将浏览器入口对公网开放。两个端口共用同一进程的路由和连接队列，浏览器和连接器的票据只能在各自的入口上传、下载。启用 `public_bind` 后，原来指向主机端口的浏览器反代须切换到浏览器端口，主机端口不再接受 `/v1/open`。
 
-用 Docker Compose 时，容器内的两个监听地址应分别为 `0.0.0.0:43879` 和 `0.0.0.0:43881`。在 `compose.yaml` 的 `ports` 下保留原有主机端口映射，再启用 `127.0.0.1:43881:43881`。已有单端口部署无需添加映射。
+使用 TOML 版 `compose.yaml` 时，容器内的两个监听地址应分别为 `0.0.0.0:43879` 和 `0.0.0.0:43881`。在 `compose.yaml` 的 `ports` 下保留原有主机端口映射，再取消第二条端口映射的注释，默认映射为 `127.0.0.1:43881:43881`。已有单端口部署无需添加映射。
 
 主机注册示例（`--app-url` 仍指向承载 Web 页面的站点）
 

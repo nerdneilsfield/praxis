@@ -36,7 +36,7 @@ use url::Url;
 #[derive(clap::Args)]
 pub struct Args {
     /// Local registration name. Omit for the original default relay.
-    #[arg(long, global = true, value_parser = site_name, default_value = "default")]
+    #[arg(long, global = true, env = "PRAXIS_RELAY_SITE", value_parser = site_name, default_value = "default")]
     site: String,
     #[command(subcommand)]
     action: Action,
@@ -47,21 +47,21 @@ enum Action {
     /// Register this host. Takes effect on the next daemon start.
     Enable {
         /// HTTP or HTTPS URL for registration, control and uploads (optional port)
-        #[arg(long, value_parser = endpoint)]
+        #[arg(long, env = "PRAXIS_RELAY_URL", hide_env_values = true, value_parser = endpoint)]
         relay_url: String,
         /// Browser relay address for invitations. Defaults to --relay-url.
-        #[arg(long, value_parser = endpoint)]
+        #[arg(long, env = "PRAXIS_RELAY_PUBLIC_URL", hide_env_values = true, value_parser = endpoint)]
         public_url: Option<String>,
         /// Explicit browser download address. Defaults to --public-url when set.
-        #[arg(long, value_parser = endpoint)]
+        #[arg(long, env = "PRAXIS_RELAY_PUBLIC_DOWN_URL", hide_env_values = true, value_parser = endpoint)]
         public_down_url: Option<String>,
         /// Optional connector download address. Shared by browsers unless --public-url is set.
-        #[arg(long, value_parser = endpoint)]
+        #[arg(long, env = "PRAXIS_RELAY_DOWN_URL", hide_env_values = true, value_parser = endpoint)]
         down_url: Option<String>,
         /// Override [relay].app_url for this registration (HTTPS or loopback HTTP)
-        #[arg(long, value_parser = app_origin)]
+        #[arg(long, env = "PRAXIS_RELAY_APP_URL", hide_env_values = true, value_parser = app_origin)]
         app_url: Option<String>,
-        #[arg(long, default_value = "Praxis")]
+        #[arg(long, env = "PRAXIS_RELAY_NAME", default_value = "Praxis")]
         name: String,
     },
     /// Run the connector in the foreground (normally managed by the daemon)
@@ -69,7 +69,7 @@ enum Action {
     /// Issue a single-use invitation and confirm the browser fingerprint
     Pair {
         /// Use this trusted Web origin for this invitation only
-        #[arg(long, value_parser = app_origin)]
+        #[arg(long, env = "PRAXIS_RELAY_APP_URL", hide_env_values = true, value_parser = app_origin)]
         app_url: Option<String>,
     },
     /// Show local registration and connectivity
@@ -259,15 +259,17 @@ pub(crate) fn configure(state: &Path, daemon: &mut Daemon) -> Result<BTreeMap<St
             continue;
         }
         let mut name = String::from("praxis-relay");
-        let mut args = vec![
+        // Pin every managed site, including default, even if the daemon inherited PRAXIS_RELAY_SITE.
+        let args = vec![
             "--state-dir".into(),
             state.to_string_lossy().into_owned(),
             "relay".into(),
+            "--site".into(),
+            site.clone(),
             "connect".into(),
         ];
         if site != "default" {
             name.push_str(&format!("-{site}"));
-            args.extend(["--site".into(), site]);
         }
         if daemon.bridge.iter().any(|b| b.name == name) {
             return Err(format!("the managed relay reserves bridge {name}").into());

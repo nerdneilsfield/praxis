@@ -65,7 +65,7 @@ aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sy
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json", "query"], optional = true }
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.6", features = ["derive", "env"] }
 comfy-table = { version = "8.0.1", default-features = false }
 fast_image_resize = { version = "6", features = ["image"] }
 futures-util = "0.3.34"

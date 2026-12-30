@@ -35,8 +35,9 @@ const MAX_BATCH: usize = 256 * 1024;
 enum Cli {
     /// Serve the relay over HTTP behind a TLS terminator.
     Serve {
-        #[arg(long)]
-        config: PathBuf,
+        /// Optional TOML file. PRAXIS_RELAY_* settings override individual entries.
+        #[arg(long, env = "PRAXIS_RELAY_CONFIG")]
+        config: Option<PathBuf>,
     },
 }
 
@@ -52,6 +53,48 @@ struct Config {
     max_connections: Option<usize>,
 }
 
+impl Config {
+    fn load(path: Option<PathBuf>) -> Result<Self, Box<dyn Error>> {
+        let mut fields = match path {
+            Some(path) => fs::read_to_string(path)?.parse::<toml::Table>()?,
+            None => toml::Table::new(),
+        };
+        // Only deployment fields are accepted here. In particular the registration
+        // token stays out of the TOML document and any deserialization errors.
+        for key in [
+            "bind",
+            "public_bind",
+            "public_path",
+            "state_dir",
+            "app_origins",
+            "max_routes",
+            "max_connections",
+        ] {
+            let name = format!("PRAXIS_RELAY_{}", key.to_ascii_uppercase());
+            let raw = match std::env::var(&name) {
+                Ok(value) if !value.trim().is_empty() => value,
+                Ok(_) | Err(std::env::VarError::NotPresent) => continue,
+                Err(_) => return Err(format!("{name} must be UTF-8").into()),
+            };
+            let value = match key {
+                "app_origins" => toml::Value::Array(
+                    raw.split(',')
+                        .map(|v| toml::Value::from(v.trim()))
+                        .collect(),
+                ),
+                "max_routes" | "max_connections" => toml::Value::Integer(
+                    raw.trim()
+                        .parse()
+                        .map_err(|_| format!("{name} must be an integer"))?,
+                ),
+                _ => toml::Value::String(raw),
+            };
+            fields.insert(key.to_owned(), value);
+        }
+        Ok(fields.try_into()?)
+    }
+}
+
 #[derive(Clone)]
 struct Relay {
     side: Option<Side>,
@@ -63,7 +106,7 @@ struct Relay {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let Cli::Serve { config } = Cli::parse();
-    let config: Config = toml::from_str(&fs::read_to_string(config)?)?;
+    let config = Config::load(config)?;
     let registration_token = std::env::var("PRAXIS_RELAY_REGISTRATION_TOKEN").ok();
     let (host, public) = routers(&config, registration_token)?;
     let listener = TcpListener::bind(config.bind).await?;

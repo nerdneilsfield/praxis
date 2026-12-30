@@ -12,9 +12,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --locked --release -p praxis-relay
 
 FROM debian:trixie-slim
-RUN install -d -o 65532 -g 65532 -m 0700 /var/lib/praxis-relay
+RUN install -d -o 65532 -g 65532 -m 0700 /var/lib/praxis-relay \
+    && printf '%s\n' 'bind = "0.0.0.0:43879"' 'state_dir = "/var/lib/praxis-relay"' > /etc/praxis-relay.toml
+ENV PRAXIS_RELAY_CONFIG=/etc/praxis-relay.toml
 COPY --from=build /build/target/release/praxis-relay /usr/local/bin/praxis-relay
 USER 65532:65532
-EXPOSE 43879
+EXPOSE 43879 43881
 ENTRYPOINT ["/usr/local/bin/praxis-relay"]
-CMD ["serve", "--config", "/etc/praxis-relay.toml"]
+CMD ["serve"]
