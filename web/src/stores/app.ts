@@ -1,3 +1,4 @@
+import { changePhase } from "../utils/activity";
 import { type BtwState, type BtwTurn, type Topic, emptyBtw, newTopic, restoreDiscussion, topicOf } from "../features/chat/discussion";
 import { useEffect } from "react";
 import { useStore } from "zustand";
@@ -2369,9 +2370,14 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
 
       const payload = (event.payload ?? {}) as Record<string, unknown>;
 
+      const at = Date.parse(event.at ?? "") || Date.now();
+      const currentTurn = !turnId || event.turn_id === turnId;
       if (event.kind === "turn_started") {
         busy = true;
-        turnId = event.turn_id || turnId;
+        turnId = event.turn_id;
+        const started = typeof payload.started_at === "number" ? payload.started_at : at;
+        progress = { turn_id: turnId, phase: "waiting", started_at: started, phase_started_at: started,
+          calls: 0, text: "", reasoning: "" };
         turnText = "";
         turnReasoning = "";
         committedTextBytes = 0;
@@ -2379,11 +2385,11 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
         streamText = "";
         streamReasoning = "";
         streamToolStarted = false;
-      } else if (
+      } else if (currentTurn && (
         event.kind === "turn_finished" ||
         event.kind === "turn_failed" ||
         event.kind === "turn_cancelled"
-      ) {
+      )) {
         busy = false;
         turnId = null;
         progress = null;
@@ -2394,7 +2400,8 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
         streamText = "";
         streamReasoning = "";
         streamToolStarted = false;
-      } else if (event.kind === "model_output") {
+      } else if (currentTurn && event.kind === "model_output") {
+        if (progress) progress = changePhase(progress, "waiting", at);
         // Advance cumulative committed byte offsets matching Daemon TurnStream semantics.
         const effectiveTurnId = event.turn_id || turnId;
         const computed = computeCommittedBytesForTurn(
@@ -2414,17 +2421,22 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
         streamText = "";
         streamReasoning = "";
         streamToolStarted = false;
-      } else if (event.kind === "execution_started") {
+      } else if (currentTurn && progress && event.kind === "execution_started") {
         streamToolStarted = false;
         progress = {
-          turn_id: event.turn_id ?? turnId ?? "", phase: "executing", started_at: Date.now(),
-          calls: (progress?.calls ?? 0) + 1, text: turnText, reasoning: turnReasoning,
-          tool: String(payload.tool ?? payload.language ?? ""), command: String(payload.command ?? ""),
-          execution_id: String(payload.execution_id ?? ""),
+          ...changePhase(progress, "executing", at), calls: progress.calls + 1, progress: undefined,
+          tool: String(payload.tool ?? payload.language ?? ""),
+          command: String(payload.command ?? payload.path ?? payload.file ?? ""),
+          execution_id: payload.execution_id as string | undefined,
         };
-      } else if (event.kind === "execution_finished" && progress?.execution_id === payload.execution_id) {
-        progress = null;
-      } else if (event.kind === "model_retry") {
+      } else if (currentTurn && progress && event.kind === "execution_finished" && progress.execution_id === payload.execution_id) {
+        progress = { ...changePhase(progress, "waiting", at), tool: null, command: null, execution_id: null, progress: null };
+      } else if (currentTurn && progress && event.kind === "progress_updated" &&
+          (!payload.execution_id || payload.execution_id === progress.execution_id)) {
+        progress = { ...progress, progress: event.payload as TurnProgress["progress"] };
+      } else if (currentTurn && event.kind === "model_retry") {
+        if (progress) progress = { ...changePhase(progress, "retrying", at), phase_started_at: at,
+          retry: event.payload as TurnProgress["retry"], progress: null };
         if (payload.rollback === true) {
           streamToolStarted = false;
           const tb = typeof payload.text_bytes === "number" ? payload.text_bytes : 0;
@@ -2437,6 +2449,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
           streamReasoning = sliceUtf8FromBytes(turnReasoning, committedReasoningBytes);
         }
       } else if (event.kind === "decision_opened") {
+        if (currentTurn && progress) progress = changePhase(progress, "decision", at);
         const id = String(payload.decision_id ?? "");
         if (id) {
           decisions[decisionKey(sessionId, id)] = {
@@ -2461,6 +2474,10 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       } else if (event.kind === "decision_resolved") {
         const id = String(payload.decision_id ?? "");
         if (id) delete decisions[decisionKey(sessionId, id)];
+        if (currentTurn && progress?.phase === "decision" &&
+            !Object.values(decisions).some(d => d.session_id === sessionId && d.turn_id === turnId)) {
+          progress = changePhase(progress, progress.execution_id ? "executing" : "waiting", at);
+        }
       } else if (event.kind === "goal_set") {
         todos = [];
         blocked = null;
@@ -2545,8 +2562,8 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
         typeof st.committed_reasoning === "number" && Number.isFinite(st.committed_reasoning)
           ? Math.max(0, st.committed_reasoning)
           : 0;
-      const turnText = st.busy ? (st.progress?.text ?? cur.turnText) : "";
-      const turnReasoning = st.busy ? (st.progress?.reasoning ?? cur.turnReasoning) : "";
+      const turnText = st.busy ? (st.progress?.text ?? (sameTurn ? cur.turnText : "")) : "";
+      const turnReasoning = st.busy ? (st.progress?.reasoning ?? (sameTurn ? cur.turnReasoning : "")) : "";
       // Preserve committed offset on reconnect / session switch within the same turn so prior model_output steps do not duplicate.
       const committedTextBytes = st.busy
         ? Math.min(
@@ -2571,7 +2588,8 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
             turnId: st.turn_id ?? null,
             model: st.model ?? cur.model,
             effort: st.effort ?? cur.effort,
-            progress: st.progress ?? null,
+            progress: st.busy ? st.progress ?? null : null,
+            streamToolStarted: st.busy && st.progress?.phase === "tool_call",
             turnText,
             turnReasoning,
             committedTextBytes,
@@ -2593,6 +2611,8 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
           [sessionId]: {
             ...cur,
             busy: true,
+            progress: cur.progress && changePhase(cur.progress, textDelta ? "responding" : "thinking"),
+            streamToolStarted: false,
             turnText: textDelta ? cur.turnText + textDelta : cur.turnText,
             turnReasoning: reasoningDelta
               ? cur.turnReasoning + reasoningDelta
@@ -2613,7 +2633,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
       return {
         sessions: {
           ...s.sessions,
-          [sessionId]: { ...cur, streamToolStarted: true },
+          [sessionId]: { ...cur, streamToolStarted: true, progress: cur.progress && changePhase(cur.progress, "tool_call") },
         },
       };
     }),

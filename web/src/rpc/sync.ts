@@ -676,6 +676,8 @@ export class SessionSyncManager {
 
   private handleSessionNotification(sessionId: string, notif: SessionNotification): void {
     const store = this.store.getState();
+    if (notif.type !== "event" && notif.type !== "state" && notif.turn_id &&
+        notif.turn_id !== store.sessions[sessionId]?.turnId) return;
     if (notif.type === "event") {
       this.flushDeltasNow();
       const ev: SessionEvent = {
@@ -838,6 +840,9 @@ export class SessionSyncManager {
   }
 
   private enqueueDelta(sessionId: string, text: string, reasoning: string): void {
+    const pending = this.deltaQueue.get(sessionId);
+    // Preserve phase order if reasoning and answer arrive in the same animation frame.
+    if (pending && Boolean(text) !== Boolean(pending.text)) this.flushDeltasNow();
     const prev = this.deltaQueue.get(sessionId) ?? { text: "", reasoning: "" };
     prev.text += text;
     prev.reasoning += reasoning;

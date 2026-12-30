@@ -94,6 +94,7 @@ describe("app store session synchronization invariants", () => {
       progress: {
         turn_id: "t1",
         started_at: 1,
+        phase_started_at: 1,
         phase: "generating",
         calls: 1,
         text: "step1-step2-ok",
@@ -697,6 +698,7 @@ describe("app store session synchronization invariants", () => {
       progress: {
         turn_id: "t-cur",
         started_at: 1,
+        phase_started_at: 1,
         phase: "generating",
         calls: 1,
         text: "你好，step1-继续输出",
@@ -983,6 +985,7 @@ describe("app store session synchronization invariants", () => {
       progress: {
         turn_id: "t-long",
         started_at: 1,
+        phase_started_at: 1,
         phase: "generating",
         calls: 45,
         text: "前文已输出-流式新增",

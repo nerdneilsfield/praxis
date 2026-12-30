@@ -2,7 +2,7 @@ import { artifactDrag, downloadDragProps, fileDrag } from "../../utils/fileDrag"
 import { topicOf } from "./discussion";
 import { CopyMessageId } from "./MessageReferenceActions";
 import { BotDraftDialog, BotDraftSource } from "./BotDraft";
-import { activityText } from "../../utils/activity";
+import { activityText, elapsed } from "../../utils/activity";
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -300,7 +300,7 @@ type TimelineItem =
       from?: string;
       at?: string;
     }
-  | { kind: "assistant"; seq: number; sourceSeqs?: number[]; turnId: string; text: string; media?: AssistantMedia[]; reasoning?: string; at?: string }
+  | { kind: "assistant"; seq: number; timing?: string; sourceSeqs?: number[]; turnId: string; text: string; media?: AssistantMedia[]; reasoning?: string; at?: string }
   | ExecPair
   | { kind: "exec_group"; seq: number; at?: string; items: ExecPair[] }
   | {
@@ -485,6 +485,15 @@ export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailCo
   const raw: TimelineItem[] = [];
   let lastAssistant: Extract<TimelineItem, { kind: "assistant" }> | undefined;
   const startedMap = new Map<string, number>();
+  const starts = new Map<string, number>();
+  const firstTokens = new Map<string, number>();
+  function timing(ev: SessionEvent) {
+    const start = starts.get(ev.turn_id);
+    const end = Date.parse(ev.at ?? "");
+    const first = firstTokens.get(ev.turn_id);
+    return [start && end >= start ? `整轮 ${elapsed(end - start)}` : "",
+      first != null ? `首个 Token ${first} ms` : ""].filter(Boolean).join(" · ");
+  }
 
   interface PendingTurnChanges {
     turnKey: string;
@@ -554,6 +563,14 @@ export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailCo
     }
 
     switch (ev.kind) {
+      case "turn_started":
+        starts.set(ev.turn_id, typeof p.started_at === "number" ? p.started_at : Date.parse(ev.at ?? ""));
+        break;
+      case "model_usage":
+        if (p.purpose === "turn" && typeof p.first_token_ms === "number" && !firstTokens.has(ev.turn_id)) {
+          firstTokens.set(ev.turn_id, p.first_token_ms);
+        }
+        break;
       case "user_message": {
         lastAssistant = undefined;
         const text = String(p.content ?? p.text ?? "");
@@ -606,9 +623,14 @@ export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailCo
         // Timeline pages can contain only the summary, while subscriptions replay segments.
         const alreadyShown = lastAssistant?.turnId === ev.turn_id &&
           (p.acp === true || lastAssistant.text.trim() === text.trim());
-        if (alreadyShown && lastAssistant) lastAssistant.sourceSeqs = [ev.seq];
-        if (text.trim() && !alreadyShown) {
-          raw.push({ kind: "assistant", seq: ev.seq, turnId: ev.turn_id, text, at: ev.at });
+        const duration = timing(ev);
+        if (alreadyShown && lastAssistant) {
+          lastAssistant.sourceSeqs = [ev.seq];
+          lastAssistant.timing = duration;
+        } else if (text.trim()) {
+          raw.push({ kind: "assistant", seq: ev.seq, turnId: ev.turn_id, text, at: ev.at, timing: duration });
+        } else if (duration) {
+          raw.push({ kind: "notice", seq: ev.seq, at: ev.at, tone: "ok", label: "已完成", text: duration });
         }
         flushPendingChanges();
         break;
@@ -863,20 +885,21 @@ export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailCo
           at: ev.at,
           tone: "error",
           label: "回合失败",
-          text: String(p.reason ?? p.error ?? p.message ?? "未知错误"),
+          text: [timing(ev), p.reason ?? p.error ?? p.message ?? "未知错误"].filter(Boolean).join("\n"),
         });
         flushPendingChanges();
         break;
       }
       case "turn_cancelled": {
-        if (cfg.showNotices) {
+        const duration = timing(ev);
+        if (cfg.showNotices || duration) {
           raw.push({
             kind: "notice",
             seq: ev.seq,
             at: ev.at,
             tone: "warn",
             label: "回合已取消",
-            text: String(p.reason ?? "已停止当前回合，已完成的工作已保留"),
+            text: [duration, p.reason ?? "已停止当前回合，已完成的工作已保留"].filter(Boolean).join(" · "),
           });
         }
         flushPendingChanges();
@@ -2048,6 +2071,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
               </span>
             </div>
           </div>
+          {item.timing && <div className="mb-1 text-xs tabular text-[var(--text-secondary)]">已完成 · {item.timing}</div>}
           {showReasoning && (
             <details
               open={detailConfig.expandThinking}
@@ -2441,6 +2465,7 @@ const StreamingTurnTail: React.FC<{
   showThinking: boolean;
   expandThinking: boolean;
 }> = React.memo(({ sessionId, workspace, showThinking, expandThinking, subtask }) => {
+  const connection = useAppStore(s => s.connectionState);
   const { busy, progress, streamText, streamReasoning, streamToolStarted } = useAppStore(
     useShallow((s) => {
       const cur = s.sessions[sessionId];
@@ -2458,18 +2483,18 @@ const StreamingTurnTail: React.FC<{
   const deferredStreamText = useDeferredValue(streamText);
   const deferredStreamReasoning = useDeferredValue(streamReasoning);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const retryAt = progress?.retry?.retry_at ?? null;
+  const turnId = progress?.turn_id;
 
   useEffect(() => {
-    if (!retryAt && !subtask?.at) return;
+    if (!busy) return;
     setNowMs(Date.now());
     const t = setInterval(() => setNowMs(Date.now()), 500);
     return () => clearInterval(t);
-  }, [retryAt, subtask?.at]);
+  }, [busy, turnId, sessionId]);
 
   const seconds = Math.max(0, Math.floor((nowMs - Date.parse(subtask?.at ?? "")) / 1000));
 
-  if (!busy && !deferredStreamText && !deferredStreamReasoning) {
+  if (!busy) {
     return null;
   }
 
@@ -2485,8 +2510,13 @@ const StreamingTurnTail: React.FC<{
       <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
         <Loader2 size={13} className="animate-spin" style={{ color: "var(--accent)" }} />
         <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-          {activityText(streamToolStarted && !progress?.command ? "tool_call" : progress?.phase || "运行中")}
+          {activityText(connection !== "connected" ? connection : progress?.phase || "运行中")}
         </span>
+        {progress && <span className="tabular text-[var(--text-secondary)]">
+          {connection === "connected" && progress.phase_started_at > 0 &&
+            `本阶段 ${elapsed(nowMs - progress.phase_started_at)} · `}
+          整轮 {elapsed(nowMs - progress.started_at)}
+        </span>}
         {progress?.tool && (
           <span className="mono" style={{ color: "var(--text-secondary)" }}>
             {progress.tool}
