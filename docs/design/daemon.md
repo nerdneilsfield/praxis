@@ -113,6 +113,8 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 ### 自主模式
 
+`control/apply` 的 `start_auto.interval_ms` 指定两次自动唤醒的最小间隔，单位为毫秒。新任务默认立即续跑，更新时省略表示保留，传 `0` 清除。空闲会话首轮立即启动。Daemon 从 `from = "auto"` 的 `turn_started.started_at` 恢复最近一次唤醒时间，原地更新时保留 `last_wake_at`。提前结束时，调度器只保留一个到期时间。若运行时间已经超过间隔，回合结束时只续一次。等待计入时间预算，停止时撤销待唤醒记录。用户消息、作业回调和独立计划不受此间隔限制。
+
 自主模式由 Daemon 的会话闭环驱动。开启 `auto` 前要求会话存在未完成目标（支持从 `StartAuto` 直接写入目标文本），允许在 `sandbox = off` 下开启；目标没有检查命令时，以最新一次 `goal_set` 之后的 Todo 全部完成为结束条件（开启时若当前目标的 Todo 已全部完成则不再投递回合）。默认不限时长、轮次和费用，也支持 `unlimited` 或将单项置 `0` 解除限制；运行中再次 `StartAuto` 可原地更新预算并保留 `started_at`、`base_turns` 与 `base_spent_usd`（若设置了 `time` 预算，计时线程触发取消前会复核最新 `auto.budget.time_ms`）。每次回合在 `close()` 结算时，Daemon 读取历史中的自主状态，统计自 `auto_started` 以来的回合数，并汇总本会话及其全部派生子会话的 `model_usage` 费用：
 
 1. 若当前回合因限流进入 `quota_park`（等待时长不超过 `24h`、`MAX_CONSECUTIVE_PARKS = 8` 次连续停放上限未满且 Auto 预算尚未耗尽）或被用户 `/redirect`，Daemon 不停止 Auto：`/redirect` 在打断后保留 Auto 并在新方向结束后继续结算，`quota_park` 则在会话记录中写入 `quota_parked` 并创建 `QUOTA_PARK_CREATOR` 一次性 `at` 定时任务在冷却结束时自动唤醒同一会话（`depth=0`、跳过 `user_paused`/`queue_paused` 且不计入 `schedule_runs` / 无人值守计数；若用户后续主动发消息或取消，则清理未触发的 `quota_park` 定时任务）；若回合内模型调用 `praxis.goal.block` 写入了 `goal_blocked`，Auto 在当前回合结束后停止并记原因为 `"blocked: <reason>"`，直到后续收到人类用户消息（`from IS NULL`）或目标事件变更（`goal_set`/`goal_done`/`goal_cleared`）才解除阻塞；其余情况（目标已完成、当前目标 Todo 全部完成、预算耗尽、被用户取消、回合失败、触发无人值守上限或 Daemon 正在停机）写入 `auto_stopped` 并记录原因。

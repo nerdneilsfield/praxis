@@ -899,6 +899,9 @@ enum SessionOp {
         /// Continue across completed batches
         #[arg(long, conflicts_with = "off")]
         overnight: bool,
+        /// Minimum time between automatic turn starts, e.g. 10m (0 to clear)
+        #[arg(long, conflicts_with = "off")]
+        interval: Option<String>,
         /// Maximum autonomous turns
         #[arg(long, conflicts_with = "off")]
         turns: Option<u32>,
@@ -5359,7 +5362,7 @@ fn session_command(
                 }
             }
             Auto {
-                overnight, mode,
+                overnight, mode, interval,
                 turns,
                 time,
                 cost,
@@ -5367,25 +5370,28 @@ fn session_command(
             } => {
                 let stopping = off || mode.as_deref() == Some("off");
                 if stopping {
-                    if overnight || turns.is_some()
+                    if overnight || interval.is_some() || turns.is_some()
                         || time.is_some()
                         || cost.is_some()
                         || (off && mode.is_some())
                     {
                         usage_error(
-                            "usage: praxis session <ID> auto [--overnight] [--turns N] [--time DURATION] [--cost USD] | off",
+                            "usage: praxis session <ID> auto [--overnight] [--interval DURATION] [--turns N] [--time DURATION] [--cost USD] | off",
                         );
                     }
                     apply_control(ControlOp::StopAuto {}).await?;
                 } else if let Some(other) = mode {
                     usage_error(&format!(
-                        "unknown auto mode argument {other:?}; expected `off` or --turns/--time/--cost"
+                        "unknown auto mode argument {other:?}; expected `off` or --turns/--time/--cost/--interval"
                     ));
                 } else {
                     let (turns, time_ms, cost_usd) =
                         praxis::parse_auto_budget(turns, time.as_deref(), cost)
                             .unwrap_or_else(|err| usage_error(&err.to_string()));
+                    let interval_ms = praxis::parse_auto_duration(interval.as_deref(), "interval")
+                        .unwrap_or_else(|err| usage_error(&err.to_string()));
                     apply_control(ControlOp::StartAuto {
+                        interval_ms,
                         turns,
                         time_ms,
                         cost_usd,

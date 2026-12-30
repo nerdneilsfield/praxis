@@ -176,6 +176,7 @@ export type ControlOp =
         goal?: string | null;
         unlimited?: boolean;
         overnight?: boolean;
+        interval_ms?: number | null;
       };
     }
   | {

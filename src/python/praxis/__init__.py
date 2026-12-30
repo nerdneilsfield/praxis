@@ -1666,16 +1666,18 @@ class auto:
     """当前会话的自主模式。需要 Daemon。"""
 
     @staticmethod
-    async def start(goal=None, *, check=None, turns=None, time=None, cost=None, overnight=False):
+    async def start(goal=None, *, check=None, turns=None, time=None, cost=None, overnight=False, interval=None):
         """请求用户批准后开启自主模式，返回报告文本。
 
         默认不限时长、轮次和费用。overnight=True 时单批 Todo 完成后继续。
+        interval 设置两次自动唤醒的最小间隔（如 "10m" 或秒数），0 取消间隔。
         goal 省略时使用当前目标；check 可选，交给用户审批；time 可为
         humantime 字符串或秒数。用户拒绝、超时或回合取消时抛出 Declined。
         """
         return await _call(
             "auto.start",
             overnight=overnight,
+            interval=_schedule_spec(interval),
             goal=goal,
             check=check,
             turns=turns,

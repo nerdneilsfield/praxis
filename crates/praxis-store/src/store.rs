@@ -45,6 +45,8 @@ pub struct AutoBudget {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overnight: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turns: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_ms: Option<u64>,
@@ -57,6 +59,8 @@ pub struct AutoBudget {
 pub struct AutoState {
     pub budget: AutoBudget,
     pub started_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_wake_at: Option<i64>,
     pub turns_used: u32,
     pub spent_usd: f64,
 }
@@ -4021,12 +4025,13 @@ pub fn read_auto_state(db: &Connection, session: &str) -> Result<Option<AutoStat
     let started_at = event.payload["started_at"].as_i64().unwrap_or(0);
     let base_turns = event.payload["base_turns"].as_u64().unwrap_or(0) as u32;
     let base_spent_usd = event.payload["base_spent_usd"].as_f64().unwrap_or(0.0);
-    let turns_since: u32 = db.query_row(
-        "SELECT COUNT(*) FROM events WHERE session_id=?1 AND seq > ?2 AND kind='turn_started' \
+    let (turns_since, last_wake): (u32, Option<i64>) = db.query_row(
+        "SELECT COUNT(*), MAX(payload->>'started_at') FILTER (WHERE payload->>'from'='auto') \
+         FROM events WHERE session_id=?1 AND seq > ?2 AND kind='turn_started' \
          AND turn_id NOT IN ('context-fold','context-pin','inbox','undo','goal','auto') \
          AND turn_id NOT LIKE 'compact-%'",
         params![session, event.seq],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let spent_since: f64 = db.query_row(
         "SELECT COALESCE(SUM(json_extract(payload,'$.cost_usd')), 0.0) \
@@ -4040,6 +4045,7 @@ pub fn read_auto_state(db: &Connection, session: &str) -> Result<Option<AutoStat
     Ok(Some(AutoState {
         budget,
         started_at,
+        last_wake_at: last_wake.or_else(|| event.payload["last_wake_at"].as_i64()),
         turns_used: base_turns.saturating_add(turns_since),
         spent_usd: base_spent_usd + spent_since,
     }))

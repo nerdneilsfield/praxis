@@ -636,6 +636,7 @@ impl Kernels {
                             host::respond(stream, set_plan_mode(history, &mode));
                         }
                         Request::AutoStart {
+                            interval,
                             overnight,
                             goal,
                             check,
@@ -650,7 +651,8 @@ impl Kernels {
                                     || peer.as_ref().is_some_and(peer_closed)
                             };
                             let result = start_auto(
-                                history, goal, check, turns, time, cost, overnight, confirm, &gone,
+                                history, goal, check, turns, time, cost, overnight, interval,
+                                confirm, &gone,
                             );
                             host::respond(stream, result);
                         }
@@ -3009,6 +3011,7 @@ fn start_auto(
     time: Option<String>,
     cost: Option<f64>,
     overnight: bool,
+    interval: Option<String>,
     confirm: Option<&Confirm>,
     gone: &dyn Fn() -> bool,
 ) -> Result<Value> {
@@ -3048,6 +3051,8 @@ fn start_auto(
     };
     let (turns, time_ms, cost) = crate::parse_auto_budget(turns, time.as_deref(), cost)
         .map_err(|error| host::failure("invalid", error.to_string()))?;
+    let interval_ms = crate::parse_auto_duration(interval.as_deref(), "interval")
+        .map_err(|error| host::failure("invalid", error.to_string()))?;
     let stored = stored_session(history)?;
     let (mut payload, report, _, _) = crate::agent::prepare_start_auto(
         Some(goal.clone()),
@@ -3058,6 +3063,7 @@ fn start_auto(
         cost,
         false,
         overnight,
+        interval_ms,
     )
     .map_err(|error| host::failure("invalid", error.to_string()))?;
     let summary = format!("auto: {}", goal.text);

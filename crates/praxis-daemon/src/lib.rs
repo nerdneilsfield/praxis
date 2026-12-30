@@ -69,7 +69,7 @@ mod worktree;
 
 #[cfg(feature = "local")]
 pub use agent::{Session, run_configured};
-pub use ops::{ControlOp, ReuseCompact, TurnOp, parse_auto_budget};
+pub use ops::{ControlOp, ReuseCompact, TurnOp, parse_auto_budget, parse_auto_duration};
 
 #[cfg(feature = "local")]
 pub use provider::{Provider, ProviderResponse};

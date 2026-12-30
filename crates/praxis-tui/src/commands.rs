@@ -580,8 +580,7 @@ fn advisor_command(arg: &str) -> Result<Command> {
 }
 
 const GOAL_USAGE: &str = "用法: /goal [--check <COMMAND>] [<text>|clear]";
-const AUTO_USAGE: &str =
-    "用法: /auto [unlimited] [turns=20|0] [time=1h|0] [cost=<美元>] [<目标>] | off";
+const AUTO_USAGE: &str = "用法: /auto [unlimited] [turns=20|0] [time=1h|0] [interval=10m|0] [cost=<美元>] [<目标>] | off";
 
 fn auto_command(arg: &str, overnight: bool) -> Result<Command> {
     if arg == "off" {
@@ -594,7 +593,8 @@ fn auto_command(arg: &str, overnight: bool) -> Result<Command> {
         return Err(AUTO_USAGE.into());
     }
     let mut turns = None;
-    let mut time: Option<&str> = None;
+    let mut time = None;
+    let mut interval_ms = None;
     let mut cost = None;
     let mut unlimited = false;
     let mut rest = arg.trim();
@@ -607,9 +607,7 @@ fn auto_command(arg: &str, overnight: bool) -> Result<Command> {
             rest = tail.trim_start();
             continue;
         }
-        if let Some((key, value)) = token.split_once('=')
-            && !value.is_empty()
-        {
+        if let Some((key, value)) = token.split_once('=') {
             match key {
                 "turns" => {
                     turns = Some(match value {
@@ -622,15 +620,13 @@ fn auto_command(arg: &str, overnight: bool) -> Result<Command> {
                     continue;
                 }
                 "time" => {
-                    time = Some(if matches!(value, "none" | "unlimited" | "inf") {
-                        "0"
-                    } else {
-                        // Safe because `token` is a slice of `rest` without quotes here, or fallback cleanly:
-                        rest.split_whitespace()
-                            .next()
-                            .and_then(|raw| raw.strip_prefix("time="))
-                            .unwrap_or("0")
-                    });
+                    time = Some(value.to_owned());
+                    rest = tail.trim_start();
+                    continue;
+                }
+                "interval" => {
+                    interval_ms = praxis_daemon::parse_auto_duration(Some(value), "interval")
+                        .map_err(|err| format!("{AUTO_USAGE} · {err}"))?;
                     rest = tail.trim_start();
                     continue;
                 }
@@ -651,7 +647,7 @@ fn auto_command(arg: &str, overnight: bool) -> Result<Command> {
         break;
     }
     let goal = (!rest.is_empty()).then(|| rest.to_owned());
-    let (turns, time_ms, cost_usd) = crate::parse_auto_budget(turns, time, cost)
+    let (turns, time_ms, cost_usd) = crate::parse_auto_budget(turns, time.as_deref(), cost)
         .map_err(|err| format!("{AUTO_USAGE} · {err}"))?;
     Ok(Command::Control(ControlOp::StartAuto {
         turns,
@@ -660,6 +656,7 @@ fn auto_command(arg: &str, overnight: bool) -> Result<Command> {
         goal,
         unlimited,
         overnight,
+        interval_ms,
     }))
 }
 
@@ -1617,13 +1614,13 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/overnight",
-        "夜间持续迭代 · [time=8h] [turns=160] [cost=<美元>] [目标] | off",
-        "`/overnight time=8h 优化并验证性能` 按总目标持续推进，单批 Todo 完成后继续。`/overnight off` 停止续跑。",
+        "夜间持续迭代 · [time=8h] [interval=10m] [turns=160] [cost=<美元>] [目标] | off",
+        "`/overnight time=8h interval=10m 优化并验证性能` 每批 Todo 完成后继续。两次自动唤醒至少相隔 10 分钟，忙时等到空闲，只续一次。`/overnight off` 停止续跑。",
     ),
     (
         "/auto",
-        "开启或关闭自主模式，无检查命令时 Todo 全部完成即停 · [turns=20] [time=1h] [cost=<美元>] | off",
-        "`/auto [turns=20] [time=1h] [cost=<美元>]` 开启，`/auto off` 关闭。\n要求已有未完成目标；有检查命令时按命令判定完成，没有时 Todo 全部完成即结束，仍受轮数、时间与费用预算限制。",
+        "开启或关闭自主模式，无检查命令时 Todo 全部完成即停 · [turns=20] [time=1h] [interval=10m] [cost=<美元>] | off",
+        "`/auto [turns=20] [time=1h] [interval=10m] [cost=<美元>]` 开启，`interval=0` 取消间隔，`/auto off` 关闭。\n要求已有未完成目标；有检查命令时按命令判定完成，没有时 Todo 全部完成即结束，仍受轮数、时间与费用预算限制。",
     ),
     (
         "/reload",
@@ -2046,7 +2043,7 @@ mod tests {
         assert!(parse("/goal --check").is_err());
         assert!(parse("/goal --check \"cargo test\"").is_err());
         assert!(
-            matches!(parse("/overnight time=6h 优化性能").unwrap(), Command::Control(ControlOp::StartAuto { overnight: true, time_ms: Some(21_600_000), goal: Some(g), .. }) if g == "优化性能")
+            matches!(parse("/overnight time=6h interval=10m 优化性能").unwrap(), Command::Control(ControlOp::StartAuto { overnight: true, time_ms: Some(21_600_000), interval_ms: Some(600_000), goal: Some(g), .. }) if g == "优化性能")
         );
         assert_eq!(kind("/overnight off"), "stop-auto");
         assert_eq!(kind("/auto"), "start-auto");
@@ -2058,7 +2055,7 @@ mod tests {
                 time_ms: Some(1_800_000),
                 cost_usd: Some(c),
                 goal: None,
-                unlimited: false, overnight: false,
+                unlimited: false, overnight: false, interval_ms: None,
             }) if (c - 1.5).abs() < 1e-9
         ));
         assert!(matches!(
@@ -2068,7 +2065,7 @@ mod tests {
                 time_ms: None,
                 cost_usd: None,
                 goal: Some(g),
-                unlimited: true, overnight: false,
+                unlimited: true, overnight: false, interval_ms: None,
             }) if g == "完成整个项目重构"
         ));
         assert!(matches!(
@@ -2078,7 +2075,7 @@ mod tests {
                 time_ms: None,
                 cost_usd: None,
                 goal: Some(g),
-                unlimited: false, overnight: false,
+                unlimited: false, overnight: false, interval_ms: None,
             }) if g == "完成整个项目重构"
         ));
         assert!(parse("/auto").unwrap().runs_during_turn());

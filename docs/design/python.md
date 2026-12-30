@@ -81,7 +81,7 @@ parent: Agent | None  # 由模块 __getattr__ 读取 PRAXIS_PARENT 动态返回
 self: Session | None  # 由模块 __getattr__ 读取 PRAXIS_SELF 动态返回
 async def models() -> list[Model]
 async def fork(prompt: str | None = None, *, name: str | None = None, turn_id: str | None = None, boundary: str | None = None) -> Agent
-auto.start(goal: str | None = None, *, check: str | None = None, turns: int | None = None, time: str | float | None = None, cost: float | None = None) -> str
+auto.start(goal: str | None = None, *, check: str | None = None, turns: int | None = None, time: str | float | None = None, cost: float | None = None, overnight: bool = False, interval: str | float | None = None) -> str
 auto.stop() -> str
 async def refine(global_: bool = False) -> str
 async def distill(goal: str, global_: bool = False) -> str
@@ -342,7 +342,9 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 
 `fork(prompt=None, *, name=None, turn_id=None, boundary=None)` 走与 `/fork` 相同的已提交历史分叉路径：复制已完成回合、目标、Todo、模式、sandbox 覆盖与上下文快照，排除未结束回合、收件箱待办与自主模式状态；分叉仍是顶层会话，但记录父会话以便调用方通过 `Agent` 句柄 `wait`、`status`、`send`、`cancel` 和 `events` 控制它。`name` 给分叉设置全局唯一名称；`prompt` 非空时作为分叉会话的第一条消息并立即启动一个回合，返回的 `Agent.wait()` 等待该回合；`turn_id` 与 `boundary`（如 `"before"`）控制分叉位置，返回句柄另附 `turn_id`、`boundary`、`through_seq` 与 `draft`。该接口需要 Daemon，`exec --foreground` 下返回 `denied`。
 
-`praxis.auto.start(goal=None, *, check=None, turns=None, time=None, cost=None)` 请求用户批准为当前会话开启自主模式，对应 `kind="auto"` 待决定事项，受 `[decisions.auto]` 的超时规则约束（默认到期拒绝）。`goal` 省略时使用当前未完成目标；提供时先校验非空并可在批准后覆盖目标，`check` 可覆盖该目标的检查命令；默认不限时长、轮次和费用，`time` 可用 `humantime` 字符串或秒数，`cost` 为正的美元上限。目标、sandbox、预算和是否已在自主模式都在打开决定前检查。只有用户接受后才写入 `goal_set`（如有覆盖）与 `auto_started`，本回合结束后由 Daemon 按正常自主模式续跑；拒绝、超时或回合取消抛出 `Declined`。`await praxis.auto.stop()` 无需批准，写入 `auto_stopped`（`reason="stopped by model"`）；`auto.start` 需要 Daemon（`exec --foreground` 下返回 `denied`），`auto.stop` 不需要。
+`praxis.auto.start(goal=None, *, check=None, turns=None, time=None, cost=None, overnight=False, interval=None)` 请求用户批准为当前会话开启自主模式，对应 `kind="auto"` 待决定事项，受 `[decisions.auto]` 的超时规则约束（默认到期拒绝）。`goal` 省略时使用当前未完成目标；提供时先校验非空并可在批准后覆盖目标，`check` 可覆盖该目标的检查命令；默认不限时长、轮次和费用，`time` 可用 `humantime` 字符串或秒数，`cost` 为正的美元上限。目标、sandbox、预算和是否已在自主模式都在打开决定前检查。只有用户接受后才写入 `goal_set`（如有覆盖）与 `auto_started`，本回合结束后由 Daemon 按正常自主模式续跑；拒绝、超时或回合取消抛出 `Declined`。`await praxis.auto.stop()` 无需批准，写入 `auto_stopped`（`reason="stopped by model"`）；`auto.start` 需要 Daemon（`exec --foreground` 下返回 `denied`），`auto.stop` 不需要。
+
+`await praxis.auto.start(goal="优化性能", overnight=True, time="8h", interval="10m")` 请求跨批次迭代。`interval` 可传时长字符串或秒数，指定两次自动回合开始之间的最小间隔。运行中省略该参数会沿用当前间隔，传 `0` 清除间隔。等待计入 `time`。
 
 `praxis.refine(global_=False)` 与 `praxis.distill(goal, global_=False)` 把与 `/refine [global]`、`/distill [global] <goal>` 相同的独立回合排到当前回合之后：当前会话写入者在当前回合正常结束后把 `turn_started` 的 kind 记为 `refine` 或 `distill` 并运行原有流程，模型提议的记忆或脚本、技能文件差异仍分别经 `[decisions.write]` 的 `kind="write"` 决定由用户逐个接受（`distill(..., global_=True)` 将技能文件写入全局 `<config_dir>/skills/`，无需项目信任）；当前回合取消、失败或被重定向时排队请求丢弃。调用立即返回 `"queued refine"` 或 `"queued distill"`，需要 Daemon，`exec --foreground` 下返回 `denied`；`distill` 的空目标返回 `invalid`。
 

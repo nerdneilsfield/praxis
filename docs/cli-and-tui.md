@@ -103,7 +103,7 @@
 | `reload` | 重新加载指令文件、记忆、项目信任、技能与 `mcp.json` |
 | `model [--json] [NAME]` / `effort [--json] [LEVEL]` | 查询或切换该会话的模型与推理强度 |
 | `goal [--json] [--check <COMMAND>] [<TEXT>\|clear\|--clear]` | 查看、设置或清除会话目标；`--check` 指定 `goal.done` 的检查命令，省略文本时查看当前目标，`clear` 或 `--clear` 清除 |
-| `auto [--overnight] [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启、调整预算或关闭自主模式（也可传 `--off` 关闭；默认不限轮次、时长和费用；`--turns 0`、`--time 0\|none\|unlimited`、`--cost 0` 可分别解除对应预算限制；CLI 不接受 `--unlimited` 或 `goal=<TEXT>`，这两项仅在 TUI `/auto` 中支持；已开启时可原地追加或修改预算；允许在 `sandbox = off` 下启动；目标没有检查命令时，以当前目标之后的 Todo 全部完成为结束条件）；开启后会话空闲时立即排入第一轮续跑消息 |
+| `auto [--overnight] [--interval <DURATION>] [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启、调整预算或关闭自主模式（也可传 `--off` 关闭；默认不限轮次、时长和费用；`--turns 0`、`--time 0\|none\|unlimited`、`--cost 0` 可分别解除对应预算限制；CLI 不接受 `--unlimited` 或 `goal=<TEXT>`，这两项仅在 TUI `/auto` 中支持；已开启时可原地追加或修改预算；允许在 `sandbox = off` 下启动；目标没有检查命令时，以当前目标之后的 Todo 全部完成为结束条件）；空闲时立即启动第一轮，`--interval 10m` 设置自动唤醒的最小间隔 |
 | `compact [INSTRUCTIONS]` | 压缩较早的对话回合；可选传入保留说明交由摘要模型参考 |
 | `refine [--global] [--yes]` | 整理项目或全局记忆并展示 diff，确认后写入 |
 | `distill [--global] [--yes] <GOAL>` | 提取可复用的脚本或技能并展示 diff，确认后写入（默认写入当前项目 `.agents/skills/`；传入 `--global` 时直接写入全局 `<config_dir>/skills/<skill-name>/SKILL.md` 及辅助脚本，无需项目信任） |
@@ -285,8 +285,9 @@ ACP 会话可以补全外部 Agent 声明的命令。与内置命令重名时，
 | 上下文、交接与记忆 | `/context`（查看上下文预算与构成）、`/context history`（展开最近 20 次压缩档案）、`/usage`、`/trace`（查看按回合拆分的 Token、Prompt Cache 命中率与费用明细）、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact [保留要求]`、`/memory [list\|search <词>\|add [--global] <标题> :: <内容>\|mode <auto\|pinned\|off>\|pin <ID>\|unpin <ID>\|delete <ID>]`、`/digest [--save]`（从当前会话提炼阶段记忆摘要）、`/handoff [--open] [--file <路径>]... [--output <路径>] [--through-seq <N>] [--before <N>] [--after <N>] [--format prompt\|bundle] [说明]`（`--open` 生成快照并立即在新标签页中以该上下文启动续接会话）/ `/handoff show <ID> [--output <路径>]`、`/advisor [<问题>]`（创建只读顾问会话评审当前上下文或问题）、`/verify [<说明>]`（经只读 `/btw` 核验最近回复中的 `file:line`、符号与引用真实性）、`/ports [list\|forward <端口> [标签]\|close <ID>]`、`/attention`（查看并跳转跨标签页待审批、阻塞或报错会话）、`/reload`、`/refine [global]`、`/distill [global] <goal>`（支持 `global` / `--global` 写入全局 `<config_dir>/skills/`） |
 | 拷问 | `/grill <主题>`：发送一条普通消息，内容是内置模板，要求模型先调研代码，再用 `praxis.ask_user` 每轮问 1–4 个会实质改变结果的问题（第一个选项是推荐项并说明理由），问到没有未决问题为止，最后输出共识摘要并单独列出未定条目 |
 | 目标 | `/goal`（查看）、`/goal [--check "<COMMAND>"] <text>`（设置）、`/goal clear`（清除） |
-| 夜间持续迭代 | Web 和 TUI 使用 `/overnight time=8h turns=160 cost=10 持续优化并实测性能`。参数放在目标前，省略目标沿用未完成的目标。新任务默认不限时长、轮次和费用。每批 Todo 完成后继续推进总目标。`/overnight off` 或 `/auto off` 停止续跑，已启动的持久作业需单独停止。CLI 对已有目标使用 `praxis session <ID> auto --overnight`。 |
-| 自主模式 | `/auto [unlimited] [turns=20\|0\|none] [time=1h\|0\|none] [cost=<美元>\|0\|none] [<goal>]`（开启或运行中原地更新预算；支持在参数中直接附带目标文本；允许 `sandbox = off` 下开启，且在配额暂停 `quota_park` 与 `/redirect` 期间保留 Auto 状态；目标没有检查命令时，当前目标之后的 Todo 全部完成即结束；遇到 `goal_blocked` 时自动暂停）、`/auto off`（关闭） |
+| 最小唤醒间隔 | `/overnight` 和 `/auto` 都支持 `interval=10m`。从上次自动回合开始计时，跑了 3 分钟就再等 7 分钟，跑了 25 分钟就结束后只续一次。等待计入时间预算。新任务默认无间隔，运行中可用 `/auto interval=15m` 调整，用 `/auto interval=0` 清除。用户消息照常处理。 |
+| 夜间持续迭代 | Web 和 TUI 使用 `/overnight time=8h interval=10m turns=160 cost=10 持续优化并实测性能`。参数放在目标前，省略目标沿用未完成的目标。新任务默认不限时长、轮次和费用。每批 Todo 完成后继续推进总目标。`/overnight off` 或 `/auto off` 停止续跑，已启动的持久作业需单独停止。CLI 对已有目标使用 `praxis session <ID> auto --overnight --interval 10m`。 |
+| 自主模式 | `/auto [unlimited] [interval=10m] [turns=20\|0\|none] [time=1h\|0\|none] [cost=<美元>\|0\|none] [<goal>]`（开启或运行中原地更新预算；支持在参数中直接附带目标文本；允许 `sandbox = off` 下开启，且在配额暂停 `quota_park` 与 `/redirect` 期间保留 Auto 状态；目标没有检查命令时，当前目标之后的 Todo 全部完成即结束；遇到 `goal_blocked` 时自动暂停）、`/auto off`（关闭） |
 | Todo | `/todo` |
 | 模式 | `/plan [<任务>]`：无参时切换 build / plan 模式；带 `<任务>` 时直接切入 `plan` 模式并提交规划请求（支持中文等非 ASCII 无空格连写，如 `/plan重构认证`）；`plan` 模式下 sandbox 强制只读并禁用越权，回合进行中无参切换经 `mode_changed` 写入（已处于 `plan` 模式时带 `<任务>` 直接排队，处于 `build` 模式时等待回合结束后再切换） |
 | 计划审批 | “批准并执行”保留对话，“压缩上下文后执行”先总结调研，“仅带计划执行”跳过历史对话并保留置顶消息。批准时可沿用本会话的 build 权限，或选择只读、低权限模式、自动、完全访问。选定的权限持续到本会话再次调整，不改全局配置。选择“继续修改”或“留在 plan”会跳过权限选择。 |

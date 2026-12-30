@@ -47,6 +47,7 @@ import {
 interface ShowAutoState {
   budget?: {
     overnight?: boolean;
+    interval_ms?: number | null;
     turns?: number | null;
     time_ms?: number | null;
     cost_usd?: number | null;
@@ -158,6 +159,7 @@ export const OverviewPanel: React.FC<{
   const [goalCheckInput, setGoalCheckInput] = useState("");
   const [autoTurns, setAutoTurns] = useState("");
   const [autoCost, setAutoCost] = useState("");
+  const [autoInterval, setAutoInterval] = useState("");
   const [modelFilter, setModelFilter] = useState("");
   const [acpFilters, setAcpFilters] = useState<Record<string, string>>({});
   const [newTodoText, setNewTodoText] = useState("");
@@ -261,6 +263,9 @@ export const OverviewPanel: React.FC<{
   const goalObj = show.goal as { text?: string; check?: string; done?: boolean } | null | undefined;
   const autoObj = (show.auto ?? null) as ShowAutoState | null;
   const autoActive = autoObj != null;
+  const intervalMs = autoObj?.budget?.interval_ms;
+  const intervalInputMs = autoInterval ? Number(autoInterval) * 60_000 : null;
+  const invalidInterval = intervalInputMs != null && (!Number.isSafeInteger(intervalInputMs) || intervalInputMs < 0);
   const meter = contextMeter(usage.context, show.context, show.context_window);
 
   const todos: TodoEntry[] = useMemo(() => {
@@ -875,7 +880,7 @@ export const OverviewPanel: React.FC<{
           </span>
           <button
             type="button"
-            disabled={busyOp}
+            disabled={busyOp || (!autoActive && invalidInterval)}
             onClick={() =>
               void applyControl(
                 autoActive
@@ -884,6 +889,7 @@ export const OverviewPanel: React.FC<{
                       start_auto: {
                         turns: Number(autoTurns) > 0 ? Number(autoTurns) : null,
                         cost_usd: Number(autoCost) > 0 ? Number(autoCost) : null,
+                        interval_ms: intervalInputMs,
                       },
                     },
               )
@@ -913,6 +919,9 @@ export const OverviewPanel: React.FC<{
               )}
               轮次: {autoObj.turns_used ?? 0}/{autoObj.budget?.turns ?? "∞"}
             </span>
+            {!!intervalMs && (
+              <span>最小唤醒间隔 {intervalMs % 60_000 === 0 ? `${intervalMs / 60_000} 分钟` : `${intervalMs / 1000} 秒`}</span>
+            )}
             <span>
               花费: ${(autoObj.spent_usd ?? 0).toFixed(4)}
               {autoObj.budget?.cost_usd != null ? ` / $${autoObj.budget.cost_usd}` : ""}
@@ -935,6 +944,21 @@ export const OverviewPanel: React.FC<{
               className="tabular min-w-0 rounded border px-2 py-0.5"
               style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
             />
+            <label className="col-span-2 flex items-center gap-1.5" title="从上次自动唤醒开始计时，到点仍在运行就等到本轮结束。">
+              最小唤醒间隔
+              <input
+                type="number"
+                min="0"
+                step="any"
+                aria-invalid={invalidInterval}
+                value={autoInterval}
+                onChange={(e) => setAutoInterval(e.target.value)}
+                placeholder="不限"
+                className="tabular min-w-0 flex-1 rounded border px-2 py-0.5"
+                style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
+              />
+              分钟
+            </label>
           </div>
         )}
         {goalObj?.text ? (

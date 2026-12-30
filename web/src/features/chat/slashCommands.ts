@@ -64,14 +64,14 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   },
   {
     name: "/overnight",
-    usage: "/overnight [time=8h] [turns=160] [cost=美元] [目标] | off",
-    desc: "夜间持续迭代，完成一批 Todo 后继续推进总目标",
+    usage: "/overnight [time=8h] [interval=10m] [turns=160] [cost=美元] [目标] | off",
+    desc: "跨 Todo 批次持续迭代，interval 设置最小唤醒间隔",
     group: "session",
   },
   {
     name: "/auto",
-    usage: "/auto [turns=20] [time=10m] [cost=2] [unlimited] [off]",
-    desc: "开启或关闭自主运行模式",
+    usage: "/auto [turns=20] [time=10m] [interval=10m] [cost=2] [unlimited] [off]",
+    desc: "自主续跑，interval=0 取消最小唤醒间隔",
     group: "session",
   },
   { name: "/compact", usage: "/compact [保留说明]", desc: "压缩当前会话上下文", group: "context" },
@@ -691,25 +691,28 @@ export async function executeSlashOrBang(
         await applyControl({ stop_auto: {} });
         return true;
       }
-      const budget: { turns?: number; time_ms?: number; cost_usd?: number; unlimited?: boolean } = {};
+      const budget: Extract<ControlOp, { start_auto: unknown }>["start_auto"] = {};
       let goal = arg;
       while (goal) {
         const [token] = goal.split(/\s+/, 1);
         if (token === "unlimited") {
           budget.unlimited = true;
         } else {
-          const option = /^(turns|time|cost)=(.*)$/.exec(token);
+          const option = /^(turns|time|interval|cost)=(.*)$/.exec(token);
           if (!option) break;
           const [, key, raw] = option;
           const value = ["0", "none", "unlimited", "inf"].includes(raw) ? 0
-            : key === "time" ? parseDurationMs(raw) : Number(raw);
+            : key === "time" || key === "interval" ? parseDurationMs(raw) : Number(raw);
           if (!raw || value == null || !Number.isFinite(value) || value < 0 ||
               (key !== "cost" && !Number.isSafeInteger(value))) {
             ctx.onKeepDraft?.();
-            store.pushToast("warn", `无效预算 ${token}，示例 time=8h turns=160 cost=5`);
+            store.pushToast("warn", `无效参数 ${token}，示例 time=8h interval=10m turns=160 cost=5`);
             return true;
           }
-          budget[key === "time" ? "time_ms" : key === "cost" ? "cost_usd" : "turns"] = value;
+          if (key === "interval") budget.interval_ms = value;
+          else if (key === "time") budget.time_ms = value;
+          else if (key === "cost") budget.cost_usd = value;
+          else budget.turns = value;
         }
         goal = goal.slice(token.length).trimStart();
       }

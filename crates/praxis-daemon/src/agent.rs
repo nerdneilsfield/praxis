@@ -263,6 +263,7 @@ pub(crate) fn prepare_start_auto(
     cost_usd: Option<f64>,
     unlimited: bool,
     overnight: bool,
+    interval_ms: Option<u64>,
 ) -> Result<(Value, String, i64, Option<u64>)> {
     let goal = goal.ok_or("auto mode requires an active goal")?;
     if goal.done {
@@ -279,6 +280,10 @@ pub(crate) fn prepare_start_auto(
         || (crate::schedule::now_millis(), 0, 0.0),
         |a| (a.started_at, a.turns_used, a.spent_usd),
     );
+    let last_wake_at = auto.as_ref().and_then(|a| a.last_wake_at);
+    let interval_ms = interval_ms
+        .or_else(|| auto.as_ref()?.budget.interval_ms)
+        .filter(|&ms| ms > 0);
     let previous = auto.filter(|_| !unlimited).map(|a| a.budget);
     let turns = turns
         .or_else(|| previous.as_ref()?.turns)
@@ -289,6 +294,7 @@ pub(crate) fn prepare_start_auto(
     let cost_usd = cost_usd.or_else(|| previous?.cost_usd).filter(|&c| c > 0.0);
     let budget = crate::history::AutoBudget {
         overnight,
+        interval_ms,
         time_ms,
         turns,
         cost_usd,
@@ -297,6 +303,9 @@ pub(crate) fn prepare_start_auto(
         "budget": budget,
         "started_at": started_at,
     });
+    if let Some(last) = last_wake_at {
+        payload["last_wake_at"] = json!(last);
+    }
     if base_turns > 0 {
         payload["base_turns"] = json!(base_turns);
     }
@@ -313,6 +322,12 @@ pub(crate) fn prepare_start_auto(
     }
     if let Some(cost) = cost_usd {
         report.push_str(&format!(" · ${cost:.2}"));
+    }
+    if let Some(ms) = interval_ms {
+        report.push_str(&format!(
+            " · 最小唤醒间隔 {}",
+            humantime::format_duration(Duration::from_millis(ms))
+        ));
     }
     if overnight {
         report.push_str(" · 夜间持续迭代");
@@ -907,7 +922,16 @@ impl Session {
                 goal,
                 unlimited,
                 overnight,
-            } => self.start_auto(turns, time_ms, cost_usd, goal, unlimited, overnight),
+                interval_ms,
+            } => self.start_auto(
+                turns,
+                time_ms,
+                cost_usd,
+                goal,
+                unlimited,
+                overnight,
+                interval_ms,
+            ),
             ControlOp::StopAuto {} => self.stop_auto(),
             ControlOp::Fold { through } => self.fold(through),
             ControlOp::Unfold {} => self.fold(Some(0)),
@@ -1000,6 +1024,7 @@ impl Session {
         Ok("goal cleared".into())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_auto(
         &mut self,
         turns: Option<u32>,
@@ -1008,6 +1033,7 @@ impl Session {
         goal_text: Option<String>,
         unlimited: bool,
         overnight: bool,
+        interval_ms: Option<u64>,
     ) -> Result<String> {
         let (goal, changed) = auto_goal(self.history.goal_state()?, goal_text);
         let (payload, report, _, _) = prepare_start_auto(
@@ -1019,6 +1045,7 @@ impl Session {
             cost_usd,
             unlimited,
             overnight,
+            interval_ms,
         )?;
         if changed {
             self.set_goal(goal.unwrap().text, None)?;
@@ -5229,6 +5256,7 @@ mod tests {
             None,
             false,
             true,
+            None,
         )
         .unwrap();
         assert!(night["budget"]["turns"].is_null());
@@ -5242,6 +5270,7 @@ mod tests {
             None,
             false,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(report, "auto 0/∞");
@@ -5252,11 +5281,13 @@ mod tests {
         let existing = crate::history::AutoState {
             budget: crate::history::AutoBudget {
                 overnight: false,
+                interval_ms: Some(60_000),
                 turns: Some(20),
                 time_ms: Some(3_600_000),
                 cost_usd: Some(5.0),
             },
             started_at: 123_456,
+            last_wake_at: Some(150_000),
             turns_used: 4,
             spent_usd: 1.25,
         };
@@ -5269,6 +5300,7 @@ mod tests {
             None,
             true,
             true,
+            None,
         )
         .unwrap();
         assert_eq!(time, None);
@@ -5283,11 +5315,14 @@ mod tests {
             None,
             false,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(started_at, 123_456);
         assert_eq!(time_ms, Some(3_600_000));
         assert_eq!(updated["budget"]["turns"], 50);
+        assert_eq!(updated["budget"]["interval_ms"], 60_000);
+        assert_eq!(updated["last_wake_at"], 150_000);
         assert_eq!(updated["base_turns"], 4);
         assert_eq!(updated["base_spent_usd"], 1.25);
         assert!(report.starts_with("auto 4/50"), "{report}");

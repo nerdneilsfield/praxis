@@ -509,7 +509,14 @@ fn wait_for_turn_cleanup(svc: &Service, id: &str) -> std::result::Result<(), OpE
 type Shared = Arc<Mutex<Entry>>;
 type Registry = Arc<Mutex<HashMap<String, SessionSlot>>>;
 type Watchers = Arc<Mutex<Vec<Watcher>>>;
-type SchedulerWake = Arc<(Mutex<bool>, Condvar)>;
+
+#[derive(Default)]
+struct SchedulerState {
+    woken: bool,
+    auto_wakes: HashMap<String, i64>,
+}
+
+type SchedulerWake = Arc<(Mutex<SchedulerState>, Condvar)>;
 
 /// Runtime record for one supervised bridge process.
 #[derive(Clone)]
@@ -576,6 +583,10 @@ impl Service {
         wake_scheduler(&self.scheduler_wake);
     }
 
+    fn clear_auto_wake(&self, id: &str) {
+        self.scheduler_wake.0.lock().unwrap().auto_wakes.remove(id);
+    }
+
     pub(crate) fn notify_turn_change(&self) {
         self.turn_notify.send_modify(|v| *v = v.wrapping_add(1));
     }
@@ -617,7 +628,7 @@ impl Service {
 
 fn wake_scheduler(wake: &SchedulerWake) {
     let (lock, cvar) = &**wake;
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    lock.lock().unwrap_or_else(|e| e.into_inner()).woken = true;
     cvar.notify_one();
 }
 
@@ -1179,7 +1190,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         started: Instant::now(),
         started_at: crate::schedule::now_millis(),
         listener: Arc::clone(&listener),
-        scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+        scheduler_wake: Default::default(),
         turn_notify: watch::channel(0).0,
         question_notify: watch::channel(0).0,
         group_notify: watch::channel(0).0,
@@ -4529,6 +4540,7 @@ pub(crate) fn run_control_op(
                 goal,
                 unlimited,
                 overnight,
+                interval_ms,
             } => start_auto_while_working(
                 svc,
                 &session_slot,
@@ -4538,6 +4550,7 @@ pub(crate) fn run_control_op(
                 goal,
                 unlimited,
                 overnight,
+                interval_ms,
             )
             .map_err(OpError::classify),
             ControlOp::StopAuto {} => {
@@ -4669,6 +4682,17 @@ fn pin_while_working(
     Session::read_only(config, &slot.id)?.context_report()
 }
 
+// Time spent working counts toward the interval. A shorter wall-clock budget
+// wakes the scheduler only to stop auto, without starting another turn.
+fn next_auto_wake(auto: &history::AutoState, now: i64) -> Option<i64> {
+    let interval = i64::try_from(auto.budget.interval_ms?).unwrap_or(i64::MAX);
+    let mut at = auto.last_wake_at?.saturating_add(interval);
+    if let Some(ms) = auto.budget.time_ms {
+        at = at.min(auto.started_at.saturating_add(ms as i64));
+    }
+    (at > now).then_some(at)
+}
+
 fn auto_budget_stop(auto: &history::AutoState) -> Option<String> {
     if let Some(max) = auto.budget.turns
         && auto.turns_used >= max
@@ -4707,6 +4731,13 @@ fn resume_auto_after_restart(svc: &Service, session: &str) -> Result<()> {
     if history::held(&svc.state, session)? {
         return Ok(());
     }
+    start_auto_on_idle(svc, session)
+}
+
+fn start_auto_on_idle(svc: &Service, session: &str) -> Result<()> {
+    let Some(auto) = history::auto_state_at(&svc.state, session)? else {
+        return Ok(());
+    };
     if let Some((reason, _)) = history::goal_blocked(&svc.state, session)? {
         publish_on(
             svc,
@@ -4717,13 +4748,6 @@ fn resume_auto_after_restart(svc: &Service, session: &str) -> Result<()> {
         );
         return Ok(());
     }
-    start_auto_on_idle(svc, session)
-}
-
-fn start_auto_on_idle(svc: &Service, session: &str) -> Result<()> {
-    let Some(auto) = history::auto_state_at(&svc.state, session)? else {
-        return Ok(());
-    };
     let Some(goal) = history::goal_state_at(&svc.state, session)? else {
         return Ok(());
     };
@@ -4785,6 +4809,12 @@ fn auto_continuation_prompt(
         prompt.push_str(&format!(
             "\n时间预算截止于 {at}，还剩 {}。",
             humantime::format_duration(left)
+        ));
+    }
+    if let Some(ms) = auto.budget.interval_ms {
+        prompt.push_str(&format!(
+            "\n自动唤醒最小间隔为 {}，从本轮开始计时。由 Daemon 安排续跑，无需另设定时任务。",
+            humantime::format_duration(Duration::from_millis(ms))
         ));
     }
     if auto.budget.overnight {
@@ -4946,6 +4976,7 @@ fn start_auto_while_working(
     goal_text: Option<String>,
     unlimited: bool,
     overnight: bool,
+    interval_ms: Option<u64>,
 ) -> Result<String> {
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
@@ -4962,6 +4993,7 @@ fn start_auto_while_working(
         cost_usd,
         unlimited,
         overnight,
+        interval_ms,
     )?;
     if changed {
         let text = goal.unwrap().text;
@@ -5024,6 +5056,7 @@ pub(crate) fn arm_auto_deadline(svc: &Service, id: &str) -> Result<()> {
 }
 
 fn discard_auto_queue(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Result<()> {
+    svc.clear_auto_wake(&slot.id);
     while let Some(seq) = guard
         .queue
         .iter()
@@ -8059,8 +8092,33 @@ fn post_queue_inner(
             return Err("max_wake_depth reached".into());
         }
     }
-    if auto && history::auto_state_at(&svc.state, id)?.is_none() {
-        return Ok(noop_posted());
+    if auto {
+        // A busy session will reconsider continuation in close(). Never queue a second wake.
+        if guard.working || history::is_archived(&svc.state, id)? {
+            return Ok(noop_posted());
+        }
+        let Some(state) = history::auto_state_at(&svc.state, id)? else {
+            return Ok(noop_posted());
+        };
+        if let Some(reason) = auto_budget_stop(&state) {
+            publish_on_locked(
+                svc,
+                &slot,
+                &mut guard,
+                "auto",
+                "auto_stopped",
+                &json!({"reason": reason}),
+            );
+            return Ok(noop_posted());
+        }
+        if let Some(at) = next_auto_wake(&state, crate::schedule::now_millis()) {
+            let (lock, ready) = &*svc.scheduler_wake;
+            let mut scheduler = lock.lock().unwrap();
+            scheduler.auto_wakes.insert(id.to_owned(), at);
+            scheduler.woken = true;
+            ready.notify_one();
+            return Ok(noop_posted());
+        }
     }
     if is_quota_park && guard.working {
         tracing::debug!(
@@ -9838,9 +9896,19 @@ fn start_scheduler(svc: Service) -> thread::JoinHandle<()> {
                 last_upload_cleanup = Some(Instant::now());
                 cleanup_stale_uploads();
             }
-            {
-                let (lock, _) = &*svc.scheduler_wake;
-                *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            let due_auto = {
+                let now = crate::schedule::now_millis();
+                let mut scheduler = svc.scheduler_wake.0.lock().unwrap();
+                scheduler.woken = false;
+                scheduler
+                    .auto_wakes
+                    .extract_if(|_, at| *at <= now)
+                    .collect::<Vec<_>>()
+            };
+            for (id, _) in due_auto {
+                if let Err(error) = start_auto_on_idle(&svc, &id) {
+                    tracing::warn!(session_id = %id, %error, "failed to resume auto");
+                }
             }
             let mut had_deferred = false;
             let mut had_unclassified_error = false;
@@ -9995,7 +10063,13 @@ fn start_scheduler(svc: Service) -> thread::JoinHandle<()> {
             };
             let (lock, cvar) = &*svc.scheduler_wake;
             let woken = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !*woken && !svc.stopping.load(Ordering::Acquire) {
+            if !woken.woken && !svc.stopping.load(Ordering::Acquire) {
+                let wait = match woken.auto_wakes.values().min() {
+                    Some(at) => wait.min(Duration::from_millis(
+                        (*at - crate::schedule::now_millis()).max(0) as u64,
+                    )),
+                    None => wait,
+                };
                 let _ = cvar
                     .wait_timeout(woken, wait)
                     .unwrap_or_else(|e| e.into_inner());
@@ -11072,6 +11146,7 @@ fn drive(
         } = work;
         let is_compact = matches!(op, TurnOp::Compact { .. });
         let is_message = matches!(op, TurnOp::Message(_));
+        svc.clear_auto_wake(&slot.id);
         let _ = history::delete_quota_park_schedules(&svc.state, &slot.id);
         let active = session.as_mut().unwrap();
         active.set_cancellation(turn.cancellation.clone());
@@ -12539,7 +12614,7 @@ pub(crate) fn test_service(state: &Path, config: Option<PathBuf>) -> Service {
         started: Instant::now(),
         started_at: 0,
         listener: Arc::new(UnixListener::bind(state.join("test-helper.sock")).unwrap()),
-        scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+        scheduler_wake: Default::default(),
         turn_notify: watch::channel(0).0,
         question_notify: watch::channel(0).0,
         group_notify: watch::channel(0).0,
@@ -12893,7 +12968,7 @@ args = [{fixture:?}]
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
-            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            scheduler_wake: Default::default(),
             turn_notify: watch::channel(0).0,
             question_notify: watch::channel(0).0,
             group_notify: watch::channel(0).0,
@@ -13004,7 +13079,7 @@ args = [{fixture:?}]
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
-            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            scheduler_wake: Default::default(),
             turn_notify: watch::channel(0).0,
             question_notify: watch::channel(0).0,
             group_notify: watch::channel(0).0,
@@ -13039,7 +13114,7 @@ args = [{fixture:?}]
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
-            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            scheduler_wake: Default::default(),
             turn_notify: watch::channel(0).0,
             question_notify: watch::channel(0).0,
             group_notify: watch::channel(0).0,
@@ -13109,7 +13184,7 @@ args = [{fixture:?}]
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
-            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            scheduler_wake: Default::default(),
             turn_notify: watch::channel(0).0,
             question_notify: watch::channel(0).0,
             group_notify: watch::channel(0).0,
@@ -13186,7 +13261,7 @@ args = [{fixture:?}]
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
-            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            scheduler_wake: Default::default(),
             turn_notify: watch::channel(0).0,
             question_notify: watch::channel(0).0,
             group_notify: watch::channel(0).0,
@@ -13384,7 +13459,7 @@ args = [{fixture:?}]
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
-            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            scheduler_wake: Default::default(),
             turn_notify: watch::channel(0).0,
             question_notify: watch::channel(0).0,
             group_notify: watch::channel(0).0,
@@ -13753,7 +13828,7 @@ args = [{fixture:?}]
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
-            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            scheduler_wake: Default::default(),
             turn_notify: watch::channel(0).0,
             question_notify: watch::channel(0).0,
             group_notify: watch::channel(0).0,
@@ -13858,7 +13933,7 @@ args = [{fixture:?}]
         svc.stopping.store(true, Ordering::Release);
         {
             let (lock, cvar) = &*svc.scheduler_wake;
-            *lock.lock().unwrap() = true;
+            lock.lock().unwrap().woken = true;
             cvar.notify_all();
         }
         handle.join().unwrap();
@@ -13907,7 +13982,7 @@ args = [{fixture:?}]
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
-            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            scheduler_wake: Default::default(),
             turn_notify: watch::channel(0).0,
             question_notify: watch::channel(0).0,
             group_notify: watch::channel(0).0,
@@ -14034,7 +14109,7 @@ args = [{fixture:?}]
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
-            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            scheduler_wake: Default::default(),
             turn_notify: watch::channel(0).0,
             question_notify: watch::channel(0).0,
             group_notify: watch::channel(0).0,

@@ -283,7 +283,7 @@ pub(crate) fn capabilities(
         ),
         entry(
             "auto.start",
-            "await praxis.auto.start(overnight=True) — request approval for autonomous work",
+            "await praxis.auto.start(overnight=True, interval=\"10m\") — request approval for autonomous work",
             daemon.or(control)
         ),
         entry(
@@ -922,6 +922,8 @@ pub enum Request {
     /// Start autonomous mode for this session after a user decision.
     #[serde(rename = "auto.start")]
     AutoStart {
+        #[serde(default)]
+        interval: Option<String>,
         #[serde(default)]
         overnight: bool,
         #[serde(default)]

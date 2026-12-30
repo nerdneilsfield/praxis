@@ -4411,6 +4411,7 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
         goal: None,
         unlimited: false,
         overnight: false,
+        interval_ms: None,
     })
     .await?;
     let _ = gateway.next_request().await?;
@@ -4428,6 +4429,7 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
         goal: None,
         unlimited: false,
         overnight: false,
+        interval_ms: None,
     })
     .await?;
     tokio::time::sleep(Duration::from_millis(450)).await;
@@ -4444,6 +4446,7 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
         goal: None,
         unlimited: false,
         overnight: false,
+        interval_ms: None,
     })
     .await?;
     let _ = gateway.next_request().await?;
@@ -4507,6 +4510,7 @@ async fn auto_turns_do_not_consume_unattended_wakes() -> Result<()> {
         )
         .await?;
     let mut sub = client.subscribe_session(&session_id, 0).await?;
+    let started = std::time::Instant::now();
     let _: Value = client
         .request(
             "control/apply",
@@ -4519,6 +4523,7 @@ async fn auto_turns_do_not_consume_unattended_wakes() -> Result<()> {
                     goal: None,
                     unlimited: false,
                     overnight: false,
+                    interval_ms: Some(800),
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -4528,7 +4533,8 @@ async fn auto_turns_do_not_consume_unattended_wakes() -> Result<()> {
         )
         .await?;
     for turn in 1..=3 {
-        let request = tokio::time::timeout(Duration::from_secs(5), gateway.next_request())
+        let timeout = if turn == 3 { 750 } else { 5000 };
+        let request = tokio::time::timeout(Duration::from_millis(timeout), gateway.next_request())
             .await
             .map_err(|_| format!("missing auto turn {turn} request"))??;
         let input = request["input"].to_string();
@@ -4536,6 +4542,15 @@ async fn auto_turns_do_not_consume_unattended_wakes() -> Result<()> {
             input.contains(&format!("自主第 {turn}/3 轮")),
             "turn {turn}: {request}"
         );
+        if turn == 2 {
+            assert!(started.elapsed() >= Duration::from_millis(800));
+            // Hold the model across two intervals. No queued catch-up turns.
+            tokio::time::sleep(Duration::from_millis(1650)).await;
+            let pending: SessionPendingResult = client
+                .request("session/pending", json!({"session_id":session_id}))
+                .await?;
+            assert!(pending.pending.is_empty());
+        }
         gateway.respond(final_answer(&format!("turn {turn} done")))?;
     }
     let stopped = loop {
@@ -4634,6 +4649,7 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
                 goal: None,
                 unlimited: false,
                 overnight: true,
+                interval_ms: None,
             }),
         )
         .await?;
@@ -4658,6 +4674,7 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
                     goal: None,
                     unlimited: false,
                     overnight: false,
+                    interval_ms: None,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -4686,8 +4703,40 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
     };
     assert!(stopped.contains("turns 1/1"), "{stopped}");
 
+    // A shorter budget expires during the wait without another model request.
+    let _: Value = client
+        .request(
+            "control/apply",
+            control(praxis::ControlOp::StartAuto {
+                turns: None,
+                time_ms: Some(800),
+                cost_usd: None,
+                goal: None,
+                unlimited: false,
+                overnight: true,
+                interval_ms: Some(60_000),
+            }),
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("short batch"))?;
+    assert_eq!(wait_next_turn_end(&mut sub).await?.0, "turn_finished");
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), sub.next())
+            .await?
+            .ok_or("missing auto stop")??;
+        if let SessionNotification::Event { kind, payload, .. } = event {
+            assert_ne!(kind, "turn_started");
+            if kind == "auto_stopped" {
+                assert_eq!(payload["reason"], "budget exhausted: time limit reached");
+                break;
+            }
+        }
+    }
+
     // Crash after the first request. Recovery must spend the remaining turn without user input.
     let pid = client.daemon_status().await?.pid as i32;
+    let started = std::time::Instant::now();
     let _: Value = client
         .request(
             "control/apply",
@@ -4698,6 +4747,7 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
                 goal: None,
                 unlimited: false,
                 overnight: true,
+                interval_ms: Some(1000),
             }),
         )
         .await?;
@@ -4720,6 +4770,7 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
     .await?;
     let _restarted = spawn_daemon(&state, &config_path)?;
     let resumed = gateway.next_request().await?;
+    assert!(started.elapsed() >= Duration::from_secs(1));
     let input = resumed["input"].to_string();
     assert!(
         input.contains("自主第 2/2 轮") && input.contains("夜间持续迭代"),
@@ -4914,6 +4965,7 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
                     goal: None,
                     unlimited: false,
                     overnight: false,
+                    interval_ms: None,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -5019,6 +5071,7 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
                     goal: None,
                     unlimited: false,
                     overnight: false,
+                    interval_ms: None,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -5081,6 +5134,7 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
             goal: None,
             unlimited: false,
             overnight: false,
+            interval_ms: None,
         },
     ] {
         let _: Value = client
@@ -5137,6 +5191,7 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
                     goal: None,
                     unlimited: false,
                     overnight: true,
+                    interval_ms: None,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -13028,6 +13083,7 @@ async fn overnight_wall_clock() -> Result<()> {
                     goal: None,
                     unlimited: false,
                     overnight: true,
+                    interval_ms: None,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,

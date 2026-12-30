@@ -104,6 +104,8 @@ pub enum ControlOp {
         unlimited: bool,
         #[serde(default)]
         overnight: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_ms: Option<u64>,
     },
     StopAuto {},
     Fold {
