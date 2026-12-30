@@ -52,7 +52,8 @@ praxis logs [-n|--lines N] [-f|--follow] [--level LEVEL] [-g|--grep TEXT]... [-v
 praxis schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] <PROMPT | -> | list [--session ID] [--json] | rm <ID>
 praxis doctor [--json]
 praxis init [--global] [--update]           创建项目/全局配置；--update 增量合并新增默认配置项而不覆盖已有编辑
-praxis relay [--site SITE] enable | connect | pair | status | devices | revoke | disable
+praxis relay [--site SITE] enable --relay-url URL [--down-url URL] [--public-url URL] [--public-down-url URL] [--app-url URL] [--name NAME]
+praxis relay [--site SITE] connect | pair [--app-url URL] | status | devices | revoke | disable
 praxis web [--bind <ADDR>] [--token TOKEN] [--no-auth] [--unsafe-no-auth] [--open] [--trust-proxy] [--trust-proxies LIST]... [--trust-clients|--trust-client LIST]... [--allowed-origin ORIGIN]... [--dev-origin ORIGIN] [--allow-daemon-stop] [--no-qr]
 praxis acp
 praxis open <PATH> [--preview]              直接打开工作区文件（支持 `:LINE`），不创建会话
@@ -95,7 +96,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 | 调整工作视图 | `fold [--through SEQ]`、`unfold`、`pin <SEQ>`、`unpin <SEQ>`、`reload` | Daemon `control/apply` |
 | 选择模型参数 | `model [--json] [NAME]`、`effort [--json] [LEVEL]` | 无参数时 `session/show`；带参数时 `control/apply` |
 | 目标 | `goal [--check <COMMAND>] [<TEXT>\|clear] [--clear] [--json]` | 显示时 `session/show`；设置或清除时 `control/apply` |
-| 自主模式 | `auto [--turns <N>] [--time <DUR>] [--cost <USD>] \| off \| --off` | Daemon `control/apply` |
+| 自主模式 | `auto [--overnight] [--interval <DUR>] [--turns <N>] [--time <DUR>] [--cost <USD>] \| off \| --off` | Daemon `control/apply` |
 | Todo 清单 | `todo show [--json] \| set [<TEXT>...] \| update <ID> [--status S] [--text T]` | 查询与修改起点读 `session/history`；改写经 `control/apply`（`set_todo`） |
 | 模式切换 | `plan [build\|plan]` | 省略参数时读 `session/show` 后切换；切模式经 `control/apply`（`set_mode`） |
 | 权限预设 | `permissions <PRESET>` | `control/apply`（`set_permissions`），回合进行中也可用 |

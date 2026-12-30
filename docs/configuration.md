@@ -1,5 +1,9 @@
 # 配置参考
 
+Web 和 Desktop 可在[模型与全局配置](workbench.md#模型与全局配置)中修改主机的默认值。`/config` 将聊天模型、推理强度、备用顺序和超时写入全局 `config.toml`，将生图默认值与单个模型的 Fast 选项写入同目录的 `models.json`。TUI 的 `/config` 只展示配置。
+
+[模型指纹](workbench.md#独立更新参考数据)的参考库按需缓存到状态目录的 `lmfpd/data.bin`。自建镜像可在 Daemon 环境中设置 `PRAXIS_FINGERPRINT_SOURCE` 指向提供清单和分块文件的 HTTPS 目录。
+
 ## 文件位置与优先级
 
 全局配置默认为 `$HOME/.config/praxis/config.toml`。当通过 `--config` 或 `PRAXIS_CONFIG` 指定其他路径时，同目录下的 `models.json`、`mcp.json`、`auth.json`、`active-accounts.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换到该目录；`$HOME/.agents/AGENTS.md` 始终作为更宽泛的全局指令单独加载，不受 `--config` 或 `PRAXIS_CONFIG` 影响。项目受信任时，工作区根目录的 `AGENTS.md` 之后还会加载同目录的 `AGENTS.local.md`。远端同步的模型目录缓存 `catalog.cache` 与模型元数据缓存 `model-metadata.json` 保存在状态目录（默认 `$HOME/.local/state/praxis`）。

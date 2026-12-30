@@ -103,7 +103,7 @@
 | `reload` | 重新加载指令文件、记忆、项目信任、技能与 `mcp.json` |
 | `model [--json] [NAME]` / `effort [--json] [LEVEL]` | 查询或切换该会话的模型与推理强度 |
 | `goal [--json] [--check <COMMAND>] [<TEXT>\|clear\|--clear]` | 查看、设置或清除会话目标；`--check` 指定 `goal.done` 的检查命令，省略文本时查看当前目标，`clear` 或 `--clear` 清除 |
-| `auto [--overnight] [--interval <DURATION>] [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启、调整预算或关闭自主模式（也可传 `--off` 关闭；默认不限轮次、时长和费用；`--turns 0`、`--time 0\|none\|unlimited`、`--cost 0` 可分别解除对应预算限制；CLI 不接受 `--unlimited` 或 `goal=<TEXT>`，这两项仅在 TUI `/auto` 中支持；已开启时可原地追加或修改预算；允许在 `sandbox = off` 下启动；目标没有检查命令时，以当前目标之后的 Todo 全部完成为结束条件）；空闲时立即启动第一轮，`--interval 10m` 设置自动唤醒的最小间隔 |
+| `auto [--overnight] [--interval <DURATION>] [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启、调整预算或关闭自主模式（也可传 `--off` 关闭；默认不限轮次、时长和费用；`--turns 0`、`--time 0\|none\|unlimited`、`--cost 0` 可分别解除对应预算限制；CLI 不接受 `--unlimited` 或 `goal=<TEXT>`，这两项仅在 TUI `/auto` 中支持；已开启时可原地追加或修改预算；允许在 `sandbox = off` 下启动；普通自主模式下，目标没有检查命令时以当前目标之后的 Todo 全部完成为结束条件，`--overnight` 可跨批次继续）；空闲时立即启动第一轮，`--interval 10m` 设置自动唤醒的最小间隔 |
 | `compact [INSTRUCTIONS]` | 压缩较早的对话回合；可选传入保留说明交由摘要模型参考 |
 | `refine [--global] [--yes]` | 整理项目或全局记忆并展示 diff，确认后写入 |
 | `distill [--global] [--yes] <GOAL>` | 提取可复用的脚本或技能并展示 diff，确认后写入（默认写入当前项目 `.agents/skills/`；传入 `--global` 时直接写入全局 `<config_dir>/skills/<skill-name>/SKILL.md` 及辅助脚本，无需项目信任） |

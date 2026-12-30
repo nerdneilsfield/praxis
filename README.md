@@ -13,7 +13,7 @@ Praxis 让你从终端、浏览器或桌面端操作同一个编程智能体。�
 
 ![示例项目 atlas 的桌面宽屏工作台，左侧选择项目和会话，中间审查搜索改动，底部输入框可调整权限](docs/assets/workbench-desktop.png)
 
-*图中使用仓库当前 Web 构建与示例数据。已安装版本的控件位置可能不同。*
+*截图使用示例数据。当前入口见[工作台手册](docs/workbench.md)。*
 
 ## 从哪里开始
 
@@ -171,6 +171,10 @@ praxis doctor                                    # 检查工作区、配置、�
 ```
 
 在 TUI 或 Web 中可直接通过输入框切换权限预设（`/permissions` 或输入框权限按钮），使用 `/plan` 进入只读规划，使用 `/goal`、`/auto`、`/overnight` 与 `/schedule` 推进长任务，使用 `/memory`、`/ports`、`/forum`、`/handoff`、`/btw`、`/compact` 管理记忆、端口转发、跨会话论坛、交接与上下文。
+
+在 Web 和 Desktop 中输入 `/toolbox` 打开[工具箱与收藏](docs/workbench.md#工具箱与收藏)，保存常用端口、脚本和模型组合。`/config` 可以设置聊天和生图默认模型，`/fingerprint` 可对原生模型或临时 ACP 会话采样。开始采样可能产生费用，结果仅供参考。
+
+长任务可以用 `/overnight time=8h interval=10m 优化搜索性能`。两次自动回合从开始时间算至少间隔 10 分钟，当前回合超时未结束时不会积压续跑请求。
 
 ## 配置优先级
 

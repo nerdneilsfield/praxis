@@ -16,6 +16,12 @@
   - `POST /api/artifacts/token` + `GET /api/artifacts/download/{token}?inline=true`：60s 单次消费下载令牌，循环拉取 64 KiB `artifacts/read` 分块流式下发，避免在 URL 中泄露凭据；传 `inline=true` 时返回 `Content-Disposition: inline` 以便浏览器内嵌预览，默认返回 `attachment`；
   - `GET /api/files/raw?workspace=...&path=...`：复用 `workspace/fileRead`、`ETag` / `304 Not Modified` 与 `Content-Security-Policy: sandbox` 隔离渲染工作区图片与原始文件。
 
+## 配置与工具箱
+
+`/config` 通过 `config/defaults` 读取全局配置，`config/setDefault` 每次提交一项改动。图片目录在打开选择器时调用 `models/images`。`/toolbox` 中的端口、脚本、终端与 Arena 预设按工作区保存在当前客户端的连接存储里。端口微应用记录目标和路径，打开时查 `ports/list`，由用户决定是否恢复已关闭的转发。详见[工具箱与收藏](../workbench.md#工具箱与收藏)。
+
+`/fingerprint` 通过 `models/fingerprint` 订阅进度与库内候选。关闭面板时取消订阅，断线后不自动重发检测题。ACP 检测使用独立临时会话，原会话和工具调用历史不参与检测。
+
 ## 安全、认证与代理信任（本机 / 局域网 / Tailscale）
 
 - **Owner 身份与防伪造**：网关通过 `praxis_policy::owner::browser_frame` 在转发任何 JSON-RPC 前剥离 `origin`、`owner_device`、`agent_session`、`bridge_channel`、`principal`、`delegation` 与 `caller` 字段，并在 `initialize` 阶段按已认证设备注入可信 `owner_device`，强制以 Owner 身份运行；默认拦截 `daemon/stop`，需显式传 `--allow-daemon-stop` 才开放。

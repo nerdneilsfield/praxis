@@ -142,11 +142,12 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 | 上下文管理与提炼 | `/context [history]`、`/usage`、`/fold [seq]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact`、`/reload`、`/refine [global]`、`/distill [global] <goal>`（支持 `global` / `--global` 写入全局 `<config_dir>/skills/`） |
 | 拷问 | `/grill <主题>` |
 | 目标 | `/goal`、`/goal [--check "<COMMAND>"] <text>`、`/goal clear` |
-| 自主模式 | `/auto [unlimited] [turns=20\|0\|none\|unlimited\|inf] [time=1h\|0\|none\|unlimited\|inf] [cost=<美元\|none\|unlimited\|inf>] [<目标>]`、`/auto off`（除预算耗尽、目标完成、用户/Daemon 停止外，目标无 `--check` 且 Todo 全部完成时以 `all todos done` 停止，或触发 `goal_blocked` 时以 `blocked: <reason>` 停止） |
+| 自主模式 | `/auto [unlimited] [interval=10m] [turns=20\|0\|none\|unlimited\|inf] [time=1h\|0\|none\|unlimited\|inf] [cost=<美元\|none\|unlimited\|inf>] [<目标>]`、`/auto off`（除预算耗尽、目标完成、用户/Daemon 停止外，目标无 `--check` 且 Todo 全部完成时以 `all todos done` 停止，或触发 `goal_blocked` 时以 `blocked: <reason>` 停止） |
 | Todo | `/todo`：打开编辑弹窗（`a` 新增、`e`/`Enter` 编辑、`p` 设置阶段、`d` 删除、`Space` 切换状态、`Shift+↑/↓` 移动、`Esc` 关闭） |
 | 模式 | `/plan`：切换 build / plan 模式；`/plan <任务>`（含 `/plan重构认证` 等无空格非 ASCII 写法）直接切入 plan 模式并立即发送（若已在 plan 模式且忙碌则入队排队，在 build 模式忙碌时报错）；状态栏（及侧栏）在 plan 模式下显示 `plan` |
 | 权限 | `/permissions`（别名 `/permission`）：打开选择框选择 `只读` / `低权限模式` / `自动` / `完全访问` 并标出当前值（选 `自动` 可勾选网络、GPU 与额外可写目录），也支持 `/permissions <名称> [--network\|--no-network] [--gpu\|--no-gpu] [--writable <path>]`；状态栏与侧栏显示当前有效预设及扩展授权，切换后同步刷新会话能力与上下文窗口 |
 | 项目信任 | `/trust` 打开选择框，`/trust on`、`/trust off` 设置当前项目，`/trust all on`、`/trust all off` 设置主机默认值；信任状态保存在 `<state_dir>/trust.toml`（修改项目配置文件不自动失效） |
+| 夜间迭代 | `/overnight time=8h interval=10m <目标>` 可跨 Todo 批次续跑。两种模式均从上次自动回合开始计时，忙时只在结束后续一次。`/auto interval=0` 清除间隔，`/overnight off` 停止。 |
 | 只读环境状态 | `/config`、`/skills`、`/mcp` |
 
 ## 代码分层与测试

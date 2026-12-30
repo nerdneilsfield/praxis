@@ -260,7 +260,7 @@ G2 变更对比与冲突预览（`crates/praxis-daemon/src/undo.rs`，服务于 
 | `goal_done` | 生命周期 | `summary` |
 | `goal_cleared` | 生命周期 | 无 |
 | `goal_blocked` | 生命周期 | `reason`，可选 `category`（`goal.block` 写入，停止 `/auto` 续跑并保持待用户或目标重置解除） |
-| `auto_started` | 生命周期 | `budget`（`turns`、可选 `time_ms` 与 `cost_usd`）、`started_at`（分叉时不复制） |
+| `auto_started` | 生命周期 | `budget`（可选 `turns`、`time_ms`、`cost_usd`、`overnight`、`interval_ms`）与 `started_at`。原地调整时可保留 `last_wake_at`、`base_turns` 和 `base_spent_usd`。分叉时不复制 |
 | `auto_stopped` | 生命周期 | `reason`（分叉时不复制） |
 | `quota_parked` | 生命周期 | `resume_at`、`reason`、`schedule_id`、`park_count`（限流停放并登记一次性 `quota-park` 定时唤醒） |
 | `mode_changed` | 生命周期 | `mode`（`build` 或 `plan`） |
@@ -296,9 +296,9 @@ G2 变更对比与冲突预览（`crates/praxis-daemon/src/undo.rs`，服务于 
 | `workspace_snapshot_unavailable` | 撤销异常 | `error` |
 | `hook_output` | 钩子 | `event`、`text`；回合结束时钩子的输出，或没有模型读取的钩子输出，只展示给用户 |
 
-### 状态库结构（v37）
+### 状态库结构（v38）
 
-`history::connect` 将 `history.db` 经 `migrations/001.sql`–`035.sql` 迁移至 `PRAGMA user_version = 37`，并在连接期幂等补齐运行期扩展列（如 `watches.inject`）。近期迁移 `migrations/012.sql`–`033.sql` 对应的表与列变更如下：
+`history::connect` 将 `history.db` 经 `migrations/001.sql`–`036.sql` 迁移至 `PRAGMA user_version = 38`，并在连接期幂等补齐运行期扩展列（如 `watches.inject`）。近期迁移 `migrations/012.sql`–`036.sql` 对应的表与列变更如下：
 
 | 版本 | 迁移文件 | 变更 |
 | --- | --- | --- |
@@ -326,6 +326,7 @@ G2 变更对比与冲突预览（`crates/praxis-daemon/src/undo.rs`，服务于 
 | 35 | `033.sql` | `delivery_grants` / `delivery_targets` / `delivery_outbox` 新增 `scopes`、`parent_grant`、`op` 与 `parent_id`，支持跨机引导、停止、审阅与子授权级联撤销 |
 | 36 | `034.sql` | 搜索迁移通过 Rust 回填历史 `execution_started` 的工具名和命令，不索引标准输出 |
 | 37 | `035.sql` | `tasks` 记录任务树、创建者、负责人、日期、状态和版本 |
+| 38 | `036.sql` | `sessions.manual_name` 区分手动名称与自动昵称，迁移时旧记录暂为 `NULL` |
 
 `crates/praxis-daemon/src/forum.rs` 提供跨会话、跨工作区共享的全局论坛存储层：支持 `open` / `resolved` / `archived` 状态流转、置顶、分类与标签过滤、关键词检索、唯一短前缀 ID 解析及楼层引用回复（`parent_reply_id`），作者类型区分 `user`、`agent` 与 `system`。`crates/praxis-daemon/src/history/recap.rs` 提供只读视图 `recap`（目标、Todo、各关键事件最新一条与最近活动时间）与 `compactions`（按 `seq < before` 取最近 `limit` 条 `context_compact`、`compact_failed`、`compact_skipped` 并按正序返回，`limit` 限 `1..=100`）；`crates/praxis-store/src/store/` 与 `crates/praxis-daemon/src/history.rs` 基于 `events_fts`（`unicode61 remove_diacritics 2` + `tokenize_for_fts`）在 `user_message`（`question`）、`turn_finished`（`answer`）、`agent_report`（`report`）、`turn_failed` 与 `execution_finished` 错误前 512 字符（`error`）上做全文检索，支持多词/短语/`-exclude`/行内过滤、BM25 相关性排序（`relevance`）与时间倒序（`recent`）及命中片段高亮，排除 `compact-*`，且不触发对端完成确认。
 

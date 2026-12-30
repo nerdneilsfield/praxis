@@ -167,7 +167,7 @@ praxis relay enable
 
 在目标服务器安装 Docker Engine 与 Docker Compose，将上表所需的 `compose.yaml` 分别保存到 `~/.config/praxis-relay/` 与 `~/.config/praxis-web/`（无需克隆仓库或安装 Rust/Bun；私有镜像需先登录 GHCR，并将示例域名与 IP 替换为实际值）。
 
-两个 Relay 模板选一个，均使用项目名 `praxis-relay` 和命名卷 `praxis-relay_routes`。切换模板前保留现有卷和令牌，避免执行 `docker compose down -v`。下面的示例需要包含环境变量支持的 Relay 镜像。
+两个 Relay 模板选一个，均使用项目名 `praxis-relay` 和命名卷 `praxis-relay_routes`。切换模板前保留现有卷和令牌，避免执行 `docker compose down -v`。以下环境变量与双入口示例适用于 Relay 0.8.6 及以上版本。
 
 ### 使用 relay.env 部署双入口
 

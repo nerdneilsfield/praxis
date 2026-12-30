@@ -134,7 +134,7 @@ cargo bench --bench session_resume
 | `praxis-execution` | [`crates/praxis-execution`](../crates/praxis-execution) | 取消信号、OS 沙箱、PTY 终端与端口转发 |
 | `praxis-tools` | [`crates/praxis-tools`](../crates/praxis-tools) | 技能、钩子、MCP 客户端、网页抓取与搜索 |
 | `praxis-workspace` | [`crates/praxis-workspace`](../crates/praxis-workspace) | Git 操作、worktree、文件快照与撤销恢复 |
-| `praxis-store` | [`crates/praxis-store`](../crates/praxis-store) | SQLite 连接、[迁移](../migrations)（`001`–`035`，v37）、事件、投递与检索 |
+| `praxis-store` | [`crates/praxis-store`](../crates/praxis-store) | SQLite 连接、[迁移](../migrations)（`001`–`036`，v38）、事件、投递与检索 |
 | `praxis-schedule` | [`crates/praxis-schedule`](../crates/praxis-schedule) | 时间表达式解析与触发时间计算 |
 | `praxis-config` | [`crates/praxis-config`](../crates/praxis-config) | 配置解析、模型目录、元数据缓存、账户认证与权限选项 |
 | `praxis-policy` | [`crates/praxis-policy`](../crates/praxis-policy) | 传输主体（`Principal`）、会话权限预设、主机默认信任与项目例外、Owner 帧净化及 Bridge 访问规则 |
