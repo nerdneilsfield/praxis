@@ -1,3 +1,4 @@
+import "./Composer.css";
 import { FastSelect } from "./FastSelect";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fileDrag } from "../../utils/fileDrag";
@@ -7,7 +8,7 @@ import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
   BookOpenText,
-  WandSparkles,
+  SlidersHorizontal,
   AlertTriangle,
   ArrowDown,
   ArrowUp,
@@ -301,17 +302,20 @@ export const Composer: React.FC<ComposerProps> = ({
   const setComposerSubmitting = useAppStore((s) => s.setComposerSubmitting);
   const [slashIndex, setSlashIndex] = useState(0);
   const [phoneOptions, setPhoneOptions] = useState(false);
-  useEffect(() => setPhoneOptions(false), [sessionId]);
   const [slashNavigated, setSlashNavigated] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [atFiles, setAtFiles] = useState<string[]>([]);
   const [atIndex, setAtIndex] = useState(0);
   const [skillIndex, setSkillIndex] = useState(0);
   const [skillDismissed, setSkillDismissed] = useState(false);
-  const [queueExpanded, setQueueExpanded] = useState(
-    () => typeof window !== "undefined" && window.matchMedia("(min-width: 768px) and (min-height: 600px)").matches,
-  );
-  const showQueueItems = queueExpanded && queued.length > 0;
+  const [queueExpanded, setQueueExpanded] = useState(false);
+  const [generationOpen, setGenerationOpen] = useState(false);
+  useEffect(() => {
+    setPhoneOptions(false);
+    setGenerationOpen(false);
+    setQueueExpanded(false);
+  }, [sessionId]);
+  const nextMessage = queued[0] ?? retained[0];
   const setQueueEdit = useAppStore((s) => s.setQueueEdit);
   const queueEdit = draft.queueEdit;
   const editingQueueSeq = queueEdit?.seq ?? null;
@@ -446,6 +450,21 @@ export const Composer: React.FC<ComposerProps> = ({
   const currentEffort = acpEffortOpt?.current_value || settings.effort;
   const acpModeOpt = acpConfig?.modeOpt ?? null;
   const acpExtraOpts = acpConfig?.extraOpts ?? [];
+  const securityMode = acpModeOpt?.options.some((c) =>
+    [
+      "read-only",
+      "workspace-write",
+      "agent-full-access",
+      "bypass",
+      "bypasspermissions",
+      "yolo",
+      "accept-edits",
+      "acceptedits",
+      "auto-accept",
+      "auto_edit",
+      "__praxis_full_access__", "full-access", "skip-permissions-unsafe", "dont-ask", "dontask",
+    ].includes(c.value.toLowerCase()) || c.value.toLowerCase().endsWith("#autopilot"),
+  );
 
   const selectAcpExtraOpt = async (opt: AcpConfigOption, choice: AcpConfigChoice) => {
     setExtraOptBusyId(opt.id);
@@ -1889,7 +1908,7 @@ export const Composer: React.FC<ComposerProps> = ({
             <button
               type="button"
               onClick={() => removeDraftImage(sessionId, i)}
-              className="absolute right-0.5 top-0.5 rounded-full bg-black/70 p-0.5 text-white"
+              className="absolute right-0.5 top-0.5 grid size-6 place-items-center rounded-full bg-black/70 text-white pointer-coarse:size-8"
               aria-label="移除图片"
             >
               <X size={11} />
@@ -1944,7 +1963,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 {file.name}
               </button>
               <span
-                className="mono tabular shrink-0 text-[10px]"
+                className="mono tabular shrink-0 text-[length:var(--meta-size)]"
                 style={{
                   color: hasError
                     ? "var(--danger)"
@@ -1965,7 +1984,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 <button
                   type="button"
                   onClick={() => pauseFileUpload(file.id)}
-                  className="shrink-0 rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                  className="grid size-6 shrink-0 place-items-center rounded hover:bg-[var(--bg-hover)] pointer-coarse:size-8"
                   style={{ color: "var(--text-secondary)" }}
                   title="暂停上传"
                   aria-label="暂停上传"
@@ -1977,7 +1996,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 <button
                   type="button"
                   onClick={() => startFileUpload(sessionId, file.id, file.fileRef!, file.uploadId)}
-                  className="shrink-0 rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                  className="grid size-6 shrink-0 place-items-center rounded hover:bg-[var(--bg-hover)] pointer-coarse:size-8"
                   style={{ color: "var(--accent)" }}
                   title={hasError ? "重试上传（断点续传）" : "继续上传"}
                   aria-label={hasError ? "重试上传" : "继续上传"}
@@ -1988,7 +2007,7 @@ export const Composer: React.FC<ComposerProps> = ({
               <button
                 type="button"
                 onClick={() => cancelAndRemoveFile(file.id)}
-                className="ml-0.5 shrink-0 rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                className="ml-0.5 grid size-6 shrink-0 place-items-center rounded hover:bg-[var(--bg-hover)] pointer-coarse:size-8"
                 style={{ color: "var(--text-muted)" }}
                 aria-label="移除文件"
               >
@@ -2034,7 +2053,7 @@ export const Composer: React.FC<ComposerProps> = ({
             >
               {c.messageSeq !== undefined && (
                 <span
-                  className="mono tabular shrink-0 rounded px-1 py-0.2 text-[10px] font-semibold"
+                  className="mono tabular shrink-0 rounded px-1 py-0.2 text-[length:var(--meta-size)] font-semibold"
                   style={{ background: "var(--bg-surface)", color: "var(--accent)" }}
                 >
                   #{c.messageSeq}
@@ -2042,7 +2061,7 @@ export const Composer: React.FC<ComposerProps> = ({
               )}
               {c.context && (
                 <span
-                  className="mono max-w-[120px] shrink-0 truncate rounded px-1 py-0.2 text-[10px] font-semibold"
+                  className="mono max-w-[120px] shrink-0 truncate rounded px-1 py-0.2 text-[length:var(--meta-size)] font-semibold"
                   style={{ background: "var(--bg-surface)", color: "var(--signal)" }}
                 >
                   {c.context}
@@ -2054,7 +2073,7 @@ export const Composer: React.FC<ComposerProps> = ({
               >
                 “{quoteSnippet}”
               </span>
-              <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+              <span className="text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
                 →
               </span>
               <span className="max-w-[200px] truncate text-[11px] font-medium">
@@ -2063,7 +2082,7 @@ export const Composer: React.FC<ComposerProps> = ({
               <button
                 type="button"
                 onClick={() => removeDraftComment(sessionId, c.id)}
-                className="ml-0.5 shrink-0 rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                className="ml-0.5 grid size-6 shrink-0 place-items-center rounded hover:bg-[var(--bg-hover)] pointer-coarse:size-8"
                 style={{ color: "var(--text-muted)" }}
                 title="移除评论"
                 aria-label="移除评论"
@@ -2117,205 +2136,191 @@ export const Composer: React.FC<ComposerProps> = ({
         }
       }}
     >
-      <div className={`relative mx-auto ${chatWide ? "max-w-7xl" : "conversation-column"}`}>
+      <div className={`composer-column relative mx-auto ${chatWide ? "max-w-7xl" : "conversation-column"}`}>
         {/* Inline Pending Approval & Question Dock */}
         <InlineDecisionDock sessionId={sessionId} onRefreshSession={onRefreshSession} />
 
-        {retained.length > 0 && (
-          <details className="retained-inbox mb-2 text-xs" style={{ color: "var(--text-secondary)" }}>
-            <summary className="cursor-pointer py-1">
-              已保留 ({retained.length}) · 不会自动发送
-            </summary>
-            <div className="max-h-[min(9rem,18dvh)] space-y-1 overflow-y-auto overscroll-contain">
-              {retained.map((item) => (
-                <div key={item.seq} className="flex flex-col gap-1 rounded px-2 py-1 sm:flex-row sm:items-center" style={{ background: "var(--bg-elevated)" }}>
-                  <div className="flex min-w-0 flex-1 items-start gap-2">
-                    <span className="mono shrink-0" style={{ color: "var(--text-muted)" }}>#{item.seq}</span>
-                    {inboxText(item, true)}
-                  </div>
-                  <div className="flex flex-wrap items-center justify-end gap-1">
-                    {deliveryActions(item)}
-                    <button type="button" style={{ color: "var(--text-muted)" }} onClick={() => void dismissQueueItem(item.seq)}>移除</button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </details>
-        )}
-
-        {/* Pending Inbox Queue Bar */}
-        {(queued.length > 0 || live.paused) && (
-          <div
-            className="pending-inbox mb-2 rounded-md border px-2 text-xs md:py-1"
-            style={{
-              borderColor: "var(--border-default)",
-              background: "var(--bg-surface)",
-            }}
-          >
+        {(nextMessage || live.paused) && (
+          <div className="pending-inbox mb-2 rounded-lg bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-secondary)]">
             <div className="flex items-center gap-1">
-              <button
-                type="button"
-                disabled={!queued.length}
-                aria-expanded={showQueueItems}
+              <button type="button" disabled={!nextMessage} aria-expanded={queueExpanded}
                 onClick={() => setQueueExpanded((open) => !open)}
-                className="flex min-h-11 flex-1 items-center gap-1 rounded text-left font-medium enabled:hover:bg-[var(--bg-hover)] md:min-h-7"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                {queued.length > 0 && (
-                  <ChevronDown size={14} className={queueExpanded ? "" : "-rotate-90"} />
+                className="flex min-h-9 min-w-0 flex-1 flex-wrap items-center gap-1.5 rounded text-left enabled:hover:bg-[var(--bg-hover)]">
+                {nextMessage && <ChevronDown size={14} className={`shrink-0 ${queueExpanded ? "" : "-rotate-90"}`} />}
+                <span className="shrink-0 font-medium">待处理消息</span>
+                <span className="shrink-0 tabular">待交付 {queued.length}{live.paused && " · 已暂停"}</span>
+                {retained.length > 0 && <span className="shrink-0 text-[var(--warn)]">已保留 {retained.length}</span>}
+                {!queueExpanded && nextMessage && (
+                  <span className="inbox-preview min-w-0 flex-1 truncate text-[var(--text-muted)]">
+                    {queued.length ? "下一条" : "不会自动发送"} · {nextMessage.text || "附件"}
+                  </span>
                 )}
-                收件箱待交付 ({queued.length}){live.paused ? " · 已暂停" : ""}
               </button>
-              <button
-                type="button"
-                onClick={() => void togglePauseQueue()}
-                className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded px-1.5 hover:bg-[var(--bg-hover)] md:min-h-7"
-                style={{ color: "var(--accent)" }}
-              >
-                {live.paused ? <Play size={12} /> : <Pause size={12} />}
-                <span>{live.paused ? "恢复队列" : "暂停队列"}</span>
-              </button>
+              {(queued.length > 0 || live.paused) && (
+                <button type="button" onClick={() => void togglePauseQueue()}
+                  className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded px-1.5 text-[var(--accent)] hover:bg-[var(--bg-hover)]">
+                  {live.paused ? <Play size={12} /> : <Pause size={12} />}
+                  {live.paused ? "恢复队列" : "暂停队列"}
+                </button>
+              )}
             </div>
-            <div className="max-h-[min(9rem,18dvh)] space-y-1 overflow-y-auto overscroll-contain empty:hidden mb-2 md:mb-1">
-              {showQueueItems && queued.map((item) => {
-                const idx = queuePositions.get(item.seq) ?? -1;
-                const movable = idx >= 0 && (!item.from || item.can_route);
-                const isDragging = dragSeq === item.seq;
-                const dropBefore = dropTarget?.seq === item.seq && dropTarget.pos === "before";
-                const dropAfter = dropTarget?.seq === item.seq && dropTarget.pos === "after";
-                return (
-                  <div
-                    key={item.seq}
-                    draggable={movable && !isCoarse}
-                    onDragStart={(e) => {
-                      setDragSeq(item.seq);
-                      e.dataTransfer.effectAllowed = "move";
-                      e.dataTransfer.setData("application/x-praxis-queue-seq", String(item.seq));
-                    }}
-                    onDragOver={(e) => {
-                      if (dragSeq === null || idx < 0) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const pos = e.clientY - rect.top < rect.height / 2 ? "before" : "after";
-                      setDropTarget((cur) =>
-                        cur?.seq === item.seq && cur.pos === pos ? cur : { seq: item.seq, pos },
-                      );
-                    }}
-                    onDragLeave={() => {
-                      setDropTarget((cur) => (cur?.seq === item.seq ? null : cur));
-                    }}
-                    onDrop={(e) => {
-                      if (dragSeq === null || idx < 0) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const pos = e.clientY - rect.top < rect.height / 2 ? "before" : "after";
-                      handleQueueDrop(item.seq, pos);
-                    }}
-                    onDragEnd={() => {
-                      setDragSeq(null);
-                      setDropTarget(null);
-                    }}
-                    className="relative flex flex-col gap-1.5 rounded px-2 py-1.5 sm:flex-row sm:items-center sm:py-1"
-                    style={{
-                      background: "var(--bg-elevated)",
-                      opacity: isDragging ? 0.5 : 1,
-                      boxShadow: dropBefore
-                        ? "inset 0 2px 0 0 var(--accent)"
-                        : dropAfter
-                          ? "inset 0 -2px 0 0 var(--accent)"
-                          : undefined,
-                    }}
-                  >
-                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                      {movable && <span
-                        className="shrink-0 cursor-grab opacity-50 hover:opacity-100 [@media(pointer:coarse)]:hidden"
-                        style={{ color: "var(--text-muted)" }}
-                        title="拖拽排序"
-                      >
-                        <GripVertical size={12} />
-                      </span>}
-                      <span className="mono tabular shrink-0" style={{ color: "var(--text-muted)" }}>
-                        #{item.seq}
-                      </span>
-                      <span
-                        className="shrink-0 rounded px-1 text-[10px]"
-                        style={{
-                          background: "var(--bg-surface)",
-                          color: item.kind === "steer" ? "var(--warn)" : "var(--text-secondary)",
-                        }}
-                      >
-                        {item.kind}
-                      </span>
-                      {inboxText(item, false)}
+            {queueExpanded && nextMessage && (
+              <div className="max-h-[min(14rem,26dvh)] space-y-1 overflow-y-auto overscroll-contain pb-1">
+                {queued.length > 0 && <div className="py-1 font-medium">待交付 ({queued.length})</div>}
+                {queued.map((item) => {
+                  const idx = queuePositions.get(item.seq) ?? -1;
+                  const movable = idx >= 0 && (!item.from || item.can_route);
+                  const isDragging = dragSeq === item.seq;
+                  const dropBefore = dropTarget?.seq === item.seq && dropTarget.pos === "before";
+                  const dropAfter = dropTarget?.seq === item.seq && dropTarget.pos === "after";
+                  return (
+                    <div
+                      key={item.seq}
+                      draggable={movable && !isCoarse}
+                      onDragStart={(e) => {
+                        setDragSeq(item.seq);
+                        e.dataTransfer.effectAllowed = "move";
+                        e.dataTransfer.setData("application/x-praxis-queue-seq", String(item.seq));
+                      }}
+                      onDragOver={(e) => {
+                        if (dragSeq === null || idx < 0) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const pos = e.clientY - rect.top < rect.height / 2 ? "before" : "after";
+                        setDropTarget((cur) =>
+                          cur?.seq === item.seq && cur.pos === pos ? cur : { seq: item.seq, pos },
+                        );
+                      }}
+                      onDragLeave={() => {
+                        setDropTarget((cur) => (cur?.seq === item.seq ? null : cur));
+                      }}
+                      onDrop={(e) => {
+                        if (dragSeq === null || idx < 0) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const pos = e.clientY - rect.top < rect.height / 2 ? "before" : "after";
+                        handleQueueDrop(item.seq, pos);
+                      }}
+                      onDragEnd={() => {
+                        setDragSeq(null);
+                        setDropTarget(null);
+                      }}
+                      className="inbox-row relative flex flex-wrap items-center gap-1.5 rounded px-2 py-1.5"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        opacity: isDragging ? 0.5 : 1,
+                        boxShadow: dropBefore
+                          ? "inset 0 2px 0 0 var(--accent)"
+                          : dropAfter
+                            ? "inset 0 -2px 0 0 var(--accent)"
+                            : undefined,
+                      }}
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                        {movable && <span
+                          className="shrink-0 cursor-grab opacity-50 hover:opacity-100 [@media(pointer:coarse)]:hidden"
+                          style={{ color: "var(--text-muted)" }}
+                          title="拖拽排序"
+                        >
+                          <GripVertical size={12} />
+                        </span>}
+                        <span className="mono tabular shrink-0" style={{ color: "var(--text-muted)" }}>
+                          #{item.seq}
+                        </span>
+                        <span
+                          className="shrink-0 rounded px-1 text-[length:var(--meta-size)]"
+                          style={{
+                            background: "var(--bg-surface)",
+                            color: item.kind === "steer" ? "var(--warn)" : "var(--text-secondary)",
+                          }}
+                        >
+                          {item.kind}
+                        </span>
+                        {inboxText(item, false)}
+                      </div>
+                      <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 sm:justify-start sm:gap-0.5">
+                        {deliveryActions(item)}
+                        {!queueOnly && (
+                          <button
+                            type="button"
+                            onClick={() => void promoteQueueItemToBtw(item)}
+                            className="inline-flex min-h-7 items-center rounded px-2 py-0.5 text-[length:var(--meta-size)] font-medium hover:bg-[var(--bg-hover)] sm:min-h-0 sm:px-1"
+                            style={{ color: "var(--signal)" }}
+                            title={item.from || item.images?.length ? "复制文字到旁白，保留原消息" : "旁白回答成功后从队列移除"}
+                          >
+                            {item.from || item.images?.length ? "复制文字到旁白" : "旁白"}
+                          </button>
+                        )}
+                        {!item.from && <button
+                          type="button"
+                          onClick={() => startEditQueueItem(item)}
+                          className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"
+                          style={{ color: "var(--text-muted)" }}
+                          title="编辑"
+                        >
+                          <Pencil size={11} />
+                        </button>}
+                        {movable && idx > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void moveQueueItem(item.seq, ordered[idx - 1].seq)}
+                            className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"
+                            title="上移"
+                          >
+                            <ArrowUp size={12} />
+                          </button>
+                        )}
+                        {movable && idx < ordered.length - 1 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void moveQueueItem(
+                                item.seq,
+                                ordered[idx + 2]?.seq ?? null,
+                              )
+                            }
+                            className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"
+                            title="下移"
+                          >
+                            <ArrowDown size={12} />
+                          </button>
+                        )}
+                        {!item.from && (
+                          <button
+                            type="button"
+                            onClick={() => void dismissQueueItem(item.seq)}
+                            className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"
+                            style={{ color: "var(--danger)" }}
+                            title="删除"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 sm:justify-start sm:gap-0.5">
+                  );
+                })}
+                {retained.length > 0 && (
+                  <div className="py-1 font-medium text-[var(--warn)]">已保留 ({retained.length}) · 不会自动发送</div>
+                )}
+                {retained.map((item) => (
+                  <div key={item.seq} className="inbox-row flex flex-wrap items-center gap-1 rounded px-2 py-1" style={{ background: "var(--bg-elevated)" }}>
+                    <div className="flex min-w-0 flex-1 items-start gap-2">
+                      <span className="mono shrink-0" style={{ color: "var(--text-muted)" }}>#{item.seq}</span>
+                      {inboxText(item, true)}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-end gap-1">
                       {deliveryActions(item)}
-                      {!queueOnly && (
-                        <button
-                          type="button"
-                          onClick={() => void promoteQueueItemToBtw(item)}
-                          className="inline-flex min-h-7 items-center rounded px-2 py-0.5 text-[10px] font-medium hover:bg-[var(--bg-hover)] sm:min-h-0 sm:px-1"
-                          style={{ color: "var(--signal)" }}
-                          title={item.from || item.images?.length ? "复制文字到旁白，保留原消息" : "旁白回答成功后从队列移除"}
-                        >
-                          {item.from || item.images?.length ? "复制文字到旁白" : "旁白"}
-                        </button>
-                      )}
-                      {!item.from && <button
-                        type="button"
-                        onClick={() => startEditQueueItem(item)}
-                        className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"
-                        style={{ color: "var(--text-muted)" }}
-                        title="编辑"
-                      >
-                        <Pencil size={11} />
-                      </button>}
-                      {movable && idx > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => void moveQueueItem(item.seq, ordered[idx - 1].seq)}
-                          className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"
-                          title="上移"
-                        >
-                          <ArrowUp size={12} />
-                        </button>
-                      )}
-                      {movable && idx < ordered.length - 1 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void moveQueueItem(
-                              item.seq,
-                              ordered[idx + 2]?.seq ?? null,
-                            )
-                          }
-                          className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"
-                          title="下移"
-                        >
-                          <ArrowDown size={12} />
-                        </button>
-                      )}
-                      {!item.from && (
-                        <button
-                          type="button"
-                          onClick={() => void dismissQueueItem(item.seq)}
-                          className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"
-                          style={{ color: "var(--danger)" }}
-                          title="删除"
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      )}
+                      <button type="button" style={{ color: "var(--text-muted)" }} onClick={() => void dismissQueueItem(item.seq)}>移除</button>
                     </div>
                   </div>
-                );
-              })}
-            </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
-
 
         <div
           className="praxis-composer-dock relative rounded-2xl border p-2 sm:p-2.5"
@@ -2424,7 +2429,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     </span>
                     {skill.scope && (
                       <span
-                        className="rounded px-1 text-[10px]"
+                        className="rounded px-1 text-[length:var(--meta-size)]"
                         style={{
                           background: "var(--bg-elevated)",
                           color: "var(--text-muted)",
@@ -2547,7 +2552,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   className="rounded border p-2"
                   style={{ borderColor: "var(--border-subtle)", background: "var(--bg-elevated)" }}
                 >
-                  <div className="mb-0.5 text-[10px] font-medium" style={{ color: "var(--text-muted)" }}>
+                  <div className="mb-0.5 text-[length:var(--meta-size)] font-medium" style={{ color: "var(--text-muted)" }}>
                     当前工作
                   </div>
                   <div className="max-h-24 overflow-y-auto whitespace-pre-wrap break-words">
@@ -2571,7 +2576,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   className="rounded border p-2"
                   style={{ borderColor: "var(--border-subtle)", background: "var(--bg-elevated)" }}
                 >
-                  <div className="mb-0.5 text-[10px] font-medium" style={{ color: "var(--text-muted)" }}>
+                  <div className="mb-0.5 text-[length:var(--meta-size)] font-medium" style={{ color: "var(--text-muted)" }}>
                     替换内容
                   </div>
                   <div className="max-h-24 overflow-y-auto whitespace-pre-wrap break-words">
@@ -2651,15 +2656,18 @@ export const Composer: React.FC<ComposerProps> = ({
           <div className="phone-input flex items-start gap-1">
             <button
               type="button"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--bg-hover)] sm:hidden"
+              className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--bg-hover)] sm:hidden"
               aria-label="附件、模型与发送选项"
               aria-expanded={phoneOptions}
               onClick={() => setPhoneOptions(!phoneOptions)}
             >
               <Plus size={18} className={phoneOptions ? "rotate-45" : ""} />
+              {!phoneOptions && !isAcp && preset?.id === "full-access" && (
+                <Shield size={15} aria-label="完全访问" className="absolute -right-1 top-0 rounded-full bg-[var(--bg-surface)] text-[var(--danger)]" />
+              )}
             </button>
             {!isEditingQueue && (
-              <div className="flex shrink-0 flex-col items-center">
+              <div className="prompt-tools flex shrink-0 items-center">
                 <button
                   type="button"
                   title="提示词库 · 搜索并填空"
@@ -2673,11 +2681,11 @@ export const Composer: React.FC<ComposerProps> = ({
                   <button
                     type="button"
                     aria-label="优化提示词"
-                    title="优化提示词"
-                    className="inline-flex size-8 items-center justify-center rounded-full text-[var(--signal)] hover:bg-[var(--signal-soft)] pointer-fine:h-[26px]"
+                    title="用当前草稿打开提示词优化器"
+                    className="inline-flex h-8 min-w-6 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--accent-soft)]"
                     onClick={() => window.dispatchEvent(new CustomEvent("praxis:open-prompts", { detail: { sessionId, enhance: true } }))}
                   >
-                    <WandSparkles size={16} />
+                    <ChevronDown size={14} />
                   </button>
                 )}
               </div>
@@ -2736,14 +2744,11 @@ export const Composer: React.FC<ComposerProps> = ({
           <div
             data-composer-actions
             data-phone-folded={!phoneOptions || undefined}
-            className={
-              live.busy
-                ? "mt-1 flex flex-col gap-1.5 border-t pt-1.5 sm:mt-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-2"
-                : "mt-1 flex flex-nowrap items-center justify-between gap-1.5 border-t pt-1.5 sm:mt-1.5 sm:gap-2"
-            }
-            style={{ borderColor: "var(--border-subtle)" }}
+            data-busy={live.busy || undefined}
+            data-expanded={generationOpen || undefined}
+            className="composer-actions"
           >
-            <div className="praxis-no-scrollbar flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto sm:flex-wrap sm:overflow-visible">
+            <div className="composer-settings">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -2757,8 +2762,7 @@ export const Composer: React.FC<ComposerProps> = ({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1 rounded-md text-[13px] hover:bg-[var(--bg-hover)] sm:h-7 sm:w-auto sm:px-2"
-                style={{ color: "var(--text-secondary)" }}
+                className="composer-tool composer-attach"
                 title="添加文件或图片（也支持粘贴或拖拽）"
                 aria-label="添加文件或图片"
               >
@@ -2770,7 +2774,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   <button ref={permissionsButton} type="button" aria-haspopup="dialog"
                     aria-label={`切换权限，当前${permissionLabel}`} aria-expanded={permissionsOpen}
                     title={preset?.hint ?? "当前会话权限"}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-[13px] hover:bg-[var(--bg-hover)] sm:h-7"
+                    className="composer-tool composer-permission"
                     style={{ color: preset?.id === "full-access" ? "var(--danger)" : preset?.id === "auto" ? "var(--warn)" : "var(--text-secondary)" }}
                     onClick={() => setPermissionsOpen(v => !v)}>
                     <Shield size={14} />{permissionLabel}<ChevronDown size={11} />
@@ -2783,7 +2787,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         setPermissionsBusy(true);
                         try {
                           pushToast("ok", await applySessionPermissions({ session_id: sessionId, workspace, control }));
-                          if (window.innerWidth < 640) setPermissionsOpen(false);
+                          setPermissionsOpen(false);
                         } catch (error) {
                           pushToast("error", error instanceof Error ? error.message : String(error));
                         } finally {
@@ -2797,7 +2801,7 @@ export const Composer: React.FC<ComposerProps> = ({
               )}
               {/* Inline Model Picker (Native) */}
               {!isAcp && (
-                <div ref={modelMenuRef} className="relative inline-flex shrink-0 items-center">
+                <div ref={modelMenuRef} className="composer-model inline-flex min-w-0 items-center">
                   <button
                     type="button"
                     disabled={modelBusy}
@@ -2806,12 +2810,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       setModeMenuOpen(false);
                       setModelMenuOpen((v) => !v);
                     }}
-                    className="inline-flex h-8 max-w-[128px] shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7 sm:max-w-[170px]"
-                    style={{
-                      borderColor: modelMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
-                      background: modelMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
-                      color: modelMenuOpen ? "var(--accent)" : "var(--text-secondary)",
-                    }}
+                    className="composer-picker"
                     title={currentModel ? `当前模型: ${currentModel}（点击切换）` : "点击切换模型"}
                     aria-expanded={modelMenuOpen}
                   >
@@ -2822,7 +2821,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
                   {modelMenuOpen && (
                     <div
-                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 flex max-h-[45dvh] w-auto flex-col overflow-y-auto overscroll-contain rounded-xl border text-[13px] sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-[min(440px,calc(100vw-2rem))]"
+                      className="composer-popup praxis-animate-in z-40 mb-2 flex max-h-[45dvh] w-auto flex-col overflow-y-auto overscroll-contain rounded-xl border text-[13px]"
                       style={{
                         background: "var(--bg-surface)",
                         borderColor: "var(--border-default)",
@@ -2904,7 +2903,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
               {/* Inline Model Picker (ACP) */}
               {isAcp && acpModelOpt && acpModelOpt.options.length > 0 && (
-                <div ref={modelMenuRef} className="relative inline-flex shrink-0 items-center">
+                <div ref={modelMenuRef} className="composer-model inline-flex min-w-0 items-center">
                   <button
                     type="button"
                     disabled={modelBusy}
@@ -2914,12 +2913,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       setOpenExtraOptId(null);
                       setModelMenuOpen((v) => !v);
                     }}
-                    className="inline-flex h-8 max-w-[128px] shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7 sm:max-w-[180px]"
-                    style={{
-                      borderColor: modelMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
-                      background: modelMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
-                      color: modelMenuOpen ? "var(--accent)" : "var(--text-secondary)",
-                    }}
+                    className="composer-picker"
                     title={`当前模型: ${acpModelOpt.current_value || currentModel || "默认"}（点击切换）`}
                     aria-expanded={modelMenuOpen}
                   >
@@ -2934,7 +2928,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
                   {modelMenuOpen && (
                     <div
-                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 flex max-h-[45dvh] w-auto flex-col overflow-y-auto overscroll-contain rounded-xl border text-[13px] sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-[min(440px,calc(100vw-2rem))]"
+                      className="composer-popup praxis-animate-in z-40 mb-2 flex max-h-[45dvh] w-auto flex-col overflow-y-auto overscroll-contain rounded-xl border text-[13px]"
                       style={{
                         background: "var(--bg-surface)",
                         borderColor: "var(--border-default)",
@@ -3025,9 +3019,23 @@ export const Composer: React.FC<ComposerProps> = ({
                 </div>
               )}
 
+              <button
+                type="button"
+                aria-label="生成设置"
+                aria-expanded={generationOpen}
+                className="composer-generation-toggle"
+                onClick={() => setGenerationOpen(!generationOpen)}
+                title={[currentEffort, activeShow?.fast ? "Fast" : "", currentMode, live.btw.open ? "BTW" : ""].filter(Boolean).join(" · ") || "生成设置"}>
+                <SlidersHorizontal size={14} />
+                <span>生成设置</span>
+                {(activeShow?.fast === true || currentMode === "plan" || currentEffort || live.btw.open ||
+                  acpExtraOpts.some(opt => opt.current_value === "fast")) && (
+                  <i className="size-1.5 rounded-full bg-[var(--accent)]" />
+                )}
+              </button>
               {/* Inline Effort Picker (Native) */}
               {!isAcp && (
-                <div ref={effortMenuRef} className="relative inline-flex shrink-0 items-center">
+                <div ref={effortMenuRef} className="generation-option inline-flex min-w-0 items-center">
                   <button
                     type="button"
                     disabled={effortBusy}
@@ -3036,22 +3044,17 @@ export const Composer: React.FC<ComposerProps> = ({
                       setModeMenuOpen(false);
                       setEffortMenuOpen((v) => !v);
                     }}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7"
-                    style={{
-                      borderColor: effortMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
-                      background: effortMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
-                      color: effortMenuOpen ? "var(--accent)" : "var(--text-secondary)",
-                    }}
+                    className="composer-picker"
                     title={`当前推理强度: ${currentEffort || "默认"}（点击切换）`}
                     aria-expanded={effortMenuOpen}
                   >
                     <Gauge size={11} className="shrink-0" style={{ color: "var(--text-muted)" }} />
-                    <span className="mono">{currentEffort || "effort"}</span>
+                    <span className="mono truncate">{currentEffort || "默认强度"}</span>
                   </button>
 
                   {effortMenuOpen && (
                     <div
-                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-[13px] sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-36"
+                      className="composer-popup praxis-animate-in z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-[13px]"
                       style={{
                         background: "var(--bg-surface)",
                         borderColor: "var(--border-default)",
@@ -3094,12 +3097,14 @@ export const Composer: React.FC<ComposerProps> = ({
               )}
 
               {!isAcp && (
-                <FastSelect show={activeShow} disabled={effortBusy || live.busy}
-                  onChange={(value) => void selectSetting({ set_fast: value })} />
+                <div className="generation-option">
+                  <FastSelect show={activeShow} disabled={effortBusy || live.busy}
+                    onChange={(value) => void selectSetting({ set_fast: value })} />
+                </div>
               )}
               {/* Inline Effort Picker (ACP) */}
               {isAcp && acpEffortOpt && acpEffortOpt.options.length > 0 && (
-                <div ref={effortMenuRef} className="relative inline-flex shrink-0 items-center">
+                <div ref={effortMenuRef} className="generation-option inline-flex min-w-0 items-center">
                   <button
                     type="button"
                     disabled={effortBusy}
@@ -3109,12 +3114,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       setOpenExtraOptId(null);
                       setEffortMenuOpen((v) => !v);
                     }}
-                    className="inline-flex h-8 max-w-[110px] shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7 sm:max-w-none"
-                    style={{
-                      borderColor: effortMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
-                      background: effortMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
-                      color: effortMenuOpen ? "var(--accent)" : "var(--text-secondary)",
-                    }}
+                    className="composer-picker"
                     title={`${acpEffortOpt.name || "推理强度"}: ${acpEffortOpt.current_value || "默认"}（点击切换）`}
                     aria-expanded={effortMenuOpen}
                   >
@@ -3128,7 +3128,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
                   {effortMenuOpen && (
                     <div
-                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-[13px] sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-44"
+                      className="composer-popup praxis-animate-in z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-[13px]"
                       style={{
                         background: "var(--bg-surface)",
                         borderColor: "var(--border-default)",
@@ -3195,7 +3195,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         pushToast("error", err instanceof Error ? err.message : String(err)),
                       )
                   }
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] sm:h-7"
+                  className="composer-picker generation-option"
                   style={{
                     borderColor: currentMode === "plan" ? "var(--signal)" : "var(--border-subtle)",
                     background: currentMode === "plan" ? "var(--signal-soft)" : "var(--bg-elevated)",
@@ -3203,7 +3203,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   }}
                   title="点击切换 Build / Plan 工作模式 (/plan)"
                 >
-                  <span>{currentMode === "plan" ? "Plan" : "Build"}{activeShow?.pending_mode ? " · 待生效" : ""}</span>
+                  <span className="truncate">{currentMode === "plan" ? "Plan" : "Build"}{activeShow?.pending_mode ? " · 待生效" : ""}</span>
                 </button>
               )}
 
@@ -3219,7 +3219,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         acpModeOpt.options[0];
                       if (nextChoice) void selectAcpConfig(acpModeOpt, nextChoice, "mode");
                     }}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7"
+                    className={`composer-picker ${securityMode ? "composer-permission" : "generation-option"}`}
                     style={{
                       borderColor:
                         acpModeOpt.current_value === "plan"
@@ -3236,10 +3236,11 @@ export const Composer: React.FC<ComposerProps> = ({
                     }}
                     title={`${acpModeOpt.name || "工作模式"}: ${findAcpChoiceName(acpModeOpt)}（点击切换）`}
                   >
-                    <span>{findAcpChoiceName(acpModeOpt)}</span>
+                    {securityMode && <Shield size={11} className="shrink-0" />}
+                    <span className="truncate">{findAcpChoiceName(acpModeOpt)}</span>
                   </button>
                 ) : (
-                  <div ref={modeMenuRef} className="relative inline-flex shrink-0 items-center">
+                  <div ref={modeMenuRef} className={securityMode ? "composer-permission" : "generation-option"}>
                     {(() => {
                       const curLow = acpModeOpt.current_value.toLowerCase();
                       const isPlanMode = curLow === "plan" || curLow.endsWith("#plan");
@@ -3254,21 +3255,6 @@ export const Composer: React.FC<ComposerProps> = ({
                         "dont-ask",
                         "dontask",
                       ].includes(curLow) || curLow.endsWith("#autopilot");
-                      const isSecurityMode = acpModeOpt.options.some((c) =>
-                        [
-                          "read-only",
-                          "workspace-write",
-                          "agent-full-access",
-                          "bypass",
-                          "bypasspermissions",
-                          "yolo",
-                          "accept-edits",
-                          "acceptedits",
-                          "auto-accept",
-                          "auto_edit",
-                          "__praxis_full_access__",
-                        ].includes(c.value.toLowerCase()),
-                      );
                       return (
                     <button
                       type="button"
@@ -3279,7 +3265,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         setOpenExtraOptId(null);
                         setModeMenuOpen((v) => !v);
                       }}
-                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7"
+                      className="composer-picker"
                       style={{
                         borderColor:
                           modeMenuOpen || isPlanMode
@@ -3303,8 +3289,8 @@ export const Composer: React.FC<ComposerProps> = ({
                       title={`${acpModeOpt.name || "工作模式"}: ${findAcpChoiceName(acpModeOpt)}（点击切换）`}
                       aria-expanded={modeMenuOpen}
                     >
-                      {isSecurityMode && <Shield size={11} className="shrink-0" />}
-                      <span>{findAcpChoiceName(acpModeOpt)}</span>
+                      {securityMode && <Shield size={11} className="shrink-0" />}
+                      <span className="truncate">{findAcpChoiceName(acpModeOpt)}</span>
                       <ChevronDown size={11} className="shrink-0 opacity-70" />
                     </button>
                       );
@@ -3312,7 +3298,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
                     {modeMenuOpen && (
                       <div
-                        className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-[13px] sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-48"
+                        className="composer-popup praxis-animate-in z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-[13px]"
                         style={{
                           background: "var(--bg-surface)",
                           borderColor: "var(--border-default)",
@@ -3405,7 +3391,7 @@ export const Composer: React.FC<ComposerProps> = ({
                               opt.options[0];
                             if (nextChoice) void selectAcpExtraOpt(opt, nextChoice);
                           }}
-                          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7"
+                          className={`composer-picker ${isPerm ? "composer-permission" : "generation-option"}`}
                           style={{
                             borderColor: isHighlighted
                               ? "var(--signal)"
@@ -3427,7 +3413,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       <div
                         key={opt.id}
                         ref={isOpen ? extraMenuRef : undefined}
-                        className="relative inline-flex shrink-0 items-center"
+                        className={isPerm ? "composer-permission" : "generation-option"}
                       >
                         <button
                           type="button"
@@ -3438,7 +3424,7 @@ export const Composer: React.FC<ComposerProps> = ({
                             setModeMenuOpen(false);
                             setOpenExtraOptId(isOpen ? null : opt.id);
                           }}
-                          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[13px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-7"
+                          className="composer-picker"
                           style={{
                             borderColor: isHighlighted
                               ? "var(--accent-border)"
@@ -3458,7 +3444,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
                         {isOpen && (
                           <div
-                            className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-[13px] sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-56"
+                            className="composer-popup praxis-animate-in z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-[13px]"
                             style={{
                               background: "var(--bg-surface)",
                               borderColor: "var(--border-default)",
@@ -3512,7 +3498,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 <button
                   type="button"
                   onClick={() => setBtwOpen(sessionId, !live.btw.open)}
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full px-2 text-[13px] hover:bg-[var(--bg-hover)] sm:h-7"
+                  className="composer-tool generation-option"
                   style={{
                     color: live.btw.open ? "var(--accent)" : "var(--text-secondary)",
                     background: live.btw.open ? "var(--accent-soft)" : "transparent",
@@ -3523,7 +3509,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   <span>BTW</span>
                 </button>
 
-              <div className="hidden shrink-0 sm:inline-flex">
+              <div className="composer-usage">
                 <ContextRing
                   sessionId={sessionId}
                   workspace={workspace}
@@ -3537,13 +3523,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
             </div>
 
-            <div
-              className={
-                live.busy
-                  ? "praxis-no-scrollbar flex w-full shrink-0 flex-nowrap items-center justify-end gap-1 overflow-x-auto sm:w-auto sm:gap-1.5"
-                  : "flex shrink-0 items-center justify-end gap-1.5"
-              }
-            >
+            <div className="composer-submit">
               {live.busy && (
                 <>
                   <button
@@ -3551,12 +3531,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     data-phone-action="stop"
                     aria-label="停止当前回合"
                     onClick={() => void cancelTurn()}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--danger-soft)] sm:h-7 sm:px-2.5"
-                    style={{
-                      borderColor: "var(--danger)",
-                      color: "var(--danger)",
-                      background: "transparent",
-                    }}
+                    className="composer-tool composer-stop"
                     title="停止当前回合"
                   >
                     <Square size={11} />
@@ -3564,7 +3539,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   </button>
                   {queueOnly && (
                     <span
-                      className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                      className="queue-only-label shrink-0 rounded px-1.5 py-0.5 text-[length:var(--meta-size)]"
                       style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
                       title="ACP 会话不能插入当前回合"
                     >
@@ -3580,11 +3555,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       aria-label="更多操作"
                       aria-expanded={moreMenuOpen}
                       onClick={() => setMoreMenuOpen((v) => !v)}
-                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] sm:h-7"
-                      style={{
-                        borderColor: moreMenuOpen ? "var(--accent-border, var(--accent))" : "var(--border-default)",
-                        color: "var(--text-secondary)",
-                      }}
+                      className="composer-tool"
                       title="更多操作"
                     >
                       <MoreHorizontal size={13} />
@@ -3635,7 +3606,7 @@ export const Composer: React.FC<ComposerProps> = ({
                           <CornerDownLeft size={13} className="mt-0.5 shrink-0" style={{ color: "var(--warn)" }} />
                           <span className="min-w-0">
                             <span className="block font-medium">下一步补充</span>
-                            <span className="block text-[10px]" style={{ color: "var(--text-muted)" }}>
+                            <span className="block text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
                               {queueOnly ? "仅支持排队" : "注入当前回合下一步，不打断工具"}
                             </span>
                           </span>
@@ -3665,7 +3636,7 @@ export const Composer: React.FC<ComposerProps> = ({
                           <FastForward size={13} className="mt-0.5 shrink-0" style={{ color: "var(--accent)" }} />
                           <span className="min-w-0">
                             <span className="block font-medium">打断并改做</span>
-                            <span className="block text-[10px]" style={{ color: "var(--text-muted)" }}>
+                            <span className="block text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
                               确认后停止当前回合并替换目标
                             </span>
                           </span>
@@ -3684,7 +3655,7 @@ export const Composer: React.FC<ComposerProps> = ({
                           <MessageSquarePlus size={13} className="mt-0.5 shrink-0" style={{ color: "var(--signal)" }} />
                           <span className="min-w-0">
                             <span className="block font-medium">旁白提问</span>
-                            <span className="block text-[10px]" style={{ color: "var(--text-muted)" }}>
+                            <span className="block text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
                               {isAcp ? "仅原生会话可用" : "另开旁路问答，不打断主回合"}
                             </span>
                           </span>
@@ -3703,7 +3674,7 @@ export const Composer: React.FC<ComposerProps> = ({
                           <Clock size={13} className="mt-0.5 shrink-0" style={{ color: "var(--text-secondary)" }} />
                           <span className="min-w-0">
                             <span className="block font-medium">定时发送</span>
-                            <span className="block text-[10px]" style={{ color: "var(--text-muted)" }}>
+                            <span className="block text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
                               按设定时间或周期发送
                             </span>
                           </span>
@@ -3789,7 +3760,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   if (!hasSendableContent) return;
                   void sendAction("auto");
                 }}
-                className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-3 text-xs font-medium disabled:opacity-40 sm:h-7 sm:gap-1.5 ${
+                className={`composer-primary disabled:opacity-40 ${
                   !hasSendableContent ? "opacity-40" : ""
                 }`}
                 style={{
@@ -3845,7 +3816,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   </span>
                   {currentModel && (
                     <span
-                      className="mono hidden truncate rounded-full border px-2 py-0.5 text-[10px] sm:inline"
+                      className="mono hidden truncate rounded-full border px-2 py-0.5 text-[length:var(--meta-size)] sm:inline"
                       style={{
                         borderColor: "var(--border-subtle)",
                         background: "var(--bg-elevated)",
@@ -3952,7 +3923,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   )}
                   {live.busy && queueOnly && (
                     <span
-                      className="shrink-0 rounded px-1.5 py-0.5 text-[10px]"
+                      className="queue-only-label shrink-0 rounded px-1.5 py-0.5 text-[length:var(--meta-size)]"
                       style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
                     >
                       仅支持排队

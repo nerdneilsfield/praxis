@@ -1039,6 +1039,7 @@ export interface AppStore {
   terminalDockOpen: boolean;
   terminalDockHeight: number;
   splitSecondary: SplitSecondaryState | null;
+  sidebarTaskView: boolean;
   stageNavExpanded: boolean;
   viewMode: ViewMode;
   activeModal: ActiveModal;
@@ -1120,6 +1121,7 @@ export interface AppStore {
   setTerminalDockOpen: (open: boolean) => void;
   setTerminalDockHeight: (height: number) => void;
   setSplitSecondary: (next: SplitSecondaryState | null) => void;
+  setSidebarTaskView: (enabled: boolean) => void;
   setStageNavExpanded: (expanded: boolean) => void;
   setViewMode: (mode: ViewMode) => void;
   toggleStudioFullscreen: (target: "files" | "git" | "terminal") => void;
@@ -1451,6 +1453,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   terminalDockOpen: loadBoolPref("praxis-terminal-dock-open", false),
   terminalDockHeight: loadNumberPref("praxis-terminal-dock-height", 260, 140, 520),
   splitSecondary: null,
+  sidebarTaskView: loadBoolPref("praxis-sidebar-task-view", false),
   stageNavExpanded: loadBoolPref("praxis-stage-nav-expanded", true),
   viewMode: "chat",
   activeModal: null,
@@ -1743,6 +1746,12 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     set({ terminalDockHeight: clamped });
   },
   setSplitSecondary: (splitSecondary) => set({ splitSecondary }),
+  setSidebarTaskView: (sidebarTaskView) => {
+    try {
+      localStorage.setItem("praxis-sidebar-task-view", sidebarTaskView ? "1" : "0");
+    } catch { /* The current window can still switch views. */ }
+    set({ sidebarTaskView });
+  },
   setStageNavExpanded: (stageNavExpanded) => {
     try {
       localStorage.setItem("praxis-stage-nav-expanded", stageNavExpanded ? "1" : "0");

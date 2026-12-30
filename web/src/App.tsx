@@ -3659,7 +3659,7 @@ export const App: React.FC = () => {
               )}
               {/* Compact bottom status bar (remains visible when both panels are collapsed) */}
               <footer
-                className="phone-status flex min-h-7 shrink-0 items-center justify-between gap-3 border-t px-3 py-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] text-[11px] sm:py-0 sm:pb-[env(safe-area-inset-bottom)]"
+                className="phone-status flex min-h-7 shrink-0 items-center justify-between gap-3 border-t px-3 py-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] text-[length:var(--meta-size)] sm:py-0 sm:pb-[env(safe-area-inset-bottom)]"
                 style={{
                   background: "var(--bg-surface)",
                   borderColor: "var(--border-subtle)",
@@ -3680,7 +3680,7 @@ export const App: React.FC = () => {
                   )}
                   {remoteHost && (
                     <span
-                      className="status-remote mono inline-flex max-w-[104px] shrink-0 items-center truncate rounded border px-1.5 py-0 text-[10px] leading-4 sm:max-w-[150px]"
+                      className="status-remote mono inline-flex max-w-[104px] shrink-0 items-center truncate rounded border px-1.5 py-0 text-[length:var(--meta-size)] leading-4 sm:max-w-[150px]"
                       style={{
                         background: "var(--accent-soft)",
                         borderColor: "var(--accent-border)",
@@ -3715,7 +3715,7 @@ export const App: React.FC = () => {
                       </span>
                     </button>
                   )}
-                  {activeModel && (
+                  {!isChatStageActive && activeModel && (
                     <button
                       type="button"
                       onClick={() => openRightTab("overview")}
@@ -3749,7 +3749,7 @@ export const App: React.FC = () => {
                     <Terminal size={11} />
                     <span className="status-label hidden sm:inline">终端</span>
                   </button>
-                  {meter.pct != null && meter.used != null && (
+                  {!isChatStageActive && meter.pct != null && meter.used != null && (
                     <button
                       type="button"
                       onClick={() => openRightTab("overview")}
@@ -3772,7 +3772,7 @@ export const App: React.FC = () => {
                       {statusDetail}
                     </button>
                   )}
-                  {sessionCostLabel && (
+                  {!isChatStageActive && sessionCostLabel && (
                     <button type="button" className="usage-trigger status-cost tabular hidden sm:inline" onClick={() => openRightTab("overview")} aria-label={`本会话费用 ${sessionCostLabel}`}>
                       {sessionCostLabel}{statusDetail}
                     </button>

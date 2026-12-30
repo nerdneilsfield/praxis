@@ -28,6 +28,8 @@ import {
   GitFork,
   Loader2,
   MessageSquarePlus,
+  MoreHorizontal,
+  Navigation,
   Paperclip,
   Pencil,
   Pin,
@@ -1118,7 +1120,7 @@ const SubagentCard: React.FC<{
         borderColor: item.running
           ? "var(--warn)"
           : item.ok
-            ? "var(--border-subtle)"
+            ? showDetails ? "var(--border-default)" : "transparent"
             : "var(--danger)",
         background: "var(--bg-surface)",
       }}
@@ -1139,7 +1141,7 @@ const SubagentCard: React.FC<{
             <AlertTriangle size={13} className="shrink-0" style={{ color: "var(--danger)" }} />
           )}
           <span
-            className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+            className="rounded px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
             style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
           >
             {providerLabel} · {actionLabel}
@@ -1149,7 +1151,7 @@ const SubagentCard: React.FC<{
           </span>
           {modelTag && (
             <span
-              className="mono rounded px-1.5 py-0.5 text-[10px]"
+              className="mono rounded px-1.5 py-0.5 text-[length:var(--meta-size)]"
               style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
             >
               {modelTag}
@@ -1214,7 +1216,7 @@ const SubagentCard: React.FC<{
             return (
               <span
                 key={child.id}
-                className="mono inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px]"
+                className="mono inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[length:var(--meta-size)]"
                 style={{
                   borderColor: "var(--border-subtle)",
                   background: "var(--bg-canvas)",
@@ -1241,7 +1243,7 @@ const SubagentCard: React.FC<{
           {subagent.prompt && (
             <div>
               <div
-                className="mb-1 text-[10px] font-medium"
+                className="mb-1 text-[length:var(--meta-size)] font-medium"
                 style={{ color: "var(--text-muted)" }}
               >
                 任务指令
@@ -1257,7 +1259,7 @@ const SubagentCard: React.FC<{
               style={{ borderColor: "var(--border-subtle)" }}
             >
               <div
-                className="mb-1 text-[10px] font-medium"
+                className="mb-1 text-[length:var(--meta-size)] font-medium"
                 style={{ color: "var(--text-muted)" }}
               >
                 子代理返回
@@ -1269,7 +1271,7 @@ const SubagentCard: React.FC<{
                     <div key={a.id}>
                       {subagent.agents.length > 1 && (
                         <div
-                          className="mono mb-0.5 text-[10px]"
+                          className="mono mb-0.5 text-[length:var(--meta-size)]"
                           style={{ color: "var(--text-muted)" }}
                         >
                           {a.id.slice(0, 10)}
@@ -1364,7 +1366,8 @@ const ExecCard: React.FC<{
     <div
       className="praxis-timeline-exec group my-1 rounded-md border-l-2 pl-3"
       style={{
-        borderColor: item.running ? "var(--warn)" : item.ok ? "var(--ok)" : "var(--danger)",
+        borderColor: item.running ? "var(--warn)" : item.ok ? (showDetails ? "var(--accent-border)" : "transparent") : "var(--danger)",
+        background: "var(--bg-surface)",
       }}
     >
       <div className="flex items-center gap-1.5">
@@ -1565,7 +1568,7 @@ const TurnFilesSummaryCard: React.FC<{
                 >
                   {statusBadge && (
                     <span
-                      className="shrink-0 text-[10px] font-semibold"
+                      className="shrink-0 text-[length:var(--meta-size)] font-semibold"
                       style={{ color: statusBadge.color }}
                     >
                       {statusBadge.ch}
@@ -1573,7 +1576,7 @@ const TurnFilesSummaryCard: React.FC<{
                   )}
                   <span className="truncate">{chipLabel}</span>
                   {((f.added ?? 0) > 0 || (f.removed ?? 0) > 0) && (
-                    <span className="tabular shrink-0 text-[10px]">
+                    <span className="tabular shrink-0 text-[length:var(--meta-size)]">
                       {(f.added ?? 0) > 0 && (
                         <span style={{ color: "var(--ok)" }}>+{f.added}</span>
                       )}
@@ -1709,8 +1712,7 @@ interface TimelineRowProps {
   onVerifyMessage: (text: string) => void;
   onFavoriteMessage: (seq: number, answer: string) => void;
   onOpenFavoritePost: (postId: string, replyId: string) => void;
-  onRevertTurn: () => void;
-  onMenu: (event: React.MouseEvent, message: Message) => void;
+  onMenu: (event: React.MouseEvent, message: Message, checkpoint?: boolean) => void;
   favoritedTarget?: { postId: string; replyId: string };
   favoriteBusy?: boolean;
   execCount?: number;
@@ -1749,7 +1751,6 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     onSelectExport,
     onFavoriteMessage,
     onOpenFavoritePost,
-    onRevertTurn,
     onMenu,
     favoritedTarget,
     favoriteBusy = false,
@@ -1816,7 +1817,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                 <time
                   dateTime={item.at}
                   title={fullTime}
-                  className="tabular shrink-0 text-[11px]"
+                  className="tabular shrink-0 text-[length:var(--meta-size)]"
                   style={{ color: "var(--text-muted)" }}
                 >
                   {shortTime}
@@ -1868,7 +1869,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                   )}
                 </div>
               </div>
-              <span className="mono tabular ml-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+              <span className="message-seq mono tabular ml-1 text-[length:var(--meta-size)] text-[var(--text-muted)]">
                 #{item.seq}
               </span>
             </div>
@@ -1908,7 +1909,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                           />
                           <span className="truncate font-medium">{att.name}</span>
                           <span
-                            className="tabular shrink-0 text-[10px]"
+                            className="tabular shrink-0 text-[length:var(--meta-size)]"
                             style={{ color: "var(--text-muted)" }}
                           >
                             {att.size}
@@ -1984,7 +1985,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                 <time
                   dateTime={item.at}
                   title={fullTime}
-                  className="tabular shrink-0 text-[11px]"
+                  className="tabular shrink-0 text-[length:var(--meta-size)]"
                   style={{ color: "var(--text-muted)" }}
                 >
                   {shortTime}
@@ -2082,7 +2083,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                   <span>已收藏</span>
                 </button>
               )}
-              <span className="mono tabular ml-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+              <span className="message-seq mono tabular ml-1 text-[length:var(--meta-size)] text-[var(--text-muted)]">
                 #{item.seq}
               </span>
             </div>
@@ -2121,15 +2122,8 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
           {suggestions && item.text && <TurnSuggestions {...suggestions} sessionId={sessionId}
             workspace={workspace} seq={item.seq} answer={item.text} />}
           {showCheckpoint && execCount > 0 && (
-            <div
-              className="mt-2 inline-flex flex-wrap items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px]"
-              style={{
-                borderColor: "var(--border-subtle)",
-                background: "var(--bg-surface)",
-                color: "var(--text-secondary)",
-              }}
-            >
-              <CheckCircle2 size={11} style={{ color: "var(--ok)" }} />
+            <div className="mt-2 flex flex-wrap items-center gap-1 text-[length:var(--meta-size)] text-[var(--text-muted)]">
+              <CheckCircle2 size={13} />
               <span className="tabular font-medium">检查点 · {execCount} 次工具调用</span>
               <span className="h-3 w-px" style={{ background: "var(--border-subtle)" }} />
               <button
@@ -2141,35 +2135,16 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                     }),
                   )
                 }
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
-                style={{ color: "var(--signal)" }}
+                className="inline-flex min-h-7 items-center gap-1 rounded px-1.5 text-[var(--accent)] hover:bg-[var(--bg-hover)]"
                 title="在右侧工作台查看本轮 Diff"
               >
                 <FileDiff size={11} />
-                <span>看本轮 Diff</span>
+                <span>查看 Diff</span>
               </button>
-              {canRevert && (
-                <button
-                  type="button"
-                  onClick={onRevertTurn}
-                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
-                  style={{ color: "var(--warn)" }}
-                  title="撤销最近一次文件改动（需在审批中心确认）"
-                >
-                  <RotateCcw size={11} />
-                  <span>撤销最近文件改动</span>
-                </button>
-              )}
-              {!isAcp && item.turnId && (
-                <button
-                  type="button"
-                  onClick={() => onForkAt(item.turnId, "after")}
-                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
-                  style={{ color: "var(--accent)" }}
-                  title="从此检查点分叉新会话"
-                >
-                  <GitFork size={11} />
-                  <span>从此分叉</span>
+              {(canRevert || (!isAcp && item.turnId)) && (
+                <button type="button" className="grid size-7 place-items-center rounded hover:bg-[var(--bg-hover)]"
+                  aria-label="检查点操作" aria-haspopup="dialog" onClick={(event) => onMenu(event, item, true)}>
+                  <MoreHorizontal size={16} />
                 </button>
               )}
             </div>
@@ -2803,6 +2778,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   const expandedGroupsRef = useRef(expandedGroups);
   expandedGroupsRef.current = expandedGroups;
   const [showNavTools, setShowNavTools] = useState(false);
+  const [navOpen, setNavOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchFocusTrigger, setSearchFocusTrigger] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
@@ -3782,7 +3758,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     queryFn: () => rpc.call("sessions/list", { all: true, include_archived: true }),
     select: (data) => data.sessions.find((entry) => entry.session_id === sessionId)?.can_redo,
   });
-  const [menu, setMenu] = useState<{ message: Message; selection: string; x: number; y: number }>();
+  const [menu, setMenu] = useState<{ message: Message; selection: string; x: number; y: number; checkpoint?: boolean }>();
   const [handoff, setHandoff] = useState<{ message: Message; selection: string }>();
   const quoteText = menu?.selection || (menu?.message.kind === "user"
     ? parseUserAttachments(menu.message.text).body : menu?.message.text);
@@ -3856,7 +3832,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   }, [tocTurns, visibleStartIndex]);
 
   return (
-    <div className="conversation relative flex min-h-0 flex-1 flex-col">
+    <div className="conversation relative flex min-h-0 flex-1 flex-col" data-wide={chatWide || undefined}>
       <BotDraftSource sessionId={sessionId} />
       {handoff && <BotDraftDialog sessionId={sessionId} message={handoff.message} selection={handoff.selection} onClose={() => setHandoff(undefined)} />}
       {!isAcp && canRedo && (
@@ -3865,10 +3841,10 @@ export const Timeline: React.FC<TimelineProps> = ({
       )}
       {(menu || preview) && (
         <dialog ref={dialog} className="fixed m-auto rounded-lg bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xl backdrop:bg-black/30"
-          aria-label={menu ? "消息操作" : "检查文件变更"}
+          aria-label={menu?.checkpoint ? "检查点操作" : menu ? "消息操作" : "检查文件变更"}
           style={menu ? {
             margin: 0, left: Math.max(8, Math.min(menu.x, innerWidth - 200)),
-            top: Math.max(8, Math.min(menu.y, innerHeight - 464)),
+            top: Math.max(8, Math.min(menu.y, innerHeight - (menu.checkpoint ? 112 : 464))),
             maxHeight: "min(448px, calc(100dvh - 16px))", overflowY: "auto",
           } : undefined}
           onCancel={() => { setMenu(undefined); setPreview(undefined); }}
@@ -3881,25 +3857,37 @@ export const Timeline: React.FC<TimelineProps> = ({
           {menu && (
             <div className="grid w-[192px] p-1 text-sm [&_button]:min-h-10 [&_button]:rounded [&_button]:p-2 [&_button]:text-left [&_button:hover]:bg-[var(--bg-hover)] [&_button:disabled]:opacity-40"
               onClick={() => setMenu(undefined)}>
-              <button onClick={() => setHighlightSeq(sessionId, menu.message.seq)}>跳转到此消息</button>
-              <button onClick={async () => {
-                if (!await copyText(menu.selection || menu.message.text)) pushToast("error", "复制失败");
-              }}>{menu.selection ? "复制选区" : "复制"}</button>
-              <CopyMessageId sessionId={sessionId} seq={menu.message.seq} />
-              {quoteText?.trim() && <CopyMessageId sessionId={sessionId} seq={menu.message.seq}
-                text={quoteText} selection={Boolean(menu.selection)} />}
-              {!inBot && <button onClick={() => setHandoff(menu)}>交给 Bot</button>}
-              <button onClick={() => downloadChat(sessionId, [menu.message], true)}>导出 Markdown</button>
-              <button onClick={() => selectExport(menu.message)}>{exportSelection.has(menu.message.seq) ? "取消选择" : "多选导出"}</button>
-              {menu.message.kind === "user" ? <>
-                <button onClick={() => handleReuseUserText(menu.message.text)}>重新编辑</button>
-                <button onClick={() => handlePinSeq(menu.message.seq)}>置顶消息</button>
-                <button onClick={() => handleFoldSeq(menu.message.seq)}>折叠至此消息</button>
+              {menu.checkpoint ? <>
+                {!isAcp && menu.message.turnId && (
+                  <button className="flex items-center gap-2" onClick={() => handleForkAt(menu.message.turnId, "after")}>
+                    <GitFork size={14} /> 从此分叉
+                  </button>
+                )}
+                {(onRevert || menu.message.turnId === latestRevertableTurnId) && (
+                  <button className="flex items-center gap-2 text-[var(--warn)]" title="需在审批中心确认" onClick={handleRevertTurn}>
+                    <RotateCcw size={14} /> 撤销最近文件改动
+                  </button>
+                )}
               </> : <>
-                {menu.message.text && <>
-                  <button onClick={() => handleAskBtwAbout(menu.message.text.slice(0, 240))}>旁白追问</button>
-                  <button onClick={() => handleVerifyMessage(menu.message.text)}>核验回复</button>
-                </>}
+                <button onClick={() => setHighlightSeq(sessionId, menu.message.seq)}>跳转到此消息 #{menu.message.seq}</button>
+                <button onClick={async () => {
+                  if (!await copyText(menu.selection || menu.message.text)) pushToast("error", "复制失败");
+                }}>{menu.selection ? "复制选区" : "复制"}</button>
+                <CopyMessageId sessionId={sessionId} seq={menu.message.seq} />
+                {quoteText?.trim() && <CopyMessageId sessionId={sessionId} seq={menu.message.seq}
+                  text={quoteText} selection={Boolean(menu.selection)} />}
+                {!inBot && <button onClick={() => setHandoff(menu)}>交给 Bot</button>}
+                <button onClick={() => downloadChat(sessionId, [menu.message], true)}>导出 Markdown</button>
+                <button onClick={() => selectExport(menu.message)}>{exportSelection.has(menu.message.seq) ? "取消选择" : "多选导出"}</button>
+                {menu.message.kind === "user" ? <>
+                  <button onClick={() => handleReuseUserText(menu.message.text)}>重新编辑</button>
+                  <button onClick={() => handlePinSeq(menu.message.seq)}>置顶消息</button>
+                  <button onClick={() => handleFoldSeq(menu.message.seq)}>折叠至此消息</button>
+                </> : <>
+                  {menu.message.text && <>
+                    <button onClick={() => handleAskBtwAbout(menu.message.text.slice(0, 240))}>旁白追问</button>
+                    <button onClick={() => handleVerifyMessage(menu.message.text)}>核验回复</button>
+                  </>}
                 <button onClick={() => window.dispatchEvent(new CustomEvent("praxis:open-send-im", {
                   detail: { title: `Praxis 回复 #${menu.message.seq}`, text: menu.message.text },
                 }))}>推送到飞书 / IM / 论坛</button>
@@ -3912,6 +3900,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                 handleForkAt(menu.message.turnId, menu.message.kind === "user" ? "before" : "after")}>分叉</button>
               <button disabled={isAcp || busy || pending || !menu.message.turnId}
                 onClick={() => void runChange(menu.message.turnId)}>回退到提问前</button>
+              </>}
             </div>
           )}
           {preview && (
@@ -4198,14 +4187,16 @@ export const Timeline: React.FC<TimelineProps> = ({
                       onSelectExport={selectExport}
                       onFavoriteMessage={handleFavoriteMessage}
                       onOpenFavoritePost={handleOpenFavoritePost}
-                      onMenu={(event, message) => {
+                      onMenu={(event, message, checkpoint) => {
                         const range = window.getSelection();
                         const card = event.currentTarget.closest(".praxis-timeline-card");
                         const selection = range && card?.contains(range.anchorNode) && card.contains(range.focusNode)
                           ? range.toString() : "";
-                        setMenu({ message, selection, x: event.clientX, y: event.clientY });
+                        const rect = event.currentTarget.getBoundingClientRect();
+                        setMenu({ message, selection, checkpoint,
+                          x: event.detail ? event.clientX : rect.left,
+                          y: event.detail ? event.clientY : rect.bottom });
                       }}
-                      onRevertTurn={handleRevertTurn}
                       favoritedTarget={
                         item.kind === "assistant"
                           ? favoritedByKey[`${sessionId}:${item.seq}`]
@@ -4267,51 +4258,59 @@ export const Timeline: React.FC<TimelineProps> = ({
 
       {/* Compact navigation cluster (search / top / prev reply / next reply / bottom) */}
       {items.length > 0 && (showNavTools || unreadNewWhileScrolled > 0) && (
-        <div
-          className="absolute bottom-2.5 right-3 flex items-center gap-0.5 rounded-full border p-0.5 shadow-md sm:bottom-3 sm:right-4 sm:gap-1 sm:p-1"
-          style={{
-            background: "var(--bg-surface)",
-            borderColor: "var(--border-default)",
-          }}
-        >
-          <button
-            type="button"
-            onClick={() => {
-              setSearchOpen((v) => !v);
-              setSearchFocusTrigger((n) => n + 1);
-            }}
-            className="hidden rounded-full p-1 hover:bg-[var(--bg-hover)] sm:inline-flex"
-            style={{ color: searchOpen ? "var(--signal)" : "var(--text-primary)" }}
-            title="搜索当前对话 (Cmd/Ctrl+F)"
-            aria-label="搜索当前对话"
-          >
-            <Search size={13} />
+        <div className="conversation-nav absolute bottom-2 right-3 flex items-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[var(--text-secondary)] shadow-sm"
+          onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setNavOpen(false); }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && navOpen) {
+              e.stopPropagation();
+              e.currentTarget.querySelector("button")?.focus();
+              setNavOpen(false);
+            }
+          }}>
+          <button type="button" aria-label="对话导航" aria-expanded={navOpen} title="对话导航"
+            className="rounded-full hover:bg-[var(--bg-hover)]" onClick={() => setNavOpen(!navOpen)}>
+            <Navigation size={15} />
           </button>
-          <button
-            type="button"
-            onClick={scrollToTop}
-            className="rounded-full p-1 hover:bg-[var(--bg-hover)]"
-            title="回到对话顶部"
-          >
-            <ArrowUp size={13} />
-          </button>
-          <button
-            type="button"
-            onClick={() => jumpAssistant(-1)}
-            className="rounded-full p-1 hover:bg-[var(--bg-hover)]"
-            title="上一条助手回复"
-          >
-            <ChevronUp size={13} />
-          </button>
-          <button
-            type="button"
-            onClick={() => jumpAssistant(1)}
-            className="rounded-full p-1 hover:bg-[var(--bg-hover)]"
-            title="下一条助手回复"
-          >
-            <ChevronDown size={13} />
-          </button>
-          <button
+          {navOpen && <>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchOpen((v) => !v);
+                setSearchFocusTrigger((n) => n + 1);
+              }}
+              className="rounded-full p-1 hover:bg-[var(--bg-hover)]"
+              style={{ color: searchOpen ? "var(--signal)" : "var(--text-primary)" }}
+              title="搜索当前对话 (Cmd/Ctrl+F)"
+              aria-label="搜索当前对话"
+            >
+              <Search size={13} />
+            </button>
+            <button
+              type="button"
+              onClick={scrollToTop}
+              className="rounded-full p-1 hover:bg-[var(--bg-hover)]"
+              title="回到对话顶部"
+            >
+              <ArrowUp size={13} />
+            </button>
+            <button
+              type="button"
+              onClick={() => jumpAssistant(-1)}
+              className="rounded-full p-1 hover:bg-[var(--bg-hover)]"
+              title="上一条助手回复"
+            >
+              <ChevronUp size={13} />
+            </button>
+            <button
+              type="button"
+              onClick={() => jumpAssistant(1)}
+              className="rounded-full p-1 hover:bg-[var(--bg-hover)]"
+              title="下一条助手回复"
+            >
+              <ChevronDown size={13} />
+            </button>
+          </>}
+          {(navOpen || unreadNewWhileScrolled > 0) && <button
             type="button"
             onClick={scrollToBottom}
             className="inline-flex items-center gap-1 rounded-full px-1.5 py-1 text-xs hover:bg-[var(--bg-hover)]"
@@ -4324,7 +4323,7 @@ export const Timeline: React.FC<TimelineProps> = ({
             {unreadNewWhileScrolled > 0 && (
               <span className="tabular font-medium">{unreadNewWhileScrolled}</span>
             )}
-          </button>
+          </button>}
         </div>
       )}
 

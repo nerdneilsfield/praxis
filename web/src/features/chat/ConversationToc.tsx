@@ -101,9 +101,9 @@ export const ConversationToc: React.FC<ConversationTocProps> = React.memo(
       <nav
         ref={navRef}
         aria-label="对话目录"
-        onMouseEnter={handleEnter}
+        onPointerEnter={(e) => { if (e.pointerType === "mouse") handleEnter(); }}
         onMouseLeave={handleLeave}
-        onFocus={handleEnter}
+        onFocus={(e) => { if (e.target.matches(":focus-visible")) handleEnter(); }}
         onBlur={event => {
           if (!event.currentTarget.contains(event.relatedTarget)) handleLeave();
         }}
@@ -114,12 +114,12 @@ export const ConversationToc: React.FC<ConversationTocProps> = React.memo(
             setOpen(false);
           }
         }}
-        className="pointer-events-auto absolute right-2 top-1/2 z-20 flex -translate-y-1/2 items-center"
+        className="conversation-toc pointer-events-auto absolute z-20 flex items-center"
       >
         {/* Translucent glass popover on hover */}
         {open && (
           <div
-            className="glass-surface praxis-animate-in mr-1.5 flex w-64 max-w-[272px] flex-col overflow-hidden rounded-xl border"
+            className="toc-panel glass-surface praxis-animate-in mr-1.5 flex w-64 max-w-[min(272px,100cqw-64px)] flex-col overflow-hidden rounded-xl border"
             style={{
               borderColor: "var(--border-default)",
               boxShadow: "var(--shadow-popover)",
@@ -202,7 +202,7 @@ export const ConversationToc: React.FC<ConversationTocProps> = React.memo(
                     </span>
                     {relTime && (
                       <span
-                        className="tabular shrink-0 text-[10px]"
+                        className="tabular shrink-0 text-[length:var(--meta-size)]"
                         style={{ color: "var(--text-muted)" }}
                         title={formatFullDateTime(turn.at)}
                       >
@@ -218,14 +218,17 @@ export const ConversationToc: React.FC<ConversationTocProps> = React.memo(
 
         {/* Minimalist horizontal tick rail */}
         <div
-          className="flex max-h-[54vh] flex-col items-end gap-1.5 overflow-y-auto overscroll-contain rounded-full px-1.5 py-2"
+          className="toc-rail flex flex-col items-center overflow-y-auto overscroll-contain rounded-full"
           style={{
             background: open ? "var(--bg-surface-glass)" : "transparent",
           }}
         >
           <button type="button" aria-label="打开对话目录" title="对话目录" aria-expanded={open}
-            className="rounded p-1 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
-            onClick={handleEnter}>☰</button>
+            className="size-8 shrink-0 rounded-full bg-[var(--bg-surface)] text-sm text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+            onClick={(e) => {
+              if (open && e.nativeEvent instanceof PointerEvent && e.nativeEvent.pointerType === "touch") setOpen(false);
+              else handleEnter();
+            }}>☰</button>
           {turns.map((turn, idx) => {
             const isActive = idx === activeTurnIdx;
             return (
@@ -235,7 +238,7 @@ export const ConversationToc: React.FC<ConversationTocProps> = React.memo(
                 onClick={() => onJumpToTurn(turn.itemIndex, turn.seq)}
                 aria-label={`跳转到第 ${turn.turnNumber} 轮：${turn.snippet}`}
                 title={`#${turn.turnNumber} ${turn.snippet}`}
-                className="hidden h-2.5 items-center justify-end py-1 lg:flex"
+                className="toc-tick size-6 shrink-0 items-center justify-center"
               >
                 <span
                   className="block rounded-full transition-all"

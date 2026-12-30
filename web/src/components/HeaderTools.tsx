@@ -287,8 +287,8 @@ function AppearanceOptions() {
         </div>
         <div className="mt-2 grid grid-cols-1 gap-2">
           <div>
-            <div className="mb-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
-              排版密度
+            <div className="mb-1 text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
+              阅读与列表密度
             </div>
             <div className="grid grid-cols-3 gap-1">
               {(
@@ -302,7 +302,7 @@ function AppearanceOptions() {
                   key={id}
                   type="button"
                   onClick={() => setDensity(id)}
-                  className="rounded border py-0.5 text-[10px]"
+                  className="rounded border py-0.5 text-[length:var(--meta-size)]"
                   style={{
                     borderColor: density === id ? "var(--accent)" : "var(--border-subtle)",
                     background: density === id ? "var(--accent-soft)" : "transparent",
@@ -315,7 +315,7 @@ function AppearanceOptions() {
             </div>
           </div>
           <div>
-            <div className="mb-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
+            <div className="mb-1 text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
               阅读字号
             </div>
             <div className="grid grid-cols-5 gap-1">
@@ -325,7 +325,7 @@ function AppearanceOptions() {
                   type="button"
                   aria-pressed={fontScale === id}
                   onClick={() => setFontScale(id)}
-                  className="rounded border py-0.5 text-[10px]"
+                  className="rounded border py-0.5 text-[length:var(--meta-size)]"
                   style={{
                     borderColor: fontScale === id ? "var(--accent)" : "var(--border-subtle)",
                     background: fontScale === id ? "var(--accent-soft)" : "transparent",
@@ -340,7 +340,7 @@ function AppearanceOptions() {
         </div>
 
         <div className="mt-2">
-          <div className="mb-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
+          <div className="mb-1 text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
             对话栏宽度
           </div>
           <div className="grid grid-cols-2 gap-1">
@@ -354,7 +354,7 @@ function AppearanceOptions() {
                 key={String(wideVal)}
                 type="button"
                 onClick={() => setChatWide(wideVal)}
-                className="rounded border py-0.5 text-[10px]"
+                className="rounded border py-0.5 text-[length:var(--meta-size)]"
                 style={{
                   borderColor: chatWide === wideVal ? "var(--accent)" : "var(--border-subtle)",
                   background: chatWide === wideVal ? "var(--accent-soft)" : "transparent",
@@ -480,7 +480,7 @@ export const WorkbenchMenu: React.FC<WorkbenchMenuProps> = ({
                 <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
                   显示粒度
                 </span>
-                <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                <span className="mono text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
                   {presetHint ? `${presetHint} · Ctrl+O` : "Ctrl+O"}
                 </span>
               </div>
@@ -540,7 +540,7 @@ export const WorkbenchMenu: React.FC<WorkbenchMenuProps> = ({
                   <Settings size={13} style={{ color: "var(--text-secondary)" }} />
                   <span>Provider 与账户设置</span>
                 </span>
-                <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                <span className="mono text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
                   /auth
                 </span>
               </button>
@@ -557,7 +557,7 @@ export const WorkbenchMenu: React.FC<WorkbenchMenuProps> = ({
                   <Activity size={13} style={{ color: connColor }} />
                   <span>系统状态与日志</span>
                 </span>
-                <span className="inline-flex items-center gap-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
+                <span className="inline-flex items-center gap-1 text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
                   <span
                     className="inline-block h-1.5 w-1.5 rounded-full"
                     style={{ background: connColor }}
@@ -578,7 +578,7 @@ export const WorkbenchMenu: React.FC<WorkbenchMenuProps> = ({
                   <HelpCircle size={13} style={{ color: "var(--text-secondary)" }} />
                   <span>快捷键与帮助</span>
                 </span>
-                <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                <span className="mono text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
                   ?
                 </span>
               </button>

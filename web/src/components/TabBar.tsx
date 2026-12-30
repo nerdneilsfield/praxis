@@ -8,6 +8,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useShallow } from "zustand/react/shallow";
 import {
   Archive,
+  ChevronLeft,
+  ChevronRight,
+  CircleAlert,
+  CirclePause,
+  Play,
   Check,
   MessageSquare,
   Copy,
@@ -327,6 +332,7 @@ export const TabBar: React.FC<TabBarProps> = ({
   const [managerOpen, setManagerOpen] = useState(false);
   const [byWorkspace, setByWorkspace] = useState(false);
   const [hiddenCount, setHiddenCount] = useState(0);
+  const [edges, setEdges] = useState(0);
   const stripRef = useRef<HTMLDivElement>(null);
   const [resultIndex, setResultIndex] = useState(0);
   const [managerQuery, setManagerQuery] = useState("");
@@ -409,15 +415,21 @@ export const TabBar: React.FC<TabBarProps> = ({
       : null;
 
   const stripKeys = JSON.stringify(visible.map(t => t.key));
+  const activeVisible = visible.some(tab => tab.active);
+  useLayoutEffect(() => {
+    activeTabRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }, [activeKey, activeVisible]);
+
   useLayoutEffect(() => {
     const strip = stripRef.current!;
-    const measure = () => setHiddenCount(hiddenTabCount(strip));
-    const reveal = () => {
-      activeTabRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
-      measure();
+    const measure = () => {
+      setHiddenCount(hiddenTabCount(strip));
+      const left = strip.scrollLeft > 1;
+      const right = strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 1;
+      setEdges((left ? 1 : 0) | (right ? 2 : 0));
     };
-    reveal();
-    const observer = new ResizeObserver(reveal);
+    measure();
+    const observer = new ResizeObserver(measure);
     observer.observe(strip);
     for (const row of strip.children) observer.observe(row);
     strip.addEventListener("scroll", measure);
@@ -427,7 +439,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       strip.removeEventListener("scroll", measure);
       removeWheel?.();
     };
-  }, [activeKey, stripKeys]);
+  }, [stripKeys]);
 
   const clearHoverTimers = useCallback(() => {
     if (hoverOpenTimerRef.current !== null) {
@@ -865,6 +877,22 @@ export const TabBar: React.FC<TabBarProps> = ({
     };
   }, [managerRect]);
 
+  const scrollButton = (direction: -1 | 1) => {
+    if (!edges) return null;
+    const left = direction === -1;
+    const Arrow = left ? ChevronLeft : ChevronRight;
+    return (
+      <button type="button" className="desktop-no-drag hidden size-6 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-30 lg:inline-flex"
+        aria-label={left ? "向左滚动标签" : "向右滚动标签"} disabled={!(edges & (left ? 1 : 2))}
+        onClick={() => {
+          const strip = stripRef.current!;
+          strip.scrollBy({ left: direction * strip.clientWidth * 0.8 });
+        }}>
+        <Arrow size={15} />
+      </button>
+    );
+  };
+
   const countLabel =
     workspaceScopedTabs && selectedWorkspace && visible.length !== allSorted.length
       ? `${visible.length}/${allSorted.length}`
@@ -874,7 +902,7 @@ export const TabBar: React.FC<TabBarProps> = ({
     if (tab.blocked) {
       return (
         <span
-          className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+          className="rounded px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
           style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
         >
           阻塞
@@ -884,7 +912,7 @@ export const TabBar: React.FC<TabBarProps> = ({
     if (tab.waiting) {
       return (
         <span
-          className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+          className="rounded px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
           style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
         >
           待审批
@@ -894,7 +922,7 @@ export const TabBar: React.FC<TabBarProps> = ({
     if (tab.busy) {
       return (
         <span
-          className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+          className="rounded px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
           style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
         >
           运行中
@@ -904,7 +932,7 @@ export const TabBar: React.FC<TabBarProps> = ({
     if (tab.archived) {
       return (
         <span
-          className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+          className="rounded px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
           style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
         >
           已归档
@@ -913,7 +941,7 @@ export const TabBar: React.FC<TabBarProps> = ({
     }
     return (
       <span
-        className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+        className="rounded px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
         style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
       >
         空闲
@@ -923,16 +951,16 @@ export const TabBar: React.FC<TabBarProps> = ({
 
   return (
     <div className="flex min-w-0 flex-1 items-center gap-1">
-      {/* Scrollable tab strip */}
+      {scrollButton(-1)}
       <div
         ref={stripRef}
+        data-fade={["", "left", "right", "both"][edges]}
         onDoubleClick={e => {
           if (e.target === e.currentTarget) { onActivate(); onNew("chat"); }
         }}
         className="open-tabs praxis-no-scrollbar desktop-no-drag flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
       >
         {visible.map((tab) => {
-          const dotColor = workspaceDotColor(tab.workspace);
           return (
             <div
               key={tab.key}
@@ -962,20 +990,17 @@ export const TabBar: React.FC<TabBarProps> = ({
                 }}
                 aria-description={tab.kind === "session" && tab.summary ? secondaryTitle(tab.summary) : undefined}
                 aria-current={tab.active ? "page" : undefined}
-                className="flex min-w-0 items-center gap-1.5 truncate text-left"
+                className="flex h-full min-w-0 items-center gap-1.5 truncate text-left"
               >
-                <span
-                  className="relative inline-flex h-1.5 w-1.5 shrink-0 rounded-full"
-                  style={{ background: dotColor }}
-                  aria-hidden="true"
-                >
-                  {tab.kind === "session" && (tab.busy || tab.waiting) && (
-                    <span
-                      className="absolute -inset-0.5 animate-ping rounded-full opacity-75"
-                      style={{ background: tab.waiting ? "var(--warn)" : "var(--signal)" }}
-                    />
-                  )}
-                </span>
+                {tab.kind === "session" && (
+                  tab.blocked || (tab.summary?.failed && !tab.busy && !tab.waiting) ? (
+                    <CircleAlert size={13} className="shrink-0 text-[var(--danger)]" aria-label={tab.blocked ? "阻塞" : "失败"} />
+                  ) : tab.waiting ? (
+                    <CirclePause size={13} className="shrink-0 text-[var(--warn)]" aria-label="待审批" />
+                  ) : tab.busy ? (
+                    <Play size={11} fill="currentColor" className="shrink-0 text-[var(--signal)]" aria-label="运行中" />
+                  ) : null
+                )}
                 {tab.pinned && (
                   <Pin size={10} className="shrink-0" style={{ color: "var(--signal)" }} />
                 )}
@@ -993,7 +1018,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 </span>
                 {tab.kind === "session" && tab.summary?.backend === "acp" && (
                   <span
-                    className="mono shrink-0 rounded px-1 text-[10px]"
+                    className="mono max-w-[40%] shrink-0 truncate rounded px-1 text-[length:var(--meta-size)]"
                     style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
                   >
                     {tab.summary.backend_profile || "acp"}
@@ -1007,7 +1032,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                   e.stopPropagation();
                   closeSingleTab(tab);
                 }}
-                className="-mr-1 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded opacity-70 hover:bg-[var(--bg-hover)] hover:opacity-100 sm:mr-0 sm:h-4 sm:w-4 sm:opacity-60"
+                className="tab-close -mr-1 inline-flex size-6 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 aria-label={tab.kind === "terminal" ? "关闭终端标签页" : "关闭标签页"}
               >
                 <X size={11} />
@@ -1017,6 +1042,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         })}
       </div>
 
+      {scrollButton(1)}
       {/* Tab navigation */}
       {allSorted.length > 0 && (
         <div className="desktop-no-drag flex shrink-0 items-center">
@@ -1040,7 +1066,7 @@ export const TabBar: React.FC<TabBarProps> = ({
           >
             {anyRunningOrWaiting && (
               <span
-                className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full"
+                className="h-1.5 w-1.5 shrink-0 rounded-full"
                 style={{ background: "var(--signal)" }}
               />
             )}
@@ -1100,14 +1126,14 @@ export const TabBar: React.FC<TabBarProps> = ({
               >
                 {hoverState.tab.summary?.backend === "acp" ? (
                   <span
-                    className="mono rounded px-1.5 py-0.5 text-[10px]"
+                    className="mono rounded px-1.5 py-0.5 text-[length:var(--meta-size)]"
                     style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
                   >
                     acp:{hoverState.tab.summary.backend_profile || "acp"}
                   </span>
                 ) : hoverState.tab.model ? (
                   <span
-                    className="mono rounded px-1.5 py-0.5 text-[10px]"
+                    className="mono rounded px-1.5 py-0.5 text-[length:var(--meta-size)]"
                     style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
                   >
                     {hoverState.tab.model}
@@ -1123,7 +1149,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 )}
                 {hoverState.tab.unreadCount > 0 && (
                   <span
-                    className="tabular rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                    className="tabular rounded-full px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
                     style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
                   >
                     {hoverState.tab.unreadCount} 未读
@@ -1184,7 +1210,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 </div>
                 {hoverState.tab.info && (
                   <span
-                    className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                    className="shrink-0 rounded px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
                     style={{
                       background: hoverState.tab.info.alive ? "var(--ok-soft)" : "var(--danger-soft)",
                       color: hoverState.tab.info.alive ? "var(--ok)" : "var(--danger)",
@@ -1208,7 +1234,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               <div className="flex items-center gap-2 text-[11px]" style={{ color: "var(--text-muted)" }}>
                 {hoverState.tab.info?.shell && (
                   <span
-                    className="mono rounded px-1.5 py-0.5 text-[10px]"
+                    className="mono rounded px-1.5 py-0.5 text-[length:var(--meta-size)]"
                     style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
                   >
                     {shortShell(hoverState.tab.info.shell)}
@@ -1380,7 +1406,7 @@ export const TabBar: React.FC<TabBarProps> = ({
             return <TabAction key={label} disabled={!closing.length}
               onClick={() => closeGroup(tabs, all ? undefined : target.key)}>
               <span className="flex-1">{label}</span>
-              {terminals > 0 && <span className="text-[10px] text-[var(--warn)]">含 {terminals} 个终端</span>}
+              {terminals > 0 && <span className="text-[length:var(--meta-size)] text-[var(--warn)]">含 {terminals} 个终端</span>}
             </TabAction>;
           })}
           <TabAction onClick={() => closeSingleTab(target)}><X size={12}/>{target.kind === "terminal" ? "关闭终端" : "关闭标签"}</TabAction>
@@ -1517,7 +1543,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 <Filter size={10} />
                 <span>仅当前工作区</span>
                 {workspaceScopedTabs && !selectedWorkspace && (
-                  <span className="text-[10px] opacity-75">(未选)</span>
+                  <span className="text-[length:var(--meta-size)] opacity-75">(未选)</span>
                 )}
               </button>
 
@@ -1525,7 +1551,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 <button
                   type="button"
                   onClick={handleCloseIdle}
-                  className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
+                  className="rounded border px-1.5 py-0.5 text-[length:var(--meta-size)] hover:bg-[var(--bg-hover)]"
                   style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
                   title="关闭未置顶、未运行、非待审批且非当前激活的会话标签"
                 >
@@ -1537,7 +1563,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                   onClick={() => {
                     if (activeKey) closeGroup(visible, activeKey);
                   }}
-                  className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                  className="rounded border px-1.5 py-0.5 text-[length:var(--meta-size)] hover:bg-[var(--bg-hover)] disabled:opacity-40"
                   style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
                   title="保留当前与已置顶标签"
                 >
@@ -1546,7 +1572,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 <button
                   type="button"
                   onClick={() => closeGroup(visible)}
-                  className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
+                  className="rounded border px-1.5 py-0.5 text-[length:var(--meta-size)] hover:bg-[var(--bg-hover)]"
                   style={{ borderColor: "var(--border-subtle)", color: "var(--danger)" }}
                   title="关闭全部未置顶标签"
                 >
@@ -1600,7 +1626,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                               />
                             ) : tab.busy ? (
                               <span
-                                className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full"
+                                className="h-1.5 w-1.5 shrink-0 rounded-full"
                                 style={{ background: "var(--signal)" }}
                                 title="运行中"
                               />
@@ -1638,7 +1664,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                                 </div>
                               )}
                               <div
-                                className="truncate text-[10px]"
+                                className="truncate text-[length:var(--meta-size)]"
                                 style={{ color: "var(--text-muted)" }}
                               >
                                 {shortDir(tab.workspace)}

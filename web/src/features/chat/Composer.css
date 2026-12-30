@@ -1,0 +1,136 @@
+/* Measure the writing column, including in a secondary chat. */
+.composer-column { container: composer / inline-size; }
+.praxis-composer-dock {
+  background: var(--bg-surface);
+  padding: 11px;
+  box-shadow: 0 4px 20px rgb(0 0 0 / .05);
+  transition: box-shadow var(--dur-short) var(--ease-out);
+}
+.praxis-composer-dock:focus-within { box-shadow: 0 0 0 2px var(--accent-border), 0 6px 25px rgb(0 0 0 / .07); }
+.phone-input textarea::placeholder { color: var(--text-muted); }
+[data-phone-action=send] { border-radius: 10px; min-height: 32px; }
+@media (min-width: 64rem) and (min-height: 600px) {
+  .phone-input textarea { min-height: 52px; }
+  .phone-composer { padding-bottom: 16px; }
+}
+
+.composer-actions, .composer-settings, .composer-submit {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.composer-actions { margin-top: 6px; justify-content: space-between; }
+.composer-settings { flex: 1; min-width: 0; flex-wrap: wrap; }
+.composer-submit { flex-shrink: 0; justify-content: flex-end; }
+.composer-actions[data-busy] .composer-submit [data-phone-action=more] span { display: none; }
+.composer-tool, .composer-picker, .composer-generation-toggle, .composer-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  min-width: 30px;
+  gap: 4px;
+  padding-inline: 7px;
+  font-size: clamp(13px, .82rem, 15px);
+  font-weight: 500;
+  line-height: 1.35;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.composer-picker, .composer-permission { max-width: min(164px, 48cqw); }
+.composer-permission { order: -1; }
+.composer-attach { order: -2; }
+.composer-picker { border: 1px solid transparent; }
+.composer-picker:disabled { opacity: .5; }
+.composer-primary { padding-inline: 12px; }
+.composer-tool:hover, .composer-picker:hover, .composer-generation-toggle:hover { background: var(--bg-hover); }
+.composer-actions button[aria-expanded=true] { background: var(--accent-soft); color: var(--accent); }
+.composer-stop:hover, .composer-stop:focus-visible { background: var(--danger-soft); color: var(--danger); }
+.composer-generation-toggle { display: none; }
+.composer-usage { display: inline-flex; margin-left: auto; }
+.composer-usage button[aria-label="上下文用量"] { min-height: 28px; }
+.composer-model { max-width: min(164px, 29cqw); }
+.composer-model .composer-picker { max-width: 100%; }
+.generation-option, .composer-permission { display: inline-flex; min-width: 0; }
+.composer-settings .composer-popup {
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  width: min(22rem, 100%);
+  overflow-wrap: anywhere;
+}
+.composer-model .composer-popup { width: min(440px, 100%); }
+.composer-usage .composer-popup { left: auto; right: 0; width: min(18rem, 100%); }
+.inbox-row > div:first-child { flex-basis: 14rem; }
+.inbox-row > div:last-child { max-width: 100%; margin-left: auto; }
+.inbox-row button { min-height: 24px; min-width: 24px; }
+
+@container composer (width < 860px) {
+  .composer-actions[data-busy] .composer-submit [data-phone-action=stop] span { display: none; }
+  .composer-actions[data-busy] .composer-model { max-width: 135px; }
+}
+@container composer (width < 770px) or (width < 46rem) {
+  .composer-generation-toggle { display: inline-flex; }
+  .composer-actions:not([data-expanded]) .generation-option { display: none; }
+  .composer-actions[data-expanded] .generation-option { order: 1; }
+  .composer-actions[data-expanded] .composer-settings::after { content: ""; flex-basis: 100%; }
+  .composer-actions { align-items: flex-start; }
+  .composer-submit [data-phone-action]:not([data-phone-action=send]) span,
+  .composer-submit .queue-only-label { display: none; }
+}
+@container composer (width < 560px) {
+  .composer-generation-toggle > span, .composer-primary svg { display: none; }
+  .composer-actions[data-busy] .composer-model { max-width: 25cqw; }
+  .composer-tool, .composer-picker, .composer-generation-toggle { padding-inline: 5px; }
+  .composer-model { max-width: min(25cqw, 126px); }
+  .composer-usage { order: 1; }
+  .composer-actions:not([data-expanded]) .composer-usage { display: none; }
+  .pending-inbox > div:first-child > button:first-child { flex-wrap: wrap; padding-block: 4px; row-gap: 2px; }
+  .inbox-preview { flex-basis: 100%; text-indent: 20px; }
+  .inbox-row > div:first-child { flex-basis: 100%; }
+}
+@container composer (width < 425px) {
+  .composer-actions { flex-wrap: wrap; }
+  .composer-settings { flex-basis: 100%; }
+  .composer-submit { margin-left: auto; }
+  .composer-generation-toggle { margin-left: auto; }
+  .composer-model { max-width: 32cqw; }
+}
+@media (pointer: coarse) {
+  .composer-tool, .composer-picker, .composer-primary, .composer-generation-toggle,
+  .inbox-row button { min-height: 36px; min-width: 34px; }
+}
+@container style(--compact-composer: 1) {
+  .praxis-composer-dock { padding: 4px; }
+  .phone-input { align-items: center; }
+  .phone-input textarea { font-size: max(16px, 1rem); padding-block: 7px; max-height: 30dvh; }
+  .phone-input textarea::placeholder { font-size: 14px; }
+  .praxis-composer-dock:has([data-phone-folded]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  .praxis-composer-dock > * { grid-column: 1 / -1; }
+  .praxis-composer-dock > .phone-input { grid-column: 1; }
+  .composer-actions[data-phone-folded] { display: contents; }
+  @container composer (width < 354px) {
+    .phone-input:has(+ [data-phone-folded][data-busy]) .prompt-tools { display: none; }
+  }
+  [data-phone-folded] .composer-settings,
+  [data-phone-folded] .queue-only-label,
+  [data-phone-folded] button:not([data-phone-action]),
+  .phone-input:has(+ [data-phone-folded]) > button:last-child {
+    display: none;
+  }
+  [data-phone-folded] [data-phone-action] {
+    height: 36px;
+    min-width: 36px;
+    justify-content: center;
+    padding: 0 8px;
+  }
+  [data-phone-folded] [data-phone-action="more"] span,
+  [data-phone-folded] [data-phone-action="stop"] span { display: none; }
+  [data-phone-folded] [data-phone-action="stop"] svg { width: 15px; height: 15px; }
+  [data-phone-folded] [data-phone-action="send"] svg { display: none; }
+}

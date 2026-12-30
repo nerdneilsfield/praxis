@@ -162,7 +162,7 @@ export const ThemeMenu: React.FC<{ onLogout?: () => Promise<void> | void }> = ({
                         style={{ background: hex, borderColor: "var(--border-default)" }}
                       />
                     ))}
-                    <span className="mono ml-auto text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    <span className="mono ml-auto text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
                       {p.mode === "light" ? "明" : "暗"}
                     </span>
                   </div>
@@ -178,7 +178,7 @@ export const ThemeMenu: React.FC<{ onLogout?: () => Promise<void> | void }> = ({
           >
             <div>
               <div className="mb-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                排版密度
+                阅读与列表密度
               </div>
               <div className="grid grid-cols-3 gap-1">
                 {(

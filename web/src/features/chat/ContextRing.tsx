@@ -117,7 +117,7 @@ export const ContextRing: React.FC<ContextRingProps> = ({
   };
 
   return (
-    <div ref={containerRef} className="relative inline-flex items-center">
+    <div ref={containerRef} className="inline-flex items-center">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -176,7 +176,7 @@ export const ContextRing: React.FC<ContextRingProps> = ({
 
       {open && (
         <div
-          className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-3 text-xs sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-64"
+          className="composer-popup praxis-animate-in z-40 mb-2 max-h-[45dvh] overflow-y-auto overscroll-contain rounded-xl border p-3 text-xs"
           style={{
             background: "var(--bg-surface)",
             borderColor: "var(--border-default)",
@@ -188,7 +188,7 @@ export const ContextRing: React.FC<ContextRingProps> = ({
               上下文窗口
             </span>
             <span
-              className="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+              className="rounded-full px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
               style={{
                 background: measured != null ? "var(--accent-soft)" : "var(--bg-elevated)",
                 color: measured != null ? "var(--accent)" : "var(--text-muted)",

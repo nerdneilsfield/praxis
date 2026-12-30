@@ -15,6 +15,7 @@ import {
   FolderOpen,
   History,
   ListChecks,
+  ListTodo,
   FolderPlus,
   GitBranch,
   GitFork,
@@ -55,9 +56,10 @@ function sessionLabel(s: SessionSummary): string {
   return s.name || s.session_id.slice(0, 8);
 }
 
-function formatCost(cost: number | null | undefined): string {
+function formatCost(cost: number | null | undefined, precise = false): string {
   if (cost === null || cost === undefined || cost <= 0) return "";
-  return cost < 0.01 ? `$${cost.toFixed(4)}` : `$${cost.toFixed(2)}`;
+  if (precise) return `$${cost}`;
+  return cost < 0.01 ? "<$0.01" : `$${cost.toFixed(2)}`;
 }
 
 function formatArchivedTime(epochSec: number | null | undefined): string {
@@ -114,6 +116,8 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
     s.activeSessionId ? s.sessionWorkspaces[s.activeSessionId] : undefined,
   );
   const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
+  const taskView = useAppStore((s) => s.sidebarTaskView);
+  const setTaskView = useAppStore((s) => s.setSidebarTaskView);
   const sidebarFilter = useAppStore((s) => s.sidebarFilter);
   const pinnedSessions = useAppStore((s) => s.pinnedSessions);
   const defaultWorkspace = useAppStore((s) => s.defaultWorkspace);
@@ -977,6 +981,9 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
   ) => {
     visibleIds.push(s.session_id);
     const label = sessionLabel(s);
+    const task = s.title && s.title !== label ? s.title : "";
+    const taskFirst = taskView && Boolean(task);
+    const subtitle = taskFirst ? [label, shortDir(s.project || s.workspace)].filter(Boolean).join(" · ") : task;
     const kids = childrenByParent.get(s.session_id) ?? [];
     const hasWaitingDescendant = kids.some(
       (k) => k.waiting || (waitingBySession.get(k.session_id) ?? 0) > 0,
@@ -1012,21 +1019,19 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
             opacity: isArchived && !isActive ? 0.82 : 1,
           }}
         >
-          {kids.length > 0 ? (
+          {kids.length > 0 && (
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
                 setExpandedParents((m) => ({ ...m, [s.session_id]: !expanded }));
               }}
-              className="inline-flex min-h-8 min-w-8 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
+              className="inline-flex min-h-8 min-w-8 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-6 sm:min-w-6 sm:p-0.5"
               aria-label={expanded ? "收起子会话" : "展开子会话"}
               aria-expanded={expanded}
             >
               {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
             </button>
-          ) : (
-            <span className="inline-block w-4 shrink-0" />
           )}
 
           {renamingId === s.session_id ? (
@@ -1071,36 +1076,25 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
               className="session-open flex min-w-0 flex-1 items-center gap-1.5 text-left"
             >
               {selected && <span aria-hidden="true">{selected.includes(s.session_id) ? "☑" : "☐"}</span>}
-              <span
-                className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
-                style={{
-                  background: isArchived
-                    ? "var(--text-muted)"
-                    : blocked
-                      ? "var(--danger)"
-                      : isWaiting
-                        ? "var(--warn)"
-                        : s.failed
-                          ? "var(--danger)"
-                          : isRunning
-                            ? "var(--accent)"
-                            : "var(--border-strong)",
-                }}
-              />
+              {(blocked || isWaiting || s.failed || isRunning) && (
+                <span className="size-1.5 shrink-0 rounded-full"
+                  style={{ background: blocked || (s.failed && !isWaiting && !isRunning)
+                    ? "var(--danger)" : isWaiting ? "var(--warn)" : "var(--accent)" }} />
+              )}
               <span className="session-label min-w-0 flex-1">
                 <span
                   className="block truncate text-sm font-medium"
                   style={{ color: isArchived && !isActive ? "var(--text-secondary)" : "var(--text-primary)" }}
                 >
-                  {label}
+                  {taskFirst ? task : label}
                 </span>
-                {s.title && s.title !== label && (
-                  <span className="block truncate text-xs text-[var(--text-secondary)]">{s.title}</span>
+                {subtitle && (
+                  <span className="block truncate text-xs text-[var(--text-secondary)]">{subtitle}</span>
                 )}
               </span>
-              {showWorkspaceBadge && !selectedWorkspace && (s.project || s.workspace) && (
+              {!taskFirst && showWorkspaceBadge && !selectedWorkspace && (s.project || s.workspace) && (
                 <span
-                  className="max-w-[35%] truncate rounded px-1 text-[10px]"
+                  className="max-w-[35%] truncate rounded px-1 text-[length:var(--meta-size)]"
                   style={{
                     background: "var(--bg-elevated)",
                     color: "var(--text-muted)",
@@ -1112,7 +1106,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
               )}
               {isAcp && (
                 <span
-                  className="mono max-w-[35%] truncate rounded px-1 text-[10px]"
+                  className="mono max-w-[35%] truncate rounded px-1 text-[length:var(--meta-size)]"
                   style={{
                     background: "var(--accent-soft)",
                     color: "var(--accent)",
@@ -1130,7 +1124,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
           <div className="session-meta flex shrink-0 items-center gap-1">
             {blocked && (
               <span
-                className="rounded px-1 text-[10px] font-medium"
+                className="rounded px-1 text-[length:var(--meta-size)] font-medium"
                 style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
                 title={blocked.category ? `[${blocked.category}] ${blocked.reason}` : blocked.reason}
               >
@@ -1139,7 +1133,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
             )}
             {isWaiting && (
               <span
-                className="rounded px-1 text-[10px] font-medium"
+                className="rounded px-1 text-[length:var(--meta-size)] font-medium"
                 style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
               >
                 审批
@@ -1147,7 +1141,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
             )}
             {s.pending > 0 && (
               <span
-                className="tabular rounded px-1 text-[10px]"
+                className="tabular rounded px-1 text-[length:var(--meta-size)]"
                 style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
                 title={`${s.pending} 条待交付`}
               >
@@ -1156,19 +1150,15 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
             )}
             {s.unread_count > 0 && !isActive && (
               <span
-                className="tabular rounded-full px-1.5 text-[10px] font-medium"
+                className="tabular rounded-full px-1.5 text-[length:var(--meta-size)] font-medium"
                 style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
               >
                 {s.unread_count}
               </span>
             )}
-            {cost && (
+            {cost && !isActive && (
               <span
-                className={`session-cost tabular text-[10px] ${
-                  isActive
-                    ? "hidden"
-                    : "hidden group-hover:hidden [@media(hover:none)]:hidden sm:inline"
-                }`}
+                className="session-cost tabular hidden text-[length:var(--meta-size)] [@media(hover:none)]:hidden sm:inline"
                 style={{ color: "var(--text-muted)" }}
               >
                 {cost}
@@ -1194,7 +1184,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
         </div>
         {blocked && (
           <div
-            className="truncate pb-1 text-[10px]"
+            className="truncate pb-1 text-[length:var(--meta-size)]"
             style={{ paddingLeft: `${28 + depth * 14}px`, color: "var(--danger)" }}
             title={blocked.category ? `[${blocked.category}] ${blocked.reason}` : blocked.reason}
           >
@@ -1283,7 +1273,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                 <span className="font-medium" style={{ color: "var(--text-primary)" }}>
                   新建 / 添加工作区
                 </span>
-                <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                <span className="text-[length:var(--meta-size)]" style={{ color: "var(--text-muted)" }}>
                   不存在的目录将自动创建
                 </span>
               </div>
@@ -1450,7 +1440,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                     }}
                   >
                     <label
-                      className="mb-1 block text-[10px] font-medium"
+                      className="mb-1 block text-[length:var(--meta-size)] font-medium"
                       style={{ color: "var(--text-muted)" }}
                     >
                       目标工作区
@@ -1606,7 +1596,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                       <span>ACP 外部 Agent</span>
                       {(profilesData?.profiles?.length ?? 0) > 0 && (
                         <span
-                          className="tabular rounded px-1 text-[10px]"
+                          className="tabular rounded px-1 text-[length:var(--meta-size)]"
                           style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
                         >
                           {profilesData?.profiles?.length}
@@ -1680,6 +1670,9 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
             store.getState().openSearch("all", keyword);
             if (window.innerWidth < 768) setSidebarOpen(false);
           }}><History size={16} /></button>
+          <button type="button" aria-label="任务视图" aria-pressed={taskView}
+            title={taskView ? "切换到会话名称优先" : "任务视图 · 优先显示任务摘要"}
+            onClick={() => setTaskView(!taskView)}><ListTodo size={16} /></button>
           <button aria-label="多选会话" title="多选会话" aria-pressed={Boolean(selected)} disabled={busy} onClick={() => {
             clearHoverTimers();
             setHoverState(null);
@@ -1945,46 +1938,46 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
             const isPinned = pinnedSet.has(s.session_id);
             const isAcp = s.backend === "acp";
             const isWorktree = Boolean(s.workspace && s.project && s.workspace !== s.project);
-            const cost = formatCost(s.own_cost_usd);
+            const cost = formatCost(s.own_cost_usd, true);
             const archivedLabel = formatArchivedTime(s.archived_at);
             const statusPill = blocked ? (
               <span
-                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                className="shrink-0 rounded px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
                 style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
               >
                 阻塞
               </span>
             ) : isWaiting ? (
               <span
-                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                className="shrink-0 rounded px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
                 style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
               >
                 待审批
               </span>
             ) : isRunning ? (
               <span
-                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                className="shrink-0 rounded px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
                 style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
               >
                 运行中
               </span>
             ) : isArchived ? (
               <span
-                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                className="shrink-0 rounded px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
                 style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
               >
                 已归档
               </span>
             ) : s.failed ? (
               <span
-                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                className="shrink-0 rounded px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
                 style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
               >
                 失败
               </span>
             ) : (
               <span
-                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                className="shrink-0 rounded px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
                 style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
               >
                 空闲
@@ -2053,14 +2046,14 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                   >
                     {isAcp ? (
                       <span
-                        className="mono rounded px-1.5 py-0.5 text-[10px]"
+                        className="mono rounded px-1.5 py-0.5 text-[length:var(--meta-size)]"
                         style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
                       >
                         acp:{s.backend_profile || "acp"}
                       </span>
                     ) : live.model ? (
                       <span
-                        className="mono rounded px-1.5 py-0.5 text-[10px]"
+                        className="mono rounded px-1.5 py-0.5 text-[length:var(--meta-size)]"
                         style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
                       >
                         {live.model}
@@ -2068,7 +2061,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                     ) : null}
                     {isWorktree && (
                       <span
-                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px]"
+                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[length:var(--meta-size)]"
                         style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
                       >
                         <GitBranch size={10} />
@@ -2076,14 +2069,14 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                       </span>
                     )}
                     <span className="mono tabular">#{s.last_seq}</span>
-                    <span className="mono text-[10px]">{s.session_id.slice(0, 8)}</span>
+                    <span className="mono text-[length:var(--meta-size)]">{s.session_id.slice(0, 8)}</span>
                     {cost && <span className="mono tabular">{cost}</span>}
                     {s.children > 0 && (
                       <span className="tabular">{s.children} 子会话</span>
                     )}
                     {s.pending > 0 && (
                       <span
-                        className="tabular rounded px-1.5 py-0.5 text-[10px]"
+                        className="tabular rounded px-1.5 py-0.5 text-[length:var(--meta-size)]"
                         style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
                       >
                         Q{s.pending} 待交付
@@ -2091,14 +2084,14 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                     )}
                     {s.unread_count > 0 && (
                       <span
-                        className="tabular rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                        className="tabular rounded-full px-1.5 py-0.5 text-[length:var(--meta-size)] font-medium"
                         style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
                       >
                         {s.unread_count} 未读
                       </span>
                     )}
                     {archivedLabel && (
-                      <span className="tabular text-[10px]">归档于 {archivedLabel}</span>
+                      <span className="tabular text-[length:var(--meta-size)]">归档于 {archivedLabel}</span>
                     )}
                   </div>
 
@@ -2233,7 +2226,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                   <Copy size={12} style={{ color: "var(--accent)" }} />
                   <span className="flex-1">复制名称与 ID</span>
                   <kbd
-                    className="mono rounded border px-1 text-[10px]"
+                    className="mono rounded border px-1 text-[length:var(--meta-size)]"
                     style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
                   >
                     C

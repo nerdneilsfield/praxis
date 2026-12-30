@@ -37,6 +37,7 @@
   --density-pad-y: 0.5rem;
   --density-gap: 10px;
   --ui-root-size: 16px;
+  --meta-size: clamp(11px, .75rem, 14px);
   --prose-size: 15px;
 }
 
