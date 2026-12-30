@@ -1039,6 +1039,8 @@ export interface AppStore {
   stageNavExpanded: boolean;
   viewMode: ViewMode;
   activeModal: ActiveModal;
+  searchRequest: { target: "sidebar" | "all" | "session"; query: string } | null;
+  openSearch: (target: "sidebar" | "all" | "session", query?: string) => void;
   newAcpWorkspace: string | null;
   statusModalTab: StatusModalTab;
   detailLevel: DetailLevel;
@@ -1449,6 +1451,7 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
   stageNavExpanded: loadBoolPref("praxis-stage-nav-expanded", true),
   viewMode: "chat",
   activeModal: null,
+  searchRequest: null,
   newAcpWorkspace: null,
   statusModalTab: "daemon",
   detailLevel: 0,
@@ -1756,9 +1759,14 @@ export function createAppStore({ storage, uploads }: AppStoreOptions): StoreApi<
     })),
   toggleStudioFullscreen: (target) =>
     get().setViewMode(get().viewMode === target ? "chat" : target),
+  openSearch: (target, query = "") => {
+    if (target === "sidebar") get().setSidebarOpen(true);
+    set({ activeModal: target === "sidebar" ? null : "search", searchRequest: { target, query } });
+  },
   setActiveModal: (activeModal) =>
     set((s) => ({
       activeModal,
+      searchRequest: null,
       newAcpWorkspace: activeModal === "new-acp" ? s.newAcpWorkspace : null,
     })),
   openNewAcpModal: (workspace = null) =>

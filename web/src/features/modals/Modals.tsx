@@ -330,9 +330,11 @@ export const Modals: React.FC<{
   const pushToast = useAppStore((s) => s.pushToast);
 
   // Search modal state
-  const [searchQuery, setSearchQuery] = useState("");
+  const request = useAppStore(s => s.searchRequest);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const [searchQuery, setSearchQuery] = useState(request?.query ?? "");
   const [submittedSearchQuery, setSubmittedSearchQuery] = useState("");
-  const [searchScope, setSearchScope] = useState<"all" | "project" | "session" | "forum">("all");
+  const [searchScope, setSearchScope] = useState<"all" | "project" | "session" | "forum">(request?.target === "session" ? "session" : "all");
   const [searchSort, setSearchSort] = useState<SearchSort>("relevance");
   const [excludeBots, setExcludeBots] = useState(false);
   const [searchKinds, setSearchKinds] = useState<string[]>([]);
@@ -344,6 +346,7 @@ export const Modals: React.FC<{
   const [searchNextBefore, setSearchNextBefore] = useState<number | null>(null);
   const [searching, setSearching] = useState(false);
   const searchReqIdRef = useRef(0);
+  useEffect(() => () => { searchReqIdRef.current += 1; }, []);
 
   // Outline filter
   const [outlineFilter, setOutlineFilter] = useState("");
@@ -548,6 +551,143 @@ export const Modals: React.FC<{
     acpWorkspaces,
   ]);
 
+  const resetSearchResults = () => {
+    searchReqIdRef.current += 1;
+    setSearching(false);
+    setSubmittedSearchQuery("");
+    setSearchHits([]);
+    setReference(undefined);
+    setMemoryHits([]);
+    setForumHits([]);
+    setForumTotal(0);
+    setSearchNextBefore(null);
+  };
+  const unavailable = (scope: typeof searchScope) =>
+    (scope === "session" && !activeSessionId) || (scope === "project" && !effectiveWorkspace);
+
+  const runSearch = async (
+    append = false,
+    overrideScope?: "all" | "project" | "session" | "forum",
+  ) => {
+    const q = append ? submittedSearchQuery.trim() : searchQuery.trim();
+    const scopeMode = overrideScope ?? searchScope;
+    if (!q && (scopeMode === "forum" || (!searchKinds.length && scopeMode === "all"))) return;
+    if (unavailable(scopeMode)) return;
+    if (!append) resetSearchResults();
+    const reqId = ++searchReqIdRef.current;
+
+    setSearching(true);
+    try {
+      const [ref] = messageReferences(q);
+      if (ref?.id === q) {
+        const message = await readMessage(conn, ref);
+        if (reqId !== searchReqIdRef.current) return;
+        setReference(message);
+        return;
+      }
+      if (scopeMode === "forum") {
+        const offset = append ? forumHits.length : 0;
+        const forumRes = await rpc.call("forum/list", {
+          search: q,
+          status: "all",
+          offset,
+          limit: 40,
+        });
+        if (reqId !== searchReqIdRef.current) return;
+        if (!append) setSubmittedSearchQuery(q);
+        setForumTotal(forumRes.total);
+        setForumHits((prev) => {
+          if (!append) return forumRes.posts;
+          const seen = new Set(prev.map((p) => p.id));
+          const merged = [...prev];
+          for (const post of forumRes.posts) {
+            if (!seen.has(post.id)) {
+              seen.add(post.id);
+              merged.push(post);
+            }
+          }
+          return merged;
+        });
+        setSearchHits([]);
+        setSearchNextBefore(null);
+        return;
+      }
+
+      const scope =
+        scopeMode === "session" && activeSessionId
+          ? { session_id: activeSessionId }
+          : scopeMode === "project" && effectiveWorkspace
+            ? { project: effectiveWorkspace, include_bots: excludeBots ? false : undefined }
+            : undefined;
+
+      const sessionPromise = rpc.call("session/search", {
+        query: q,
+        scope,
+        sort: searchSort,
+        kinds: searchKinds.length > 0 ? searchKinds : undefined,
+        before: append ? (searchNextBefore ?? undefined) : undefined,
+        limit: 30,
+      });
+
+      if (!append && q && !searchKinds.length && (scopeMode === "all" || scopeMode === "project")) {
+        const topic = q.replace(/^contains:([^ ]+)$/, "$1");
+        const forumPromise = rpc.call("forum/list", {
+          search: topic,
+          workspace:
+            scopeMode === "project"
+              ? (activeSessionProject || effectiveWorkspace)
+              : undefined,
+          status: "all",
+          limit: 10,
+        });
+        const memoryPromise = rpc.call("memory/search", { query: topic, workspace: effectiveWorkspace, limit: 5 });
+        const [res, forumRes, memoryRes] = await Promise.allSettled([sessionPromise, forumPromise, memoryPromise]);
+        if (reqId !== searchReqIdRef.current) return;
+        for (const result of [res, forumRes, memoryRes]) {
+          if (result.status === "rejected") pushToast("error", String(result.reason));
+        }
+        if (memoryRes.status === "fulfilled") setMemoryHits(memoryRes.value.hits.map(hit => hit.memory));
+        setSubmittedSearchQuery(q);
+        if (res.status === "fulfilled") {
+          setSearchHits(res.value.items);
+          setSearchNextBefore(res.value.next_before ?? null);
+        }
+        if (forumRes.status === "fulfilled") {
+          setForumHits(forumRes.value.posts);
+          setForumTotal(forumRes.value.total);
+        }
+      } else {
+        const res = await sessionPromise;
+        if (reqId !== searchReqIdRef.current) return;
+        if (!append) setSubmittedSearchQuery(q);
+        setSearchHits((prev) => (append ? [...prev, ...res.items] : res.items));
+        setSearchNextBefore(res.next_before ?? null);
+        if (!append) {
+          setForumHits([]);
+          setForumTotal(0);
+        }
+      }
+    } catch (err) {
+      if (reqId !== searchReqIdRef.current) return;
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      if (reqId === searchReqIdRef.current) {
+        setSearching(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (activeModal !== "search" || !request) return;
+    searchInput.current?.focus();
+    if (!request.query) searchInput.current?.select();
+    const frame = requestAnimationFrame(() => {
+      conn.store.setState({ searchRequest: null });
+      if (request.query) void runSearch();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeModal, conn, request]);
+
   if (!activeModal) return null;
   const close = () => {
     searchReqIdRef.current += 1;
@@ -610,6 +750,15 @@ export const Modals: React.FC<{
             >
               <Command size={15} className="shrink-0" style={{ color: "var(--signal)" }} />
               <Cmdk.Input
+                onKeyDown={e => {
+                  const text = e.currentTarget.value.trim();
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && /^\/(sessions|resume|find|search|name)(?:\s+.+)?$/i.test(text) && text !== "/name") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    close();
+                    onRunSlashCommand(text);
+                  }
+                }}
                 autoFocus
                 placeholder="输入命令、会话名、和色主题或详细层次..."
                 className="min-w-0 flex-1 border-0 bg-transparent text-base outline-none sm:text-sm"
@@ -1200,132 +1349,6 @@ export const Modals: React.FC<{
       return parts[parts.length - 1] || ws;
     };
 
-    const resetSearchResults = () => {
-      searchReqIdRef.current += 1;
-      setSearching(false);
-      setSubmittedSearchQuery("");
-      setSearchHits([]);
-      setReference(undefined);
-      setMemoryHits([]);
-      setForumHits([]);
-      setForumTotal(0);
-      setSearchNextBefore(null);
-    };
-    const unavailable = (scope: typeof searchScope) =>
-      (scope === "session" && !activeSessionId) || (scope === "project" && !effectiveWorkspace);
-
-    const runSearch = async (
-      append = false,
-      overrideScope?: "all" | "project" | "session" | "forum",
-    ) => {
-      const q = append ? submittedSearchQuery.trim() : searchQuery.trim();
-      const scopeMode = overrideScope ?? searchScope;
-      if (!q && (scopeMode === "forum" || (!searchKinds.length && scopeMode === "all"))) return;
-      if (unavailable(scopeMode)) return;
-      if (!append) resetSearchResults();
-      const reqId = ++searchReqIdRef.current;
-
-      setSearching(true);
-      try {
-        const [ref] = messageReferences(q);
-        if (ref?.id === q) {
-          const message = await readMessage(conn, ref);
-          if (reqId !== searchReqIdRef.current) return;
-          setReference(message);
-          return;
-        }
-        if (scopeMode === "forum") {
-          const offset = append ? forumHits.length : 0;
-          const forumRes = await rpc.call("forum/list", {
-            search: q,
-            status: "all",
-            offset,
-            limit: 40,
-          });
-          if (reqId !== searchReqIdRef.current) return;
-          if (!append) setSubmittedSearchQuery(q);
-          setForumTotal(forumRes.total);
-          setForumHits((prev) => {
-            if (!append) return forumRes.posts;
-            const seen = new Set(prev.map((p) => p.id));
-            const merged = [...prev];
-            for (const post of forumRes.posts) {
-              if (!seen.has(post.id)) {
-                seen.add(post.id);
-                merged.push(post);
-              }
-            }
-            return merged;
-          });
-          setSearchHits([]);
-          setSearchNextBefore(null);
-          return;
-        }
-
-        const scope =
-          scopeMode === "session" && activeSessionId
-            ? { session_id: activeSessionId }
-            : scopeMode === "project" && effectiveWorkspace
-              ? { project: effectiveWorkspace, include_bots: excludeBots ? false : undefined }
-              : undefined;
-
-        const sessionPromise = rpc.call("session/search", {
-          query: q,
-          scope,
-          sort: searchSort,
-          kinds: searchKinds.length > 0 ? searchKinds : undefined,
-          before: append ? (searchNextBefore ?? undefined) : undefined,
-          limit: 30,
-        });
-
-        if (!append && q && !searchKinds.length && (scopeMode === "all" || scopeMode === "project")) {
-          const topic = q.replace(/^contains:([^ ]+)$/, "$1");
-          const forumPromise = rpc.call("forum/list", {
-            search: topic,
-            workspace:
-              scopeMode === "project"
-                ? (activeSessionProject || effectiveWorkspace)
-                : undefined,
-            status: "all",
-            limit: 10,
-          });
-          const memoryPromise = rpc.call("memory/search", { query: topic, workspace: effectiveWorkspace, limit: 5 });
-          const [res, forumRes, memoryRes] = await Promise.allSettled([sessionPromise, forumPromise, memoryPromise]);
-          if (reqId !== searchReqIdRef.current) return;
-          for (const result of [res, forumRes, memoryRes]) {
-            if (result.status === "rejected") pushToast("error", String(result.reason));
-          }
-          if (memoryRes.status === "fulfilled") setMemoryHits(memoryRes.value.hits.map(hit => hit.memory));
-          setSubmittedSearchQuery(q);
-          if (res.status === "fulfilled") {
-            setSearchHits(res.value.items);
-            setSearchNextBefore(res.value.next_before ?? null);
-          }
-          if (forumRes.status === "fulfilled") {
-            setForumHits(forumRes.value.posts);
-            setForumTotal(forumRes.value.total);
-          }
-        } else {
-          const res = await sessionPromise;
-          if (reqId !== searchReqIdRef.current) return;
-          if (!append) setSubmittedSearchQuery(q);
-          setSearchHits((prev) => (append ? [...prev, ...res.items] : res.items));
-          setSearchNextBefore(res.next_before ?? null);
-          if (!append) {
-            setForumHits([]);
-            setForumTotal(0);
-          }
-        }
-      } catch (err) {
-        if (reqId !== searchReqIdRef.current) return;
-        pushToast("error", err instanceof Error ? err.message : String(err));
-      } finally {
-        if (reqId === searchReqIdRef.current) {
-          setSearching(false);
-        }
-      }
-    };
-
     const visibleForumHits = searchScope === "session" ? [] : forumHits;
     const visibleSessionHits = searchScope === "forum" ? [] : searchHits;
 
@@ -1341,13 +1364,21 @@ export const Modals: React.FC<{
               />
               <input
                 autoFocus
+                ref={searchInput}
                 value={searchQuery}
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
                   resetSearchResults();
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) void runSearch(false);
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Escape" && searchQuery) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSearchQuery("");
+                    resetSearchResults();
+                  }
+                  if (e.key === "Enter") void runSearch(false);
                 }}
                 placeholder={searchScope === "all" ? "关键词或全局消息 ID" : '关键词、"短语"、-排除词、contains:子串、since:7d'}
                 className="w-full rounded-md border py-1.5 pl-8 pr-3 text-sm"

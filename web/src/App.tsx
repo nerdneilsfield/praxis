@@ -213,6 +213,7 @@ const GLOBAL_PALETTE_COMMANDS = new Set([
   "/settings",
   "/agent",
   "/search",
+  "/find",
   "/theme",
   "/advisor",
   "/committee",
@@ -1140,7 +1141,7 @@ export const App: React.FC = () => {
         setActiveModal("palette");
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
-        setActiveModal("search");
+        conn.store.getState().openSearch("all");
       } else if (toggleSidebar) {
         e.preventDefault();
         const st = conn.store.getState();
@@ -1230,7 +1231,11 @@ export const App: React.FC = () => {
       } else if (e.key === "Escape" && conn.store.getState().activeModal) {
         e.preventDefault();
         e.stopPropagation();
+        const modal = conn.store.getState().activeModal;
         setActiveModal(null);
+        if (modal === "search" || modal === "palette") {
+          document.querySelector<HTMLTextAreaElement>(".phone-input textarea")?.focus();
+        }
       } else if (e.key === "Escape" && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
         const { panelOverlay } = conn.store.getState();
         if (!panelOverlay) return;
@@ -4086,7 +4091,7 @@ export const App: React.FC = () => {
       {/* Modals (mounted on demand) */}
       {activeModal !== null && (
         <Suspense fallback={null}>
-          <Modals
+          <Modals key={activeModal}
             onJumpToSeq={(sid, seq) => void conn.sync.jumpToSeq(sid, seq)}
             onRunSlashCommand={runSlashFromPalette}
           />

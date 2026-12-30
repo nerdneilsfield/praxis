@@ -30,7 +30,7 @@ import {
 } from "lucide-react";
 import { chatMarkdown, downloadMarkdown, readChatMessages } from "../chat/chatMarkdown";
 import { WorkspaceTrustDefault } from "../overview/Permissions";
-import { rpc, useConnection } from "../../rpc/connection";
+import { renameSession, rpc, useConnection } from "../../rpc/connection";
 import type { SessionSummary } from "../../rpc/types.generated";
 import {
   loadStringArray,
@@ -165,7 +165,16 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
   const [selected, setSelected] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [filter, setFilter] = useState("");
-  const { storage, sync } = useConnection();
+  const { storage, sync, store } = useConnection();
+  const searchInput = useRef<HTMLInputElement>(null);
+  const request = useAppStore(s => s.searchRequest);
+  useEffect(() => {
+    if (request?.target !== "sidebar") return;
+    setFilter(request.query);
+    setHiddenMatches([]);
+    searchInput.current?.focus();
+    store.setState({ searchRequest: null });
+  }, [request, store]);
   const collapsedKey = `${storageKey}:collapsed`;
   const [collapsed, setCollapsed] = useState(() => loadStringArray(storage, collapsedKey));
   const [hiddenMatches, setHiddenMatches] = useState<string[]>([]);
@@ -831,8 +840,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
     setRenamingId(null);
     if (!trimmed) return;
     try {
-      await rpc.call("session/name", { session_id: sessionId, name: trimmed });
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      await renameSession(sessionId, trimmed);
     } catch (err) {
       pushToast("error", `重命名失败: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1654,19 +1662,22 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
       <div className="library-filters">
         <div className="library-search">
           <Search size={15} />
-          <input type="text" role="searchbox" value={filter}
+          <input ref={searchInput} type="text" role="searchbox" value={filter}
             onChange={e => { setFilter(e.target.value); setHiddenMatches([]); }}
             onKeyDown={e => {
-              if (e.key === "Escape" && !e.nativeEvent.isComposing && filter) {
-                e.preventDefault();
-                e.stopPropagation();
-                setFilter("");
+              if (e.key !== "Escape" || e.nativeEvent.isComposing) return;
+              e.preventDefault();
+              e.stopPropagation();
+              if (filter) setFilter("");
+              else {
+                if (window.innerWidth < 768) setSidebarOpen(false);
+                document.querySelector<HTMLTextAreaElement>(".phone-input textarea")?.focus();
               }
             }} placeholder="搜索会话或消息" aria-label="搜索会话或消息" />
-          {filter && <button aria-label="清除搜索" onClick={() => setFilter("")}><X size={15} /></button>}
+          {filter && <button aria-label="清除搜索" onClick={() => { setFilter(""); searchInput.current?.focus(); }}><X size={15} /></button>}
           <button title="搜历史 (⌘ / Ctrl Shift F)" aria-label="搜历史" onClick={() => {
             leaveSidebarBot();
-            setActiveModal("search");
+            store.getState().openSearch("all", keyword);
             if (window.innerWidth < 768) setSidebarOpen(false);
           }}><History size={16} /></button>
           <button aria-label="多选会话" title="多选会话" aria-pressed={Boolean(selected)} disabled={busy} onClick={() => {

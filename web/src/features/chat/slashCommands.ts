@@ -1,6 +1,6 @@
 import { historyOf, topicOf } from "./discussion";
 import { permissionsPresetControl } from "../../utils/permissions";
-import { applySessionPermissions, rpc, setWorkspaceTrust } from "../../rpc/connection";
+import { applySessionPermissions, renameSession, rpc, setWorkspaceTrust } from "../../rpc/connection";
 import { newClientMsgId } from "../../rpc/client";
 import type { ControlOp, ImageInput } from "../../rpc/types.generated";
 import { activeChatTab, JAPANESE_PALETTES, useAppStore, type JapanesePaletteId } from "../../stores/app";
@@ -18,14 +18,14 @@ export interface SlashCommandDef {
 export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "/new", usage: "/new [工作区]", desc: "创建新原生会话", group: "session" },
   { name: "/close", usage: "/close", desc: "关闭当前会话标签页", group: "session" },
-  { name: "/sessions", usage: "/sessions", desc: "展开左侧会话列表", group: "nav" },
+  { name: "/sessions", usage: "/sessions [关键词]", desc: "搜索侧栏会话或消息，也可用 /resume", group: "nav" },
   { name: "/help", usage: "/help", desc: "打开快捷键与命令帮助", group: "nav" },
   { name: "/palette", usage: "/palette", desc: "打开命令面板 (Cmd+K)", group: "nav" },
   { name: "/board", usage: "/board", desc: "打开多会话对比看板 (Ctrl+G)", group: "nav" },
   { name: "/forum", usage: "/forum", desc: "打开全局 Agent 论坛", group: "nav" },
   { name: "/terminal", usage: "/terminal [工作区]", desc: "新建独立终端标签页", group: "nav" },
-  { name: "/search", usage: "/search <关键词>", desc: "全文搜索会话历史 (FTS5)", group: "nav" },
-  { name: "/find", usage: "/find <关键词>", desc: "在当前会话历史中搜索", group: "nav" },
+  { name: "/search", usage: "/search [关键词]", desc: "全文搜索会话历史 (FTS5)", group: "nav" },
+  { name: "/find", usage: "/find [关键词]", desc: "在当前会话历史中搜索", group: "nav" },
   { name: "/jump", usage: "/jump <seq>", desc: "跳转到指定事件序号", needsArg: true, group: "nav" },
   { name: "/outline", usage: "/outline", desc: "查看本会话回复大纲与分叉", group: "nav" },
   { name: "/rewind", usage: "/rewind", desc: "回溯到某回合前重新编辑提问", group: "session" },
@@ -266,7 +266,7 @@ export async function executeSlashOrBang(
       return true;
     case "/sessions":
     case "/resume":
-      store.setSidebarOpen(true);
+      store.openSearch("sidebar", arg);
       return true;
     case "/help":
       store.setActiveModal("help");
@@ -301,7 +301,7 @@ export async function executeSlashOrBang(
     }
     case "/search":
     case "/find":
-      store.setActiveModal("search");
+      store.openSearch(cmd === "/find" && ctx.sessionId ? "session" : "all", arg);
       return true;
     case "/jump": {
       const seq = Number(arg.replace(/^#/, ""));
@@ -873,9 +873,8 @@ export async function executeSlashOrBang(
     }
     case "/name":
       if (!arg) return true;
-      await rpc.call("session/name", { session_id: ctx.sessionId, name: arg });
+      await renameSession(ctx.sessionId, arg);
       store.pushToast("ok", `会话已命名为 ${arg}`);
-      ctx.onRefreshSession();
       return true;
     case "/archive":
       await rpc.call("session/archive", { session_id: ctx.sessionId, archived: true });

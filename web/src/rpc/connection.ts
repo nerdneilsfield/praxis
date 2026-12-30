@@ -397,6 +397,18 @@ export const rpc = {
   },
 };
 
+export async function renameSession(sessionId: string, name: string) {
+  const client = active().queryClient;
+  const result = await rpc.call("session/name", { session_id: sessionId, name });
+  await client.cancelQueries({ queryKey: ["sessions"] });
+  client.setQueriesData<RpcMethodMap["sessions/list"]["result"]>({ queryKey: ["sessions"] }, list => list && ({
+    ...list, sessions: list.sessions.map(s => s.session_id === sessionId
+      ? { ...s, name: result.name, manual_name: true } : s),
+  }));
+  void client.invalidateQueries({ queryKey: ["sessions"] });
+  void client.invalidateQueries({ queryKey: ["session-show", sessionId] });
+}
+
 export async function applySessionPermissions(params: RpcMethodMap["control/apply"]["params"]) {
   const client = active().queryClient;
   try {

@@ -21,7 +21,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { rpc } from "../rpc/connection";
+import { renameSession, rpc } from "../rpc/connection";
 import type { SessionSummary, TerminalInfo } from "../rpc/types.generated";
 import { copyText } from "../utils/clipboard";
 import {
@@ -492,8 +492,7 @@ export const TabBar: React.FC<TabBarProps> = ({
     }
     setRenameBusy(true);
     try {
-      await rpc.call("session/name", { session_id: renameState.sessionId, name: trimmed });
-      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      await renameSession(renameState.sessionId, trimmed);
       setRenameState(null);
       pushToast("ok", "已重命名标签");
     } catch (err) {
@@ -501,7 +500,7 @@ export const TabBar: React.FC<TabBarProps> = ({
     } finally {
       setRenameBusy(false);
     }
-  }, [pushToast, queryClient, renameBusy, renameState]);
+  }, [pushToast, renameBusy, renameState]);
 
   const closeGroup = (tabs: TabItem[], keep?: TabKey) => {
     const { closedTerminalIds } = closeUnpinned(tabs.map(t => t.key), keep);
