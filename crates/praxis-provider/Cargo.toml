@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+base64 = "0.23"
 backon = { version = "1.7", default-features = false, features = ["std"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util = "0.3.34"
@@ -16,7 +17,7 @@ praxis-schedule = { path = "../praxis-schedule" }
 praxis-context = { path = "../praxis-context" }
 praxis-execution = { path = "../praxis-execution" }
 praxis-protocol = { path = "../praxis-protocol" }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream", "multipart"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "fs", "process", "signal"] }
 tracing = "0.1"

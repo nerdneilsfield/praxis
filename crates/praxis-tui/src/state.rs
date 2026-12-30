@@ -1917,6 +1917,13 @@ impl Tab {
                 self.fast = payload["fast"].as_bool();
                 self.fast_override = payload["fast_override"].as_bool();
             }
+            "artifact_added" if payload["generated_image"] == true => {
+                if let Some(id) = payload["id"].as_str() {
+                    self.notice(format!(
+                        "已生成图片 · /artifacts {id} 预览，/artifacts {id} <路径> 保存"
+                    ));
+                }
+            }
             "tool_images" => {
                 if let Ok(images) = serde_json::from_value(payload["images"].clone()) {
                     self.push(Cell::Pictures(images));

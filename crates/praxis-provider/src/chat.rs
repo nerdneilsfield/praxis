@@ -1804,6 +1804,9 @@ impl FrameState {
         {
             // genai 0.7 discards GeminiPartData::Binary in its streaming adapter.
             for part in parts {
+                if part["thought"] == true {
+                    continue;
+                }
                 let inline = &part["inlineData"];
                 if let (Some(mime), Some(data)) =
                     (inline["mimeType"].as_str(), inline["data"].as_str())
@@ -1818,9 +1821,7 @@ impl FrameState {
     }
 
     fn record_message(&mut self, index: u64, item: &Value) {
-        if item["type"] == "image_generation_call"
-            && let Some(data) = item["result"].as_str()
-        {
+        if let Some(data) = crate::images::response_image(item) {
             let format = item["output_format"].as_str().unwrap_or("png");
             let binary = Binary::from_base64(format!("image/{format}"), data, None);
             // output_item.done and response.completed can carry the same image.
@@ -2878,6 +2879,8 @@ mod tests {
         state.scan_messages(&json!({"candidates":[{"content":{"parts":[{
             "inlineData":{"mimeType":"audio/L16;rate=24000","data":"AQI="}
         }]}}]}));
+        state.scan_messages(&json!({"candidates":[{"content":{"parts":[{"thought":true,"inlineData":{"mimeType":"image/png","data":"AA=="}}]}}]}));
+        assert_eq!(state.media.len(), 1);
         assert_eq!(
             state.media[&0]["content"][0]["audio_url"],
             "data:audio/L16;rate=24000;base64,AQI="

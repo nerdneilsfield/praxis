@@ -4803,6 +4803,7 @@ name = "praxis-provider"
 version = "0.8.4"
 dependencies = [
  "backon",
+ "base64 0.23.1",
  "chrono",
  "futures-util",
  "genai",
@@ -5564,6 +5565,7 @@ dependencies = [
  "js-sys",
  "log",
  "mime",
+ "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",

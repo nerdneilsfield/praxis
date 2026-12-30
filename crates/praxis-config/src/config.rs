@@ -1533,6 +1533,7 @@ pub struct ModelSpec {
 #[cfg(feature = "local")]
 #[derive(Clone, Default)]
 pub struct ModelCatalog {
+    pub images: ImageModels,
     config_path: Option<PathBuf>,
     models: BTreeMap<String, ModelSpec>,
     providers: BTreeMap<String, CatalogProvider>,
@@ -1547,6 +1548,7 @@ pub struct ModelCatalog {
 #[cfg(feature = "local")]
 #[derive(Clone, Default)]
 struct CatalogProvider {
+    api_key_env: Option<String>,
     name: Option<String>,
     base_url: Option<String>,
     default_model: Option<String>,
@@ -2176,9 +2178,31 @@ struct Model {
 }
 
 #[cfg(feature = "local")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImageApi {
+    OpenaiImages,
+    OpenaiResponses,
+    XaiImages,
+    GoogleGenerativeAi,
+    GoogleInteractions,
+}
+
+#[cfg(feature = "local")]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ImageModels {
+    pub default: Option<String>,
+    pub models: BTreeMap<String, ImageApi>,
+    pub magpie: Vec<String>,
+}
+
+#[cfg(feature = "local")]
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct ModelsFile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    images: Option<ImageModels>,
     #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
     _schema: Option<String>,
     providers: BTreeMap<String, ProviderEntry>,
@@ -3554,6 +3578,7 @@ impl ModelCatalog {
             all.extend(spec.env_references.iter().cloned());
         }
         for provider in self.providers.values() {
+            all.extend(provider.api_key_env.iter().cloned());
             for value in provider.api_key.iter().chain(provider.headers.values()) {
                 collect_env_references(value, &mut all);
             }
@@ -3705,6 +3730,11 @@ impl ModelCatalog {
     fn merge_file(&mut self, path: &Path, file: ModelsFile, mode: MergeMode) -> Result<usize> {
         let mut seen = BTreeSet::new();
         let mut model_count = 0;
+        if mode == MergeMode::User
+            && let Some(images) = file.images
+        {
+            self.images = images;
+        }
         for (provider_id, provider) in file.providers {
             model_count += self.merge_provider(path, provider_id, provider, mode, &mut seen)?;
         }
@@ -3943,6 +3973,7 @@ impl ModelCatalog {
         self.providers.insert(
             provider_id,
             CatalogProvider {
+                api_key_env: provider_api_key_env.or(existing.api_key_env),
                 name: provider_name
                     .or(existing.name)
                     .or_else(|| local_preset.map(|preset| preset.name.to_owned())),
@@ -4041,6 +4072,34 @@ impl ModelCatalog {
             .models
             .get(&model.key)
             .ok_or_else(|| format!("unknown model {:?}", model.key))?;
+        self.provider_runtime(model, provider_id, Some(spec), auth_snapshot)
+    }
+
+    pub fn image_runtime(&self, provider_id: &str, id: &str) -> Result<RuntimeModel> {
+        let provider = self
+            .providers
+            .get(provider_id)
+            .ok_or("unknown image provider in models.json")?;
+        if auth::oauth_provider(provider_id).is_some() {
+            return Err("image generation requires an API key provider".into());
+        }
+        let model = SessionModel {
+            key: format!("{provider_id}/{id}"),
+            id: id.to_owned(),
+            base_url: provider.base_url.clone(),
+            api_key_env: provider.api_key_env.clone().unwrap_or_default(),
+            ..Default::default()
+        };
+        self.provider_runtime(&model, provider_id, None, None)
+    }
+
+    fn provider_runtime(
+        &self,
+        model: &SessionModel,
+        provider_id: &str,
+        spec: Option<&ModelSpec>,
+        auth_snapshot: Option<&auth::AuthSnapshot>,
+    ) -> Result<RuntimeModel> {
         let provider = &self.providers[provider_id];
         let mut auth = auth::oauth_provider(provider_id)
             .map(|_| {
@@ -4126,15 +4185,15 @@ impl ModelCatalog {
             .collect::<Result<BTreeMap<_, _>>>()?;
         Ok(RuntimeModel {
             key: model.key.clone(),
-            id: spec.id.clone(),
-            api: spec.api,
+            id: spec.map_or(&model.id, |s| &s.id).clone(),
+            api: spec.map_or(model.api, |s| s.api),
             fast: self.effective_fast(model),
             base_url: model.base_url.clone(),
             api_key,
-            max_tokens: spec.reserve_output_tokens,
+            max_tokens: spec.map_or(0, |s| s.reserve_output_tokens),
             headers,
             auth,
-            pricing: Some(spec.pricing),
+            pricing: spec.map(|s| s.pricing),
         })
     }
 

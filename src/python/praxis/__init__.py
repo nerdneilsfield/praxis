@@ -2216,6 +2216,20 @@ class memory:
         return bool(res.get("deleted")) if isinstance(res, dict) else bool(res)
 
 
+class images:
+    """独立的图片输出模型。查看图片用 show_image，数据图表用内联展示。"""
+
+    @staticmethod
+    async def models():
+        """列出配置的生图模型，并按需查询已指定的 Magpie 图片目录。"""
+        return await _call("images.models")
+
+    @staticmethod
+    async def generate(prompt, *, model=None, reference=None):
+        """仅按用户明确要求生成一张图并返回 Artifact。reference 为本轮用户附件序号，从 1 起。"""
+        return _take(Artifact, await _call("images.generate", prompt=prompt, model=model, reference=reference))
+
+
 class artifacts:
     """会话产物的不可变归档、列表和按引用读取。"""
 

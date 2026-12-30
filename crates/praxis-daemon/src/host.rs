@@ -249,6 +249,31 @@ pub(crate) fn capabilities(
         entry("agent.reuse", "help(praxis.reuse)", daemon),
         entry("models", "await praxis.models()", None),
         entry(
+            "show_image",
+            "await praxis.show_image(source) — display an existing picture",
+            bridge
+        ),
+        entry(
+            "artifacts.add",
+            "await praxis.artifacts.add(source) — archive a file or bytes",
+            bridge
+        ),
+        entry(
+            "artifacts.list",
+            "await praxis.artifacts.list() — list session attachments",
+            bridge
+        ),
+        entry(
+            "artifacts.get",
+            "await praxis.artifacts.get(ref) — retrieve an attachment by ID",
+            bridge
+        ),
+        entry(
+            "publish",
+            "await praxis.publish(title, files=files) — publish session attachments",
+            bridge
+        ),
+        entry(
             "history.search",
             "await praxis.history.search(query, since='7d', kinds=['answer']) — SearchPage.items, next_before. Filter by title, question, answer, report, error, tool or output",
             None
@@ -985,6 +1010,14 @@ pub enum Request {
         #[serde(default)]
         line: Option<usize>,
     },
+    #[serde(rename = "images.generate")]
+    ImagesGenerate {
+        prompt: String,
+        model: Option<String>,
+        reference: Option<usize>,
+    },
+    #[serde(rename = "images.models")]
+    ImagesModels,
     #[serde(rename = "image.show")]
     ImageShow {
         image: crate::rpc::types::ImageInput,
@@ -1241,6 +1274,16 @@ pub enum Request {
 pub enum Action {
     /// Inspect available runtime APIs, permissions and reasons for unavailable operations
     Capabilities,
+    /// Generate one image, optionally editing an attachment from this turn (one-based).
+    ImageGenerate {
+        prompt: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        reference: Option<usize>,
+    },
+    /// List configured image routes and discover Magpie image models.
+    ImageModels,
     /// Read the output of an earlier program by its outputId
     #[command(subcommand)]
     Output(Output),
@@ -1927,6 +1970,16 @@ pub(crate) fn mcp_failure(error: Box<dyn error::Error>) -> Box<dyn error::Error>
 fn to_request(action: Action) -> Result<Request> {
     Ok(match action {
         Action::Capabilities => Request::Capabilities,
+        Action::ImageGenerate {
+            prompt,
+            model,
+            reference,
+        } => Request::ImagesGenerate {
+            prompt,
+            model,
+            reference,
+        },
+        Action::ImageModels => Request::ImagesModels,
         Action::Output(Output::Lines {
             id,
             offset,

@@ -1281,6 +1281,8 @@ pub fn read_page(
                     OR (?3 IS NULL AND ?6 AND kind IN ('turn_started','execution_started','workspace_changed'))
                     OR (?3 IS NULL AND ?6 AND kind='model_usage' AND payload->>'purpose'='turn'
                         AND payload->>'first_token_ms' IS NOT NULL)
+                    OR ((?6 OR ?3 IS NOT NULL) AND kind='artifact_added' AND payload->>'generated_image'=1)
+                    OR (?3 IS NULL AND ?6 AND kind='model_output' AND instr(payload, '\"artifact_id\"') > 0)
                     OR (?3 IS NULL AND ?6 AND kind IN ('model_output','todo_updated','acp_compaction')
                         AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND backend='acp'))
                     OR (?3 IS NOT NULL AND kind='model_output'))

@@ -1,4 +1,6 @@
 mod host_rpc;
+mod image_generation;
+pub(crate) use image_generation::image_capabilities;
 
 use crate::{
     ControlOp, Result, TurnOp,
@@ -250,6 +252,7 @@ impl Kernels {
         catalog: &ModelCatalog,
         confirm: Option<&Confirm>,
         web_url: Option<&str>,
+        trusted: bool,
     ) -> Result<Value> {
         let options = &config.execution;
         let env_references = &config.env_references()[..];
@@ -1105,17 +1108,17 @@ impl Kernels {
                                             mcp,
                                             Some((&cancellation, deadline)),
                                         );
+                                        let mut capabilities = host::capabilities(
+                                            if hosted { host::Access::Daemon } else { host::Access::Foreground },
+                                            &config.sandbox, &servers, &web_caps,
+                                        );
+                                        image_capabilities(&mut capabilities, catalog, config, trusted && image_generation::local_turn(history)?);
                                         json!({
                                             "workspace": history.workspace,
                                             "permissions": config.sandbox.permissions(),
                                             "model": config.model.name,
                                             "context_window": config.model.context_window,
-                                            "capabilities": host::capabilities(
-                                                if hosted { host::Access::Daemon } else { host::Access::Foreground },
-                                                &config.sandbox,
-                                                &servers,
-                                                &web_caps,
-                                            ),
+                                            "capabilities": capabilities,
                                         })
                                     }
                                     Request::SkillsList => skills.list(),
@@ -1409,6 +1412,9 @@ impl Kernels {
                                         });
                                         history.event("ui_open_file", &payload)?;
                                         payload
+                                    }
+                                    Request::ImagesGenerate { .. } | Request::ImagesModels => {
+                                        image_generation::run(history, config, trusted, catalog, &cancellation, req)?
                                     }
                                     Request::ImageShow { image } => {
                                         let stored=crate::images::store(&history.state,&image)?;
@@ -3933,12 +3939,26 @@ pub(crate) fn store_artifact_bytes(
             format!("artifacts file exceeds {MAX_ARTIFACT_BYTES} bytes limit"),
         ));
     }
-    let mime = infer_artifact_mime(raw_name, &bytes, explicit_mime);
+    store_artifact(history, &bytes, raw_name, explicit_mime, false)
+}
+
+fn store_artifact(
+    history: &mut History,
+    bytes: &[u8],
+    raw_name: Option<&str>,
+    explicit_mime: Option<&str>,
+    generated: bool,
+) -> Result<crate::rpc::types::ArtifactInfo> {
+    let mime = infer_artifact_mime(raw_name, bytes, explicit_mime);
     let ext = artifact_extension(&mime, raw_name);
     let name = sanitize_artifact_name(raw_name, ext);
-    let row = history.archive_artifact(ext, &name, &mime, &bytes)?;
+    let row = history.archive_artifact(ext, &name, &mime, bytes)?;
     let info = artifact_info_from_row(row);
-    history.event("artifact_added", &serde_json::to_value(&info)?)?;
+    let mut payload = serde_json::to_value(&info)?;
+    if generated {
+        payload["generated_image"] = true.into();
+    }
+    history.event("artifact_added", &payload)?;
     Ok(info)
 }
 

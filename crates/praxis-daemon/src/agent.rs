@@ -1418,6 +1418,15 @@ impl Session {
         let web_caps = crate::host::web_capabilities(&effective.web, &self.mcp, None);
         let (backend, backend_profile, _) =
             crate::history::session_backend(&self.history.state, self.id())?;
+        let local = backend != "acp" && !matches!(access, crate::host::Access::Bridge { .. });
+        let mut capabilities =
+            crate::host::capabilities(access, &effective.sandbox, &self.mcp.servers(), &web_caps);
+        runtime::image_capabilities(
+            &mut capabilities,
+            &self.catalog,
+            &effective,
+            self.project_trusted && local,
+        );
         let latest_usage = self.latest_model_usage_payload(backend == "acp")?;
         let context_window = self.effective_context_window(latest_usage.as_ref());
         let mut out = json!({
@@ -1431,7 +1440,7 @@ impl Session {
             "mode": self.history.mode()?.as_str(),
             "sandbox": effective.sandbox.mode.as_str(),
             "permissions": effective.sandbox.permissions(),
-            "capabilities": crate::host::capabilities(access, &effective.sandbox, &self.mcp.servers(), &web_caps),
+            "capabilities": capabilities,
             "last_seq": self.history.last_seq(),
             "last_turn": last_turn,
             "pending": crate::history::pending_inbox(&self.history.state, self.id())?.iter().filter(|entry| !entry.retained).count(),
@@ -3480,6 +3489,7 @@ impl Session {
                 &self.catalog,
                 self.confirm.as_ref(),
                 web_url.as_deref(),
+                self.project_trusted,
             ),
         };
         let reverted = self.history.take_reverted();
@@ -3658,6 +3668,7 @@ impl Session {
                     &self.catalog,
                     self.confirm.as_ref(),
                     web_url.as_deref(),
+                    false,
                 ) {
                     Ok(output) => {
                         let timed_out = output["timedOut"] == true;

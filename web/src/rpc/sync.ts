@@ -741,7 +741,7 @@ export class SessionSyncManager {
       }
       if (ev.kind === "model_usage") {
         const usage = ev.payload as Record<string, unknown>;
-        if (usage.purpose === "subtitle" || usage.purpose === "rewrite") {
+        if (usage.purpose === "image" || usage.purpose === "subtitle" || usage.purpose === "rewrite") {
           this.scheduleInvalidate([`session-usage:${sessionId}`]);
         }
         const measured = usage.context_used ?? usage.input_tokens;

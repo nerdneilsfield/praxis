@@ -227,7 +227,10 @@ function ArchivedMedia({ sessionId, media, artifact, onOpenLightbox }: {
     媒体归档读取失败，点击重试
   </button>;
   if (!data) return <span className="text-xs">正在读取媒体归档…</span>;
-  return <MediaPreview media={{ kind: media.kind, src: data }} onOpenLightbox={onOpenLightbox} />;
+  return <>
+    <MediaPreview media={{ kind: media.kind, src: data }} onOpenLightbox={onOpenLightbox} />
+    {media.kind === "image" && <a href={data} download={`image-${artifact.id}.${artifact.mime.split("/")[1]}`} className="text-xs underline">下载图片</a>}
+  </>;
 }
 
 export function TimelineMedia({ sessionId, media, onOpenLightbox }: {
@@ -603,6 +606,13 @@ export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailCo
           from: typeof p.from === "string" ? p.from : undefined,
           at: ev.at,
         });
+        break;
+      }
+      case "artifact_added": {
+        if (p.generated_image === true && typeof p.id === "string" && typeof p.mime === "string" && mediaTypes.image.test(p.mime)) {
+          raw.push({ kind: "assistant", seq: ev.seq, turnId: ev.turn_id, text: "", at: ev.at,
+            media: [{ kind: "image", artifact: { id: p.id, mime: p.mime } }] });
+        }
         break;
       }
       case "model_output": {

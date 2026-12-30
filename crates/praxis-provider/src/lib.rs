@@ -1,6 +1,7 @@
 //! Native model provider, retry, cooldown, quota and request projection.
 pub mod chat;
 pub(crate) mod cooldown;
+pub mod images;
 pub(crate) mod projection;
 pub use projection::content_text as prompt_text;
 pub mod quota;

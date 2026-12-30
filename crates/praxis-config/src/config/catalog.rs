@@ -1180,6 +1180,9 @@ fn write_models_file(path: &Path, file: &ModelsFile) -> Result<()> {
 fn parse_custom_page(value: &Value, seen: &mut HashSet<String>) -> Vec<ModelEntry> {
     let mut out = Vec::new();
     for item in value["data"].as_array().into_iter().flatten() {
+        if item["kind"] == "image" {
+            continue;
+        }
         let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
             continue;
         };
@@ -1564,6 +1567,7 @@ mod tests {
     #[test]
     fn a_custom_listing_keeps_the_context_window_the_provider_reports() {
         let page = json!({"data": [
+            {"id":"group/art", "kind":"image"},
             {"id": "openrouter", "context_length": 200000},
             {"id": "groq", "context_window": 131072},
             {"id": "vllm", "max_model_len": 32768},
