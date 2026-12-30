@@ -2,7 +2,7 @@ name: Cache Rust dependencies and reusable crate compilations
 description: Restore Cargo targets first and cache individual rustc invocations across source changes.
 inputs:
   shared-key:
-    description: Share release targets between CI and publication
+    description: Share dependencies between variants for the same target
     default: ''
 runs:
   using: composite
@@ -10,7 +10,7 @@ runs:
     - uses: Swatinem/rust-cache@v2
       with:
         shared-key: ${{ inputs.shared-key }}
-        save-if: ${{ github.ref == 'refs/heads/master' }}
+        save-if: ${{ github.ref == 'refs/heads/master' || github.ref_type == 'tag' }}
     - uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
     - shell: bash
       run: |

@@ -25,7 +25,7 @@ Praxis 让你从终端、浏览器或桌面端操作同一个编程智能体。�
 | 选择模型、接入外部 Agent，或使用自己的网关 | [模型与配置](docs/configuration.md) · [ACP 与扩展](docs/workspace.md) |
 | 理解常驻 Bash、Python、工具调用和子会话 | [执行核心](docs/design/core.md) · [Python SDK](docs/design/python.md) · [设计哲学](docs/design/SPEC.md) |
 
-完整运行环境支持 Linux 和 macOS 的 x86_64、aarch64。Windows 可用瘦客户端或 Desktop 连接远端主机。Praxis 使用稳定版 Rust 构建，采用 [MIT License](LICENSE)。
+完整版提供 Linux（x86_64、aarch64）和 macOS（Apple Silicon）安装包。Windows 可用瘦客户端或 Desktop 连接远端主机。Praxis 使用稳定版 Rust 构建，采用 [MIT License](LICENSE)。
 
 ## 怎么问，下一句问什么
 
@@ -83,7 +83,7 @@ scoop install nerdneilsfield/praxis-desktop
 
 ### 从 GitHub Releases 手动安装
 
-从 [GitHub Releases](https://github.com/nerdneilsfield/praxis/releases) 下载对应平台的归档与 `SHA256SUMS`。将 `<version>` 替换为下载文件名中的版本号，将 `<target>` 替换为 `linux-x86_64`、`linux-aarch64`、`macos-x86_64` 或 `macos-aarch64`。以下为 macOS 校验与安装示例（Linux 下将 `shasum -a 256 -c -` 改为 `sha256sum -c -`）：
+从 [GitHub Releases](https://github.com/nerdneilsfield/praxis/releases) 下载对应平台的归档与 `SHA256SUMS`。将 `<version>` 替换为下载文件名中的版本号，将 `<target>` 替换为 `linux-x86_64`、`linux-aarch64` 或 `macos-aarch64`。以下为 macOS 校验与安装示例（Linux 下将 `shasum -a 256 -c -` 改为 `sha256sum -c -`）：
 
 ```bash
 grep "praxis-<version>-<target>.tar.gz" SHA256SUMS | shasum -a 256 -c -

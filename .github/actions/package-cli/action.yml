@@ -16,34 +16,24 @@ runs:
         version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
         if [[ $GITHUB_REF_TYPE == tag ]]; then test "$GITHUB_REF_NAME" = "v$version"; fi
         echo "VERSION=$version" >> "$GITHUB_ENV"
-    # A tag promotes only a green master run for this exact SHA. A test-only
-    # master push can carry forward an unchanged archive from its predecessor.
-    - name: Locate the tested CLI archive
+    - name: Look up an existing CLI archive without waiting
       if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
       id: cli
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        BEFORE: ${{ github.event.before }}
         ARCHIVE: praxis-${{ inputs.variant }}-${{ inputs.target }}
-        CI_TARGET: ${{ startsWith(inputs.target, 'x86_64-unknown-linux') || runner.os == 'Windows' }}
       run: |
-        workflow=release.yml
-        if [[ $CI_TARGET == true ]]; then workflow=ci.yml; fi
         api="repos/$GITHUB_REPOSITORY/actions"
         source_sha=$GITHUB_SHA
         status=success
         if [[ $GITHUB_REF_TYPE == branch ]]; then
-          # A manual prebuild has no push payload. Compare the first parent instead.
-          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
-            BEFORE=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha // empty')
-          fi
+          # Only manual prebuilds run on master. Check unchanged inputs against the parent.
+          BEFORE=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA" --jq '.parents[0].sha // empty')
           [[ -z $BEFORE || $BEFORE =~ ^0+$ ]] && exit 0
           git fetch --no-tags --depth=1 origin "$BEFORE"
           action=.github/actions/package-cli/action.yml
           git diff --quiet "$BEFORE" HEAD -- . ':!tests' ':!docs' ':!.github/workflows/ci.yml' ":!$action" || exit 0
-          diff -q <(git show "$BEFORE:.github/workflows/ci.yml" | sed '/^  actions: read$/d') \
-                  <(sed '/^  actions: read$/d' .github/workflows/ci.yml) || exit 0
           # A change in artifact discovery must not invalidate the compiler steps.
           git show "$BEFORE:$action" > "$RUNNER_TEMP/previous-package.yml" || exit 0
           diff -q <(sed -n '/uses: dtolnay\/rust-toolchain/,$p' "$RUNNER_TEMP/previous-package.yml") \
@@ -51,23 +41,20 @@ runs:
           source_sha=$BEFORE
           status=completed
         fi
-        # Manual prebuilds on master produce the same archives as a push.
-        run=$(gh api "$api/workflows/$workflow/runs?branch=master&head_sha=$source_sha&status=$status" \
-          --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")][0].id // empty')
+        # Tags use an already completed manual prebuild or build immediately.
+        run=$(gh api "$api/workflows/release.yml/runs?branch=master&event=workflow_dispatch&head_sha=$source_sha&status=$status" \
+          --jq '.workflow_runs[0].id // empty')
         if [[ -n $run ]]; then
-          # Only a successful packaging job can provide a previous build.
-          # An unrelated failing test must still pass on the new commit.
           if [[ $GITHUB_REF_TYPE == branch ]]; then
             job='build (${{ inputs.variant }}, ${{ inputs.target }})'
-            if [[ $CI_TARGET == true ]]; then job='release-build (${{ inputs.variant }})'; fi
-            if [[ $RUNNER_OS == Windows ]]; then job=remote-windows; fi
+            if [[ $RUNNER_OS == Windows ]]; then job=build-remote-windows; fi
             jobs=$(gh api "$api/runs/$run/jobs" --jq '.jobs[] | select(.conclusion == "success") | .name')
             grep -Fxq "$job" <<< "$jobs" || exit 0
           fi
           artifact=$(gh api "$api/runs/$run/artifacts?name=$ARCHIVE" --jq '.artifacts[] | select(.expired == false) | .id')
           if [[ -n $artifact ]]; then echo "run=$run" >> "$GITHUB_OUTPUT"; fi
         fi
-    - name: Reuse the tested CLI archive
+    - name: Reuse the existing CLI archive
       if: steps.cli.outputs.run != ''
       uses: actions/download-artifact@v8
       with:

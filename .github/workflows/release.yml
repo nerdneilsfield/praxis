@@ -2,12 +2,9 @@ name: Release
 
 on:
   push:
-    # Prebuild the remaining release targets on version or packaging changes.
-    branches: [master]
-    paths: [Cargo.toml, .github/actions/package-cli/action.yml, .github/workflows/release.yml]
     tags:
       - "v*"
-  workflow_dispatch:
+  workflow_dispatch: # Optional manual prebuild on master
 
 # Superseded cache warmups can stop. Never cancel an in-flight publication.
 concurrency:
@@ -28,14 +25,14 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/web-dist
 
-  # CI produces both x86_64 Linux archives and the Windows archive on master.
+  # Build each CLI once and stage Desktop from the same archive.
   build:
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
     needs: web-dist
     strategy:
       matrix:
         variant: [full, remote]
-        target: ${{ fromJSON(github.ref_type == 'branch' && '["aarch64-unknown-linux-musl","x86_64-apple-darwin","aarch64-apple-darwin"]' || '["x86_64-unknown-linux-musl","aarch64-unknown-linux-musl","x86_64-apple-darwin","aarch64-apple-darwin"]') }}
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, aarch64-apple-darwin]
         include:
           - os: ubuntu-latest
             desktop_target: linux-x64
@@ -46,14 +43,6 @@ jobs:
               ~/.bun/install/cache
           - target: aarch64-unknown-linux-musl
             desktop_target: ''
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            desktop_target: darwin-x64
-            builder_args: --mac --x64
-            electron_cache: |
-              ~/Library/Caches/electron
-              ~/Library/Caches/electron-builder
-              ~/.bun/install/cache
           - target: aarch64-apple-darwin
             os: macos-latest
             desktop_target: darwin-arm64
@@ -107,7 +96,7 @@ jobs:
           if-no-files-found: error
 
   build-remote-windows:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
     needs: web-dist
     runs-on: windows-latest
     steps:
@@ -173,7 +162,7 @@ jobs:
         run: |
           shopt -s nullglob
           assets=(praxis-*.tar.gz praxis-remote-*.zip *.dmg *.AppImage *.deb *.exe)
-          test ${#assets[@]} -eq 14
+          test ${#assets[@]} -eq 11
           sha256sum "${assets[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \

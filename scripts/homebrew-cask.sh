@@ -35,7 +35,6 @@ sha_file() {
 
 if [ "$mode" = "desktop" ]; then
   macos_arm="$(sha_file "praxis-desktop-${version}-macos-arm64.dmg")"
-  macos_intel="$(sha_file "praxis-desktop-${version}-macos-x64.dmg")"
   linux_intel="$(sha_file "praxis-desktop-${version}-linux-x86_64.AppImage")"
   url="https://github.com/nerdneilsfield/praxis/releases/download/v#{version}/praxis-desktop-#{version}"
 
@@ -45,14 +44,9 @@ cask "praxis-desktop" do
   version "${version}"
 
   on_macos do
-    on_arm do
-      sha256 "${macos_arm}"
-      url "${url}-macos-arm64.dmg"
-    end
-    on_intel do
-      sha256 "${macos_intel}"
-      url "${url}-macos-x64.dmg"
-    end
+    depends_on arch: :arm64
+    sha256 "${macos_arm}"
+    url "${url}-macos-arm64.dmg"
 
     app "Praxis Desktop.app"
 
@@ -93,7 +87,6 @@ sha() {
 }
 
 macos_arm="$(sha macos-aarch64)"
-macos_intel="$(sha macos-x86_64)"
 linux_arm="$(sha linux-aarch64)"
 linux_intel="$(sha linux-x86_64)"
 url="https://github.com/nerdneilsfield/praxis/releases/download/v#{version}/${name}-#{version}"
@@ -104,14 +97,9 @@ cask "${name}" do
   version "${version}"
 
   on_macos do
-    on_arm do
-      sha256 "${macos_arm}"
-      url "${url}-macos-aarch64.tar.gz"
-    end
-    on_intel do
-      sha256 "${macos_intel}"
-      url "${url}-macos-x86_64.tar.gz"
-    end
+    depends_on arch: :arm64
+    sha256 "${macos_arm}"
+    url "${url}-macos-aarch64.tar.gz"
   end
   on_linux do
     on_arm do

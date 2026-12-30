@@ -172,15 +172,11 @@ cargo zig-linux
 ./scripts/package-release.sh aarch64-unknown-linux-musl
 ```
 
-在 macOS 上交叉编译并打包 Apple Silicon 与 Intel 归档：
+在 Apple Silicon Mac 上编译并打包：
 
 ```bash
-rustup target add x86_64-apple-darwin aarch64-apple-darwin
-cargo zigbuild --release --locked \
-  --target x86_64-apple-darwin \
-  --target aarch64-apple-darwin
-./scripts/package-release.sh x86_64-apple-darwin
+cargo build --release --locked --target aarch64-apple-darwin
 ./scripts/package-release.sh aarch64-apple-darwin
 ```
 
-[`scripts/package-release.sh`](../scripts/package-release.sh) 打包完整版 `praxis-<version>-<os>-<arch>.tar.gz`；传入 `--remote` 时打包 `--no-default-features --features web` 产物为 `praxis-remote-<version>-<os>-<arch>.tar.gz`（Windows 为 `.zip`）。推送 `v*` 标签或手动触发 `.github/workflows/release.yml` 时，工作流会统一构建各平台归档与 `SHA256SUMS` 发布至 GitHub Releases，并由 [`scripts/homebrew-cask.sh`](../scripts/homebrew-cask.sh) 与 [`scripts/scoop-manifest.sh`](../scripts/scoop-manifest.sh) 自动更新 [nerdneilsfield/homebrew-apps](https://github.com/nerdneilsfield/homebrew-apps)。Relay 与 Hosted Web 容器镜像由独立工作流按 `relay-v*` / `web-v*` 标签发布，见[配对、Relay 与多主机部署](relay.md#本地构建与发布容器镜像)。
+[`scripts/package-release.sh`](../scripts/package-release.sh) 打包完整版 `praxis-<version>-<os>-<arch>.tar.gz`；传入 `--remote` 时打包 `--no-default-features --features web` 产物为 `praxis-remote-<version>-<os>-<arch>.tar.gz`（Windows 为 `.zip`）。本地验证后一起推送分支和获授权的标签。`v*` 标签触发 `.github/workflows/release.yml`，并行打包各平台 CLI，Desktop 直接使用对应归档。工作流将安装包与 `SHA256SUMS` 发布至 GitHub Releases，并由 [`scripts/homebrew-cask.sh`](../scripts/homebrew-cask.sh) 与 [`scripts/scoop-manifest.sh`](../scripts/scoop-manifest.sh) 自动更新 [nerdneilsfield/homebrew-apps](https://github.com/nerdneilsfield/homebrew-apps)。Relay 与 Hosted Web 容器镜像由独立工作流按 `relay-v*` / `web-v*` 标签发布，见[配对、Relay 与多主机部署](relay.md#本地构建与发布容器镜像)。
