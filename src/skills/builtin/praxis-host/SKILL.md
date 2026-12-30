@@ -1,6 +1,6 @@
 ---
 name: praxis-host
-description: Read before calling the host from Bash with `praxis host ...` (outputs, history, background processes, skills, MCP, child agents, context control, schedules, port forwarding, memory, web fetch/scrape/map/crawl/search).
+description: Use `praxis host` in the native shell for archived output, session history, jobs, MCP, skills, agents, context, schedules, memory or web operations.
 ---
 
 # `praxis host` from Bash
@@ -42,44 +42,26 @@ praxis host memory delete ID
 praxis host sleep SECONDS      # rest without using tokens, at most 12 h; a new message for this session ends it early (needs the daemon)
 ```
 
-Examples:
+## Select one command
+
+Use `praxis host <group> --help` for the local CLI spelling. The `|` characters in the reference separate alternatives. Replace uppercase placeholders with actual IDs or quoted values. Run only the relevant operation. Use the standalone CLI in a handoff shell and `praxis-acp` inside external agents.
 
 ```bash
-praxis host output lines out-7 --contains "error" --limit 20     # read the rest of a truncated result
-id=$(praxis host process start "npm run dev" | jq -r .taskId); praxis host process read "$id"
-praxis host ports forward 5173 --label "vite dev"                # expose dev server via proxy_path in Praxis Web/Desktop
-praxis host memory create "Build command" "Use cargo test --lib" --kind fact --tag build
-praxis host memory search "cargo test" --scope project -n 5
-praxis host mcp call files read_file '{"path":"a.txt"}'
-id=$(praxis host agent spawn --name tests "run the tests and report failures" | jq -r .session_id); praxis host agent wait "$id"
+# Recover a diagnostic without rerunning the command.
+praxis host output lines "$output_id" --contains error --limit 20
 ```
+
+```bash
+# Look up a decision before reading its surrounding records.
+praxis host history search 'contains:timeout' --session "$session_id" -k question -n 3
+```
+
+Use `praxis host history around "$seq" --session "$session_id" --before 2 --after 3` for the chosen hit. For a job you already started, `praxis host jobs get "$job_id"` returns its state and `praxis host jobs read "$job_id" --tail-bytes 2048` retrieves the end of its log. A process ID, a job ID and an output ID identify different things.
+
+For MCP use `praxis host mcp search QUERY` and `praxis host mcp tools SERVER` to inspect the actual argument schema. A call accepts one JSON object, or `-` to read it from stdin. Keep secrets out of command text and previews. A schema describing a write does not authorize it.
 
 Background processes belong to the turn and are stopped when it ends. `praxis host agent wait --timeout` takes **milliseconds** — size it to task complexity or omit it rather than using short caps; for long-running subagents pass `--detach` so they run in the background and report back when finished.
 
-## Inspect a visible Python Session or Agent
+## Recover after interruption
 
-Use `state = await peer.inspect()` for status and `state.progress` for current work
-(None when idle, last recorded phase locally). For completed tools use
-`for c in await peer.calls(limit=5): print(c.tool, c.command, c.exit_code, c.duration_ms, c.output)`.
-Filter before paging with `peer.calls(turn_id=state.turn_id, failed=True, limit=5)`.
-`c.output` previews up to 512 characters. `c.truncated` flags omitted text.
-If `c.outputId is None`, only the preview is available. Otherwise read
-`(await c.output.tail(50)).lines` or search the archive with
-`page = await c.output.search("error", limit=20)`. Until `page.eof`, use
-`offset=page.nextOffset` with the same search. Use `await c.output.lines(offset=0, limit=20)`
-for unfiltered pages. Reading calls or their output leaves automatic reminders armed.
-
-Use `page = await peer.history(limit=20)`
-for recent events. Both methods return ascending seq order (limit 1–100).
-For a nonempty page, pass `before=page[0].seq` for older rows or
-`after=page[-1].seq` for newer ones. Use `peer.events(after=seq)` to keep listening.
-
-## Peer replies and reminders
-
-Use `peer = praxis.session("name-or-id")` in Python. `await peer.summary()` returns the latest turn's status, call count, seq and final answer. Use `await peer.summary("folded")` for a tool list, `"light"` for commands and previews, or `"full"` for stored payloads. Scope any level with `turn_id=` and an exclusive `after=` seq. Spawned agents and `praxis.parent` have the same API.
-
-The daemon retains unread child summaries and ordinary child-to-parent queue messages without waking the parent. Request an explicit callback with `notify=True` when the parent should resume. Successful `praxis host agent wait`, Python agent waits and reading the terminal answer through summary/history consume that reminder. A timeout or progress check preserves it. Python `spawn`, session and group `send` accept `notify="auto"` (default), `True` (always send full reply) or `False` (silent). See `praxis-agents` for background examples.
-
-## Handoffs
-
-`praxis host handoff create` and `praxis host handoff show <id>` are optional in-turn supplements when you are already inside an active Praxis turn. Standalone recipients may have no Python at all, so give them plain-shell CLI pointers as the primary takeover workflow: `praxis handoff show <id> --json`, `praxis history around <session> <seq> --before N --after N --json`, `praxis search <query> --session <session> --json`, `praxis artifacts read <id>`, and `praxis skill praxis-handoff`.
+Use `praxis host agent list` and `praxis host agent status ID` to locate a child before dispatching anything else. `praxis host agent events ID --after SEQ` resumes at a known point. For tracked delivery and explicit wake behavior see `praxis-agents`. For cross-turn command monitoring see `praxis-jobs`. A reset loses local shell variables, so keep essential IDs in the session record.

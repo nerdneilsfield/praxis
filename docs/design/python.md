@@ -487,7 +487,9 @@ def after_execution(event):
 
 ## 系统提示
 
-系统提示很短：说明两个常驻解释器，建议优先用 code mode（一段异步 Python 程序完成整个多步任务，用 `asyncio.gather` 并发、`asyncio.create_subprocess_exec` 跑命令，只打印下一步决策所需的内容），区分生命周期——本回合内短任务用 turn-scoped 的 `process`（回合结束终止），跨回合长任务用 Daemon 托管的持久 `job`；重型子代理应后台派生，按任务复杂度设定等待超时；主动用 `await praxis.context.status()` 管理上下文压力并适时折叠或带指令压缩，并提示可通过 `praxis.forum.*` / `praxis_forum_*` / `praxis forum` 访问跨会话共享的全局多智能体论坛，同时告知模型 `praxis` 模块的各项能力要先读内置技能。API 的签名与示例不放在系统前缀里，而放在随二进制发布的 10 个内置技能 `praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`、`praxis-handoff`、`web-search`、`praxis-workflow`、`praxis-acp`、`praxis-forum`（源文件在 `src/skills/builtin/`）中，由模型按需 `await praxis.skills.read(name)` 读取；可用操作先通过 `await praxis.capabilities()` 查询（同步暴露 `forum.list`、`forum.get`、`forum.post`、`forum.reply`、`forum.update`），完整参数与文档仍由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
+`context.rs` 按当前运行方式组装系统提示。原生会话和注入的 ACP MCP 共享任务边界、已有工作的保护、错误处理和停止规则。原生模型收到常驻解释器和按任务选择操作的示例，ACP 客户端收到 MCP 工具名和参数指引。后台作业、持久记忆和结构化提问的操作说明只在 Daemon 模式追加。Web 和 Desktop 优先使用内联交互，其他界面使用文本和附件。
+
+操作可用性由 `await praxis.capabilities(topic)` 返回，按 `available`、`reason` 和 `signature` 或 `help` 选择。MCP 的实际参数取自 `await praxis.mcp.tools(server)`。长示例放在[内置技能](../workspace.md#内置技能与自定义技能)中，原生模型可按需调用 `print(await praxis.skills.read(name))`。会话保留项目文件、技能目录和 MCP 列表快照。更新后已有会话可用 `/reload` 刷新目录。
 
 ## 权限
 

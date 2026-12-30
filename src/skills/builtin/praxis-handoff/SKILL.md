@@ -1,13 +1,19 @@
 ---
 name: praxis-handoff
-description: Take over from a Praxis session handoff in any plain shell using only the `praxis` CLI (no Python required).
+description: Create a bounded handoff or resume one from a plain shell with the standalone Praxis CLI. For ordinary same-session recovery use praxis-history.
 ---
 
 # Taking over a Praxis handoff
 
 Use plain shell `praxis` CLI commands. You do not need Python or an active Praxis interpreter.
 
-## Primary workflow (plain shell CLI)
+## Prepare a transfer
+
+For a requested transfer, state the goal, latest user correction, completed changes, relevant checks, unresolved decisions and next concrete step. Include workspace and branch, session and turn IDs, and any live job IDs. Keep private material and unrelated files out. For a native daemon session use `h = await praxis.handoff.create(note=summary, files=selected_paths)` and provide `h.handoff_id` and `h.history_command`. Creating the snapshot does not start another agent or send a message.
+
+## Resume from a plain shell
+
+Choose the commands below that answer a missing question. The handoff remains an immutable snapshot. A subsequent user correction takes priority.
 
 1. Read the handoff summary prompt first: check the goal, completed items, blocker, key files, next step, and `through_seq`.
 2. Inspect the structured handoff metadata, window bounds, and attached artifact IDs:
@@ -22,7 +28,7 @@ Use plain shell `praxis` CLI commands. You do not need Python or an active Praxi
    ```sh
    praxis search "<QUERY>" --session <SESSION_ID> --json
    ```
-5. Retrieve any attached file snapshots:
+5. Retrieve only a needed file snapshot. Choose a fresh destination for `--output`.
    ```sh
    praxis artifacts read <ARTIFACT_ID>
    praxis artifacts read <ARTIFACT_ID> --output <FILE>

@@ -5,6 +5,17 @@ description: Web search and page extraction backend selection across hosted sear
 
 # Web Search
 
+## Start from the question
+
+- Known text URL or raw API response → `page = await praxis.web.fetch(url, raw=True)` for source text, or omit `raw` for readable Markdown. Check `page.url` after redirects and `page.truncated` before interpreting a missing passage. The archived text is accessible with `page.outputId`. A fetch can raise an exception.
+- Need a specific article and links → `await praxis.web.scrape(url, formats=["markdown", "links"])`. Use `result.final_url` and `result.output_id` for the selected response. A successful HTTP status with an empty app shell is not the article.
+- Need a few pages from a documentation site → `await praxis.web.map(url, search=topic, limit=10)` then select the most relevant entries. Use a bounded crawl only for an actual multi-page task. Save `job_id` and query that ID rather than starting another crawl.
+- Need to discover sources → use the available search route. With local or MCP search, `result = await praxis.web.search(query, limit=5)` returns `ok`, `backend`, `results`, `citations` and `error`. Check the selected original source before attributing a claim. A conflicting version or date is a reason to inspect another source.
+
+Never send secrets, private workspace text or an entire log as a search query. Keep a public identifier or the minimal non-sensitive symptom. If results are weak, change the term, version or source domain. If evidence is still missing, identify the specific gap.
+
+## Backend selection
+
 When looking up current external information, follow the active route's backend boundary:
 
 - **Provider Hosted Search** (`openai-responses` / `openai-codex-responses` when enabled): the Provider executes `web_search` natively and attaches `url_citation` annotations. Do not rerun a hosted search locally via shell or `praxis.web.search`.

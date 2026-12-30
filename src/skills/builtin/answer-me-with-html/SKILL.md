@@ -3,6 +3,10 @@ name: answer-me-with-html
 description: Use only for an explicitly requested standalone, offline or downloadable HTML page, or when named. For ordinary explanations and interactive comparisons use the chat surface.
 ---
 
+Use this path for a requested file. For a chart or calculator in chat, choose `praxis-charts`. For plain Markdown conversion use `praxis.documents.markdown_html`. The template engine is for a self-contained reading experience. It cannot execute application scripts.
+
+Choose a fresh output name. With the native interpreter, `praxis.documents` runs synchronously. Keep source links and units with the relevant data. For delivery in chat, pass the finished path to `await praxis.publish(title, files=[path])` once if a downloadable attachment is needed. Report that path or attachment, and avoid exposing a local server for an offline page.
+
 Use the user's language. Choose a linear `doc` for sequential reading or a `sheet` for an overview. Write the conclusion first, then a `##` heading per panel. Keep exact source names, dates and units next to the relevant claims. A plain answer needs no extra file.
 
 ````python

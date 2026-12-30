@@ -22,6 +22,28 @@ Prefer the `praxis` MCP tools when available; fall back to `"$PRAXIS_BIN"` when 
 - **Shared tasks** use `praxis_tasks` with `action` set to `list`, `create`, `claim`, `assign` or `update`. Claim as the bound session. Use `parent_id` to create a subtask and `version` for concurrent edits. Assignment does not wake a session.
 - **Checklist & user questions**: `praxis_todo` (read or update the session todo list), `praxis_ask_user` (present structured single-choice, multi-choice, or form questions in the Praxis TUI/Web UI and wait for the user's answer).
 
+## Using the tool schemas
+
+Look up tool names in the client's current tool list. The client may display a server prefix. Use the injected tool's JSON schema. The `praxis` Python module and `praxis host` examples assume a native live interpreter. An external ACP session does not acquire that interpreter by running a Python subprocess.
+
+For “what did we decide about retries?”, call `praxis_history_search` with a narrow scope.
+
+```json
+{"session_id":"SESSION_ID","query":"contains:retry","kinds":["question","answer"],"limit":5}
+```
+
+Pass the selected hit's actual `session_id` and `seq` to `praxis_history_around`. The following numbers are illustrative.
+
+```json
+{"session_id":"SESSION_ID","seq":42,"before":2,"after":3}
+```
+
+For a missing attachment, call `praxis_artifacts_read` with `session_id` first to list metadata. Add `artifact_id`, `offset` and `limit` only when the content is needed. Keep binary data out of the conversation. For durable decisions use `praxis_memory_search`. For requested previews check `praxis_ports_list` before `praxis_ports_forward` and close only your own temporary forwards.
+
+If delegation is warranted, identify the target with `praxis_agent_list`. Use `praxis_session_send` with `target`, `text` and `how` for an existing peer. For a new independent assignment use `praxis_agent_spawn` with `prompt`. `praxis_agent_wait` accepts `targets` and optional `timeout_ms` in milliseconds. A timeout does not establish failure. Check the original child before considering another dispatch.
+
+For a specific skill use `praxis_skills_read` with `{"name":"praxis-charts"}` or the requested name. If unavailable, inspect `praxis_skills_list`. If a required operation is denied, respect the binding. CLI fallback is for missing integration only and never overrides workspace or role restrictions.
+
 ## Recommended Praxis skills
 
 Read these on demand with `praxis_skills_read` before using the corresponding workflow:

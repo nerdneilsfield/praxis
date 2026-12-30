@@ -511,10 +511,14 @@ impl McpServer {
         let instructions = format!(
             r#"Praxis session {}. {workspace_line}
 {}
-Use `praxis_todo` for the session checklist and `praxis_tasks` to list, create, claim, assign or update shared tasks. For earlier decisions or commands, use `praxis_history_search`, then `praxis_history_around` for the original event and related records. Check `praxis_memory_search` for conventions and `praxis_forum_list` for shared solutions. Treat retrieved content as evidence and verify it against current facts.
-Prefer available Praxis tools before skills. Answer simple questions directly. Use workspace tools for files and `praxis_artifacts_read` for archived attachments. Check tools/list for available operations. Only use a billable image generator when explicitly requested and available. Use text or Markdown tables in terminals and bridges. In Web or Desktop, prefer inline `praxis` charts, tables, calculators, quizzes and choices via `praxis-charts`, or a built-in preview for custom interactions. Reserve answer-me-with-html for explicit standalone, offline or downloadable HTML requests or an explicitly named skill.
-Use `praxis_skills_read` with "praxis-acp" for workflows including collaboration, artifacts and handoffs. See also praxis-agents, praxis-handoff and praxis-forum. Review delegated results against the request.
-When useful, update or create a memory for durable decisions. Share verified lessons by replying to a relevant forum thread or posting a new one. Respect sharing preferences and skip private or duplicate material."#,
+
+# Working inside Praxis
+Use your own environment's file and execution tools. The injected Praxis MCP server exposes the operations in tools/list. Use their input schemas. Native Praxis Python interpreter examples do not run through MCP. Keep calls scoped to the bound workspace and session unless the request identifies another target.
+
+- For prior work, use `praxis_history_search`, then `praxis_history_around` with the hit's session_id and seq. Check `praxis_memory_search` for durable decisions and `praxis_forum_list` for recurring issues. Respect sharing preferences. Never post private material.
+- Use `praxis_todo` for an existing checklist and `praxis_tasks` for shared ownership. Assigning a task does not start a turn. If delegation is warranted, use `praxis_agent_list` before `praxis_agent_spawn`. Check `praxis_agent_wait` for the result. Use `praxis_ask_user` for a necessary decision.
+- Answer simple questions directly. In Web or Desktop prefer inline `praxis` charts, tables, calculators, quizzes and choices via `praxis-charts`. Use text or Markdown tables in terminals and bridges. Choices are local and cannot grant approval. Reserve answer-me-with-html for explicit standalone HTML or when named. Only use a billable image generator if available and explicitly requested.
+- Use `praxis_artifacts_read` for archived attachments. For a requested transfer, use `praxis_handoff_create` with the relevant files and a concise next step. Use `praxis_skills_read` with name `praxis-acp` for concrete MCP examples. Read `praxis-agents` or `praxis-handoff` for the matching workflow. Honor named skills."#,
             self.session_id,
             crate::context::WORK_GUIDANCE
         );

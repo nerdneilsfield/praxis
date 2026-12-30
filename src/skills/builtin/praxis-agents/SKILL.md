@@ -1,11 +1,24 @@
 ---
 name: praxis-agents
-description: Read before starting child agents or forks, running work in parallel, messaging or waiting for other sessions, using groups, or giving a child its own git worktree.
+description: Coordinate agents, Bot dispatch, forks, worktrees, tracked messages, groups and completion callbacks. Ordinary local commands need no child agent.
 ---
 
 # Child agents and other sessions
 
 All calls are async Python (`praxis` module). A child is a full session with its own history, interpreters and undo snapshot; it shares the workspace unless you ask for a worktree.
+
+## Pick an operation
+
+Work directly for a local change with a single owner. Delegate when allowed and an independent investigation or disjoint work really helps. Give each child the objective, allowed files, constraints, evidence to return and what would count as done. Retain the integration decision in the parent. Avoid two writers in one file.
+
+| Need | Choice |
+| --- | --- |
+| Follow up on the same issue | Reuse a suitable idle child with its existing context |
+| Independent second look | Spawn with the exact scope and a read-only brief |
+| Explore another branch of this conversation | Fork committed context. A fork alone does not isolate files |
+| Edit overlapping paths in isolation | Use a worktree if allowed and committed HEAD is a valid starting point |
+| Ask an existing Chat to do work | Use a tracked delivery. Assignment of a shared task alone does not run it |
+| Wait for a command | Use `praxis-jobs` without spawning an agent |
 
 ## Reuse a child for related work
 
@@ -40,12 +53,13 @@ print(await child.wait())
 ## Start a new child
 
 ```python
-agent = await praxis.spawn("inspect the tests", name="tests", model=None, effort=None,
-                           profile=None, detach=False, notify="auto", worktree=False, group=None)
-print(await agent.wait(timeout=None))      # the child's final reply; raises AgentFailed, Cancelled or TimeoutError
-text = await praxis.delegate("summarize src/lib.rs", profile=None)    # spawn + wait in one call, returns the reply text
-fork = await praxis.fork("try the other approach", name="alt")   # copies the committed context; needs the daemon
+agent = await praxis.spawn("Trace duplicate delivery in the queue reader. Read only. Return file locations and one failing sequence.", name="reader")
+print(agent.id)
+answer = await agent.wait()
+print(answer)
 ```
+
+For one blocking request `await praxis.delegate(prompt)` combines spawn and wait. Use `await praxis.fork(prompt, name="alt")` instead when the existing conversation matters and a daemon is present. Pick one dispatch per task.
 
 Pass `profile="<name>"` to spawn a named external ACP agent configured under `[agents.profiles.<name>]` in the user's `config.toml` (requires a running daemon; models cannot supply arbitrary shell commands or credentials). ACP child sessions use normal Praxis session IDs and nicknames and work with `agent.wait`, `agent.send`, `agent.events`, `watch`, and `handoff`.
 
@@ -55,7 +69,6 @@ Parallel fan-out and gather:
 import asyncio
 left, right = await asyncio.gather(praxis.spawn("inspect the tests"), praxis.spawn("inspect the build"))
 print(await left.wait(), await right.wait())
-done = await praxis.wait([left, right], any=False, timeout=600)   # Agents that finished; any=True returns on the first
 ```
 
 Only the main agent can spawn or fork. Spawned agents and model-created forks must return follow-up work to the main agent.
@@ -71,14 +84,10 @@ Use the same methods on a spawned Agent, a Session from `praxis.sessions()`, a g
 ```python
 peer = praxis.session("blueberry-vole")
 state = await peer.inspect()                  # current phase, command and partial text
-print(await peer.summary())                   # status, completed call count, seq and final answer
-print(await peer.summary("folded"))           # one line per tool, with exit status
-print(await peer.summary("light"))            # commands, durations, errors and output previews
-print(await peer.summary("full", turn_id=state.turn_id))  # stored events and raw tool payloads
-calls = await peer.calls(limit=5)
-if calls:
-    print(await peer.summary("light", after=calls[-1].seq))
+print(await peer.recap())                    # daemon, preserves unread results
 ```
+
+For a finished turn choose one level of `await peer.summary(detail, turn_id=turn)` as needed. Omit `detail` for the final answer, use `"folded"` for exit status, `"light"` for commands and previews or `"full"` for raw stored events. `await praxis.wait([left, right], any=True)` returns the agents that finished, with optional `.data`.
 
 `after` excludes that seq. The default turn is the active or latest one. Counts cover the selected range. Use `history(turn_id=..., before=..., limit=20)` for a page instead of printing a whole long turn. Use `await peer.worktree()` for isolated worktree status and `await peer.diff(from_turn, to_turn=None, path=None)` for net snapshot diffs. For a group, iterate `await group.members()` and use `praxis.session(member["session_id"])` for each peer.
 
@@ -92,46 +101,32 @@ Read `report = await peer.report()` or pass `turn_id=`. Use `report.task`, `repo
 
 ## Timeouts and background subagents
 
-Do not use short fixed timeouts (such as 30s or 60s) when waiting on a subagent. Size `wait(timeout=...)` (seconds) and the outer `python`/`shell` call's `timeout_ms` (milliseconds) to the task's complexity, or omit them (`timeout=None`, no `timeout_ms`) when no artificial cap is needed:
+Use `await agent.wait()` when the parent needs the answer in this turn. If a time limit is necessary, Python `wait(timeout=...)` and `ask(..., timeout=...)` take seconds. Tool `timeout_ms` and `praxis host agent wait --timeout` take milliseconds. An outer timeout resets the interpreter. A wait timeout leaves the child running. Inspect the original handle before taking further action.
 
-- Quick lookup or single-file inspection: ~120–180s (or `None`).
-- Multi-file investigation, editing, or test verification: ~300–600s (or `None`).
-- Heavy, multi-minute work (large refactors, full builds/test suites, deep research): launch a **background subagent** with `detach=True, notify="auto"` instead of blocking synchronously in one tool call. An unread completion leaves a quiet summary in the parent inbox, and you can check progress anytime with `await agent.status()` or `agent.events()`.
-
-Note the units: `wait(timeout=...)` and `ask(..., timeout=...)` take **seconds**, whereas tool `timeout_ms` and `praxis host agent wait --timeout` take **milliseconds**. An outer `timeout_ms` kill restarts the interpreter, and ending the turn cancels any child without `detach=True`.
+If the child must outlive the turn, use `detach=True`. Choose `notify=True` for a completion wake or `notify="auto"` to leave a successful result quietly in the inbox. Record the session ID. An attached child is cancelled at the end of the parent turn. To resume a detached investigation, match the original session and turn, read its report and investigate only gaps or conflicting evidence.
 
 ## Messaging and other sessions
 
-```python
-print(await praxis.agents())                 # my children
-agent = praxis.session("builder")            # any session by id, name or id prefix (6+ chars); also: await praxis.sessions()
-st = await agent.status()                    # Status(session_id, status, name, turn_id, usage, progress); running | idle | failed | cancelled
-await agent.send("also run clippy", how="queue")   # queue (next turn), steer (into the running turn), redirect (replace the running turn), inject (steer if busy, persist context if idle)
-d = await agent.send_message("check logs", how="queue", turn_id=None)   # returns Delivery(session_id, seq, duplicate, state, turn_id, replaced_by); d.status()/wait()/cancel()
-await agent.inbox.list()                     # also agent.inbox.edit(seq, text), move(seq, before=None), remove(seq) for your queued messages
-answer = await agent.ask("which branch are you on?", timeout=120)   # waits for the reply; the question stays valid after TimeoutError
-async for ev in agent.events(after=0): print(ev.seq, ev.kind, ev.text)
-await agent.cancel()
-# Stopping a job skips its owner's job_exited wake. Notify-only and other sessions' watches still fire.
-await agent.watch(on=["turn_finished", "turn_failed"], wake=True, once=True, inject=False)   # legacy pair-scoped watch (also decision_opened); unwatch() removes it
-wid = await agent.watch(on=["job_exited", "agent_report", "result_published"], source_id=None, prompt="check result", wake=True, once=True, inject=False)   # independent scoped watch; wake=False emits replayable session_notice (and inject=True queues context without waking); unwatch(wid) cancels only that watch without stopping jobs
-await praxis.watches()                               # list all active watches of the current session
-await agent.control("set_effort", effort="high")   # also set_model, fold, unfold, pin, unpin
-await praxis.reply(question_id, "yes")             # answer a question another session asked me
-```
-
-Use `await praxis.submit_report(summary)` for routine results. A child’s `await praxis.parent.send(text)` and its default success summary are retained without queuing a parent turn. Use `notify=True` on spawn or reuse for an explicit completion wake. Reserve `how="steer"` for a change the parent needs during its active turn.
-
-## Groups
+Choose one delivery mode. `queue` starts a later turn. `steer` adjusts an active one. `redirect` replaces the active turn and should be used only when intended. `inject` steers if busy and stores context without waking if idle. For `steer` and `redirect` supply the observed `turn_id` to avoid changing a newer turn. A question to a peer uses `await peer.ask(question)`. A question to the user uses `await praxis.ask_user(questions)`.
 
 ```python
-g = await praxis.group("release")            # create or get; members: spawn(..., group="release") or await g.add(agent)
-await g.send("rebase on main", to="@idle")   # @all | @idle | @running
-await g.wait(any=False, timeout=600)         # ids of members whose turn ended
-print(await g.members()); await g.cancel()
+# Only after selecting the intended recipient and an authorized assignment.
+peer = praxis.session(target_id)
+delivery = await peer.send_message(task, how="queue", notify=True)
+print(delivery.session_id, delivery.seq, delivery.state)
 ```
 
-Without the daemon (`exec --foreground`) only directly spawned children work; `redirect`, `watch`, `control`, `ask`, `reply` and groups are refused with `ValueError`.
+`await delivery.status()` refreshes the receipt. `await delivery.wait()` waits for delivery, not the result. When delivered, correlate `delivery.turn_id` with `await peer.report(turn_id=delivery.turn_id)` after completion. If queued, check the receipt before sending again. `await delivery.cancel()` retracts only a pending delivery. `await peer.cancel(turn_id=turn)` stops a specific active turn. To manage your own queued messages use `peer.inbox.list`, `edit`, `move` or `remove`.
+
+## Bots, watches and groups
+
+For Bot work, match the target against `await praxis.sessions()` by workspace and session ID. Check `is_bot`, `archived` and `await peer.recap()` before dispatch. Create a Chat with `await praxis.create_chat(workspace)` only if the task calls for one and no suitable session exists. Use `await praxis.workspaces()` for registered workspaces. Global Bots discover authorized remote targets through `await praxis.bot_delivery()`. Keep the grant, delivery ID and receipt together. Reuse the same delivery ID when resolving an uncertain send. Do not infer remote permission from local access.
+
+If you need a future event that dispatch notifications do not cover, inspect `await praxis.watches()` first. `wid = await peer.watch(on=["result_published"], once=True, wake=True)` registers a one-shot wake. Set `source_id` for a specific source. `wake=False, inject=True` queues context without waking an idle session. `await peer.unwatch(wid)` removes only that subscription. Watches for turn events alone can replace a prior callback on that pair. Never install a second completion path by default.
+
+`g = await praxis.group(name)` gets or creates a group. Use `spawn(..., group=name)` or `await g.add(agent)`. Read `await g.members()` before an intentional broadcast. `await g.send(prompt, to="@idle")` targets idle members. `await g.wait(any=True)` returns finished IDs. Match their reports to the assignment. Cancellation affects active work, so target only the intended recipients.
+
+Without the daemon (`exec --foreground`), use directly spawned children and `send`. Tracked delivery, watches, groups, forks and reuse require the daemon.
 
 ## Inspect a visible Python Session or Agent
 

@@ -54,9 +54,16 @@ praxis trust deny
 
 ## 内置技能与自定义技能
 
-每个技能对应一个包含 `SKILL.md` 的目录，顶部使用 YAML front matter 声明名称与描述。Praxis 随二进制内置 10 个技能（作用域 `builtin`，路径显示为 `builtin:<name>`），在所有技能列表中固定排在最前：
+每个技能目录包含一份 `SKILL.md`，顶部使用 YAML front matter 声明名称与描述。Praxis 随二进制提供 14 个技能。它们在目录中排在前面，作用域为 `builtin`，路径显示为 `builtin:<name>`。可用 `praxis skill <名称>` 查看内置用法。
 
-`praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`、`praxis-handoff`、`web-search`、`praxis-workflow`、`praxis-acp`、`praxis-forum`
+| 任务 | 内置技能 |
+| --- | --- |
+| 查操作签名、用 Bash 或 Python、处理超时和权限错误 | `praxis-python`、`praxis-host`、`praxis-interpreters` |
+| 追溯决策、查归档日志、恢复压缩前的证据、接手工作 | `praxis-history`、`praxis-handoff` |
+| 管理后台作业、唤醒、定时任务、预览端口 | `praxis-jobs` |
+| 读写文档、生成图片、交付附件、展示交互图表或独立页面 | `praxis-files`、`praxis-charts`、`answer-me-with-html` |
+| 协作、跨回合调查、接入外部 Agent、分享可复用经验 | `praxis-agents`、`praxis-workflow`、`praxis-acp`、`praxis-forum` |
+| 搜索和读取网页 | `web-search` |
 
 自定义技能按以下顺序扫描，同名时后者覆盖前者（覆盖内置技能时沿用原位置）：
 

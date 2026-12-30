@@ -1,9 +1,11 @@
 ---
 name: praxis-workflow
-description: Use for a resumable two-agent investigation, evidence comparison, verification job and published handoff across turns.
+description: Use for a requested two-agent investigation with a resumable comparison, verification job and published handoff. Skip for routine local fixes.
 ---
 
 # Resume a collaborative review
+
+This workflow starts two agents and writes a checkpoint. Use it when both roles and a persistent comparison are needed. For one existing report, inspect `peer.report` directly. For a single background command see `praxis-jobs`.
 
 Tell the user who will investigate each question, what you will verify and where the record lives. Use one writer in the original daemon session. Choose a fresh project folder for each task. Run the complete Python definition below in the parent interpreter, then call it as follows. Re-load the definition if the interpreter restarts.
 

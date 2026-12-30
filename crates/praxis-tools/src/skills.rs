@@ -511,6 +511,9 @@ mod tests {
             seen,
             [
                 ("praxis-python", "builtin"),
+                ("praxis-history", "builtin"),
+                ("praxis-jobs", "builtin"),
+                ("praxis-files", "builtin"),
                 ("praxis-agents", "global"),
                 ("praxis-host", "builtin"),
                 ("praxis-interpreters", "builtin"),

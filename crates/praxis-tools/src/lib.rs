@@ -14,10 +14,22 @@ pub mod web;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Embedded built-in skills available in both `local` and `--no-default-features` builds.
-pub const BUILTIN_SKILLS: [(&str, &str); 11] = [
+pub const BUILTIN_SKILLS: [(&str, &str); 14] = [
     (
         "praxis-python",
         include_str!("../../../src/skills/builtin/praxis-python/SKILL.md"),
+    ),
+    (
+        "praxis-history",
+        include_str!("../../../src/skills/builtin/praxis-history/SKILL.md"),
+    ),
+    (
+        "praxis-jobs",
+        include_str!("../../../src/skills/builtin/praxis-jobs/SKILL.md"),
+    ),
+    (
+        "praxis-files",
+        include_str!("../../../src/skills/builtin/praxis-files/SKILL.md"),
     ),
     (
         "praxis-agents",

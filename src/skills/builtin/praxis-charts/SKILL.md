@@ -11,6 +11,21 @@ Keep formulas and diagrams at the top level (outside lists and blockquotes) when
 
 Prefer inline cards for interactive answers. Reserve standalone HTML for an explicit deliverable. For data plots, use chart data directly and avoid paid image generation.
 
+| Intent | Presentation |
+| --- | --- |
+| A small fixed comparison | Ordinary Markdown table |
+| Find, sort or compare rows | `table` with consistent columns and explicit units |
+| Compare categories or change over time | `chart` with bars for categories or ordered lines for trends |
+| Explore assumptions | `calculator` with labeled bounds and a starting value |
+| Learn, track or prepare a reply | `quiz`, `checklist` or `choice` |
+| Collect a required answer during execution | `praxis.ui.select`, `praxis.ui.form` or ACP `praxis_ask_user` if available |
+
+Use real values or mark illustrative data clearly. Preserve missing values in a table. Never replace them with zeros to make a plot render. On a text-only surface give the conclusion and a readable table. Keep JSON valid with quoted keys, equal row widths and no comments or trailing commas.
+
+```praxis
+{"type":"table","title":"Example measurements","columns":["Run","Latency (ms)","Warm cache"],"rows":[["A",120,false],["B",null,true]]}
+```
+
 When the user benefits from exploring a comparison, changing inputs or picking a follow-up, write a short takeaway and one fenced `praxis` JSON object. Use the user's language for labels, meaningful units and real data or clearly marked illustrative inputs. No extra tool call is required. Keep code examples in regular language fences. A simple answer needs no card.
 
 ```praxis
