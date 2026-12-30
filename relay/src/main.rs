@@ -44,6 +44,7 @@ enum Cli {
 #[serde(deny_unknown_fields)]
 struct Config {
     bind: SocketAddr,
+    public_bind: Option<SocketAddr>,
     state_dir: PathBuf,
     app_origins: Vec<String>,
     max_routes: Option<usize>,
@@ -62,10 +63,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let Cli::Serve { config } = Cli::parse();
     let config: Config = toml::from_str(&fs::read_to_string(config)?)?;
     let registration_token = std::env::var("PRAXIS_RELAY_REGISTRATION_TOKEN").ok();
-    let app = router(&config, registration_token)?;
+    let (host, public) = routers(&config, registration_token)?;
     let listener = TcpListener::bind(config.bind).await?;
     eprintln!("praxis-relay listening on {}", listener.local_addr()?);
-    axum::serve(listener, app).await?;
+    if let Some(addr) = config.public_bind {
+        let browser = TcpListener::bind(addr).await?;
+        eprintln!("praxis-relay browser listener on {}", browser.local_addr()?);
+        tokio::try_join!(axum::serve(listener, host), axum::serve(browser, public))?;
+    } else {
+        axum::serve(listener, host).await?;
+    }
     Ok(())
 }
 
@@ -82,7 +89,10 @@ fn app_origin(raw: &str) -> Result<HeaderValue, Box<dyn Error>> {
     Ok(raw.parse()?)
 }
 
-fn router(config: &Config, registration_token: Option<String>) -> Result<Router, Box<dyn Error>> {
+fn routers(
+    config: &Config,
+    registration_token: Option<String>,
+) -> Result<(Router, Router), Box<dyn Error>> {
     let origins = config
         .app_origins
         .iter()
@@ -98,6 +108,12 @@ fn router(config: &Config, registration_token: Option<String>) -> Result<Router,
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, SEQUENCE]);
 
     fs::create_dir_all(&config.state_dir)?;
+    let registration_token = registration_token.filter(|v| !v.trim().is_empty());
+    if registration_token.is_none() {
+        eprintln!(
+            "Registration disabled. Set PRAXIS_RELAY_REGISTRATION_TOKEN to register new hosts."
+        );
+    }
     let relay = Relay {
         registration_token,
         registry: Arc::new(Mutex::new(Registry::open(
@@ -116,35 +132,59 @@ fn router(config: &Config, registration_token: Option<String>) -> Result<Router,
         }
     });
 
-    Ok(Router::new()
-        .route("/v1/register", post(register))
-        .route("/v1/control", get(control))
-        .route("/v1/open", post(open).layer(DefaultBodyLimit::max(1024)))
+    // Both listeners share the same ticket queues. Only the host listener owns
+    // registration and control. Keep a single listener when public_bind is absent.
+    let data = Router::new()
         .route("/v1/down", get(down))
-        .route("/v1/up", post(up).layer(DefaultBodyLimit::max(MAX_BATCH)))
-        .layer(middleware::from_fn(move |req: Request, next: Next| {
-            let allowed = req
-                .headers()
-                .get(header::ORIGIN)
-                .is_none_or(|v| origins.contains(v));
-            async move {
-                if !allowed {
-                    return StatusCode::FORBIDDEN.into_response();
+        .route("/v1/up", post(up).layer(DefaultBodyLimit::max(MAX_BATCH)));
+    let browser = data
+        .clone()
+        .route("/v1/open", post(open).layer(DefaultBodyLimit::max(1024)));
+    let host = if config.public_bind.is_some() {
+        data
+    } else {
+        browser.clone()
+    }
+    .route("/v1/register", post(register))
+    .route("/v1/control", get(control));
+    let serve = |router: Router<Relay>| {
+        let origins = origins.clone();
+        router
+            .layer(middleware::from_fn(move |req: Request, next: Next| {
+                let allowed = req
+                    .headers()
+                    .get(header::ORIGIN)
+                    .is_none_or(|v| origins.contains(v));
+                async move {
+                    if !allowed {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
+                    // Axum otherwise dispatches HEAD to GET, consuming the ticket.
+                    if req.method() == Method::HEAD {
+                        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                    }
+                    next.run(req).await
                 }
-                // Axum otherwise dispatches HEAD to GET, consuming the ticket.
-                if req.method() == Method::HEAD {
-                    return StatusCode::METHOD_NOT_ALLOWED.into_response();
-                }
-                let mut response = next.run(req).await;
-                response.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("no-store, no-transform"),
-                );
-                response
-            }
-        }))
-        .layer(cors)
-        .with_state(relay))
+            }))
+            .layer(cors.clone())
+            .layer(middleware::map_response(
+                |mut response: Response| async move {
+                    // Do not expose JSON extractor diagnostics or cache ticket responses.
+                    if response.status().is_client_error() {
+                        *response.body_mut() = Body::empty();
+                        response.headers_mut().remove(header::CONTENT_TYPE);
+                        response.headers_mut().remove(header::CONTENT_LENGTH);
+                    }
+                    response.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("no-store, no-transform"),
+                    );
+                    response
+                },
+            ))
+            .with_state(relay.clone())
+    };
+    Ok((serve(host), serve(browser)))
 }
 
 fn token() -> String {
@@ -163,9 +203,11 @@ async fn register(
     State(relay): State<Relay>,
     headers: HeaderMap,
 ) -> Result<Json<Registration>, StatusCode> {
-    if let Some(required) = &relay.registration_token
-        && bearer(&headers)? != required
-    {
+    let required = relay
+        .registration_token
+        .as_deref()
+        .ok_or(StatusCode::FORBIDDEN)?;
+    if bearer(&headers)? != required {
         return Err(StatusCode::UNAUTHORIZED);
     }
     registry::query(relay.registry, Registry::register)

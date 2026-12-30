@@ -69,7 +69,8 @@ export function messageWriter(
   let writing = false;
 
   async function flush() {
-    writing = true;
+    // Collect synchronous RPC bursts into one POST without a timer.
+    await Promise.resolve();
     while (queue.length) {
       signal.throwIfAborted();
       let size = 0;
@@ -108,6 +109,9 @@ export function messageWriter(
       queue.push(record);
       queued += record.length;
     } while (offset < bytes.length);
-    if (!writing) void flush().catch(close);
+    if (!writing) {
+      writing = true;
+      void flush().catch(close);
+    }
   };
 }

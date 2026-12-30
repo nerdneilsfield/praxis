@@ -139,7 +139,7 @@ export async function connect(
   } as const;
   let connected = false;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  let ping: ReturnType<typeof setInterval> | undefined;
+  let ping: ReturnType<typeof setTimeout> | undefined;
   let timer: ReturnType<typeof setTimeout>;
 
   function close(error: Error) {
@@ -155,7 +155,7 @@ export async function connect(
     "abort",
     () => {
       clearTimeout(timer);
-      clearInterval(ping);
+      clearTimeout(ping);
       void reader?.cancel().catch(() => {});
     },
     { once: true },
@@ -239,17 +239,20 @@ export async function connect(
     ) {
       throw new HostAuthenticationError("主机后量子身份验证失败，请在主机上核对配对信息。");
     }
-    const send = messageWriter(keys.send, post, close, signal);
+    const write = messageWriter(keys.send, post, close, signal);
+    // Outgoing traffic already keeps the peer's download alive, including during pairing.
+    function send(json: string) {
+      write(json);
+      clearTimeout(ping);
+      ping = setTimeout(() => {
+        try {
+          send("");
+        } catch (error) {
+          close(error as Error);
+        }
+      }, 25_000 + Math.random() * 10_000);
+    }
     send(await deviceProof(host, hash, invite));
-
-    // Keep the peer's download alive even while waiting for local approval.
-    ping = setInterval(() => {
-      try {
-        send("");
-      } catch (error) {
-        close(error as Error);
-      }
-    }, 30_000);
     deadline(invite === undefined ? 30_000 : 180_000);
     let result;
     for (;;) {

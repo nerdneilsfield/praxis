@@ -26,8 +26,11 @@ use tokio_util::io::StreamReader;
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 const CHUNK: usize = 60_000;
 const BATCH: usize = 256 * 1024;
-const HEARTBEAT: Duration = Duration::from_secs(25);
 type Keys = Mutex<snow::TransportState>;
+
+fn heartbeat() -> Duration {
+    Duration::from_millis(rand::random_range(25_000..=35_000))
+}
 
 pub(super) fn builder() -> Result<snow::Builder<'static>> {
     Ok(snow::Builder::new(
@@ -63,7 +66,7 @@ async fn download(host: &Host, path: &str, ticket: &str) -> Result<impl AsyncRea
 }
 
 pub(super) async fn control(host: Arc<Host>) -> Result<()> {
-    let mut delay = 1;
+    let mut delay = 1000_u64;
     loop {
         if let Ok(stream) = download(&host, "control", &host.settings.secret).await {
             host.access.lock().unwrap().online = true;
@@ -73,7 +76,7 @@ pub(super) async fn control(host: Arc<Host>) -> Result<()> {
                 tokio::select! {
                     notice=notices.next_line()=>{
                         let Ok(Some(line))=notice else {break};
-                        delay=1;
+                        delay=1000;
                         if line.is_empty(){continue;}
                         let Ok(offer)=serde_json::from_str::<Notice>(&line) else{break};
                         if clients.len()<8 {clients.push(session(&host,offer));}
@@ -87,8 +90,10 @@ pub(super) async fn control(host: Arc<Host>) -> Result<()> {
             access.online = false;
             access.invite = None;
         }
-        tokio::time::sleep(Duration::from_secs(delay)).await;
-        delay = (delay * 2).min(30);
+        // Spread reconnects after a relay outage without exceeding the 30s cap.
+        let wait = rand::random_range(delay / 2..=delay);
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        delay = (delay * 2).min(30_000);
     }
 }
 
@@ -289,7 +294,7 @@ async fn authorize(
     loop {
         tokio::select! {
             result = &mut confirmation => {result??; break;}
-            _ = tokio::time::sleep(HEARTBEAT) => up.send(keys,&[]).await?,
+            _ = tokio::time::sleep(heartbeat()) => up.send(keys,&[]).await?,
         }
     }
     if answer.trim() != "y" {
@@ -394,7 +399,7 @@ async fn session(host: &Host, offer: Notice) -> Result<()> {
                 let line = tokio::select! {
                     result=lines.next_line()=>result?.ok_or("daemon disconnected")?,
                     Some(response)=replies.recv()=>response,
-                    _=tokio::time::sleep(HEARTBEAT)=>String::new(),
+                    _=tokio::time::sleep(heartbeat())=>String::new(),
                 };
                 let mut batch = Vec::new();
                 up.append(&keys, &mut batch, line.as_bytes()).await?;

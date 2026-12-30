@@ -38,7 +38,8 @@ async fn upload(app: &Router, ticket: &str, seq: u64, data: Vec<u8>) -> StatusCo
 #[tokio::test]
 async fn registration_survives_restart_and_tickets_forward_ordered_binary_batches() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config {
+    let mut config = Config {
+        public_bind: None,
         bind: "127.0.0.1:0".parse().unwrap(),
         state_dir: dir.path().into(),
         max_routes: Some(1),
@@ -48,7 +49,7 @@ async fn registration_survives_restart_and_tickets_forward_ordered_binary_batche
             "https://other.example:8443".into(),
         ],
     };
-    let app = router(&config, Some("registration".into())).unwrap();
+    let (app, _) = routers(&config, Some("registration".into())).unwrap();
     for origin in &config.app_origins {
         let preflight = Request::builder()
             .method(Method::OPTIONS)
@@ -80,12 +81,23 @@ async fn registration_survives_restart_and_tickets_forward_ordered_binary_batche
     let registration = json_response(call(&app, register).await).await;
     drop(app);
 
-    let app = router(&config, None).unwrap();
+    config.public_bind = Some("127.0.0.1:0".parse().unwrap());
+    let (app, public) = routers(&config, None).unwrap();
     let register = Request::post("/v1/register").body(Body::empty()).unwrap();
+    assert_eq!(call(&app, register).await.status(), StatusCode::FORBIDDEN);
+    let request = Request::post("/v1/register").body(Body::empty()).unwrap();
+    assert_eq!(call(&public, request).await.status(), StatusCode::NOT_FOUND);
+    let bad = Request::post("/v1/open")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let error = call(&public, bad).await;
+    assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
-        call(&app, register).await.status(),
-        StatusCode::TOO_MANY_REQUESTS
+        error.headers()[header::CACHE_CONTROL],
+        "no-store, no-transform"
     );
+    assert!(to_bytes(error.into_body(), 0).await.unwrap().is_empty());
     let secret = registration["secret"].as_str().unwrap();
     let invalid = Request::get("/v1/control")
         .header(
@@ -95,6 +107,11 @@ async fn registration_survives_restart_and_tickets_forward_ordered_binary_batche
         .body(Body::empty())
         .unwrap();
     assert_eq!(call(&app, invalid).await.status(), StatusCode::UNAUTHORIZED);
+    let private = Request::get("/v1/control")
+        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(call(&public, private).await.status(), StatusCode::NOT_FOUND);
     let mut control = get_stream(&app, "/v1/control", secret).await;
     let open = Request::post("/v1/open")
         .header(header::CONTENT_TYPE, "application/json")
@@ -102,7 +119,7 @@ async fn registration_survives_restart_and_tickets_forward_ordered_binary_batche
             json!({"route": registration["route"]}).to_string(),
         ))
         .unwrap();
-    let browser = json_response(call(&app, open).await).await;
+    let browser = json_response(call(&public, open).await).await;
     let notice = control.next().await.unwrap().unwrap();
     assert!(notice.ends_with(b"\n"));
     let connector: Value = serde_json::from_slice(&notice).unwrap();
@@ -112,17 +129,17 @@ async fn registration_survives_restart_and_tickets_forward_ordered_binary_batche
     assert_ne!(a, b);
 
     assert_eq!(
-        upload(&app, a, 0, vec![0; MAX_BATCH + 1]).await,
+        upload(&public, a, 0, vec![0; MAX_BATCH + 1]).await,
         StatusCode::PAYLOAD_TOO_LARGE
     );
     assert_eq!(
-        upload(&app, a, 0, vec![0xff, 0, 10]).await,
+        upload(&public, a, 0, vec![0xff, 0, 10]).await,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(upload(&app, a, 0, vec![9]).await, StatusCode::CONFLICT);
-    assert_eq!(upload(&app, a, 1, vec![8]).await, StatusCode::NO_CONTENT);
+    assert_eq!(upload(&public, a, 0, vec![9]).await, StatusCode::CONFLICT);
+    assert_eq!(upload(&public, a, 1, vec![8]).await, StatusCode::NO_CONTENT);
     assert_eq!(upload(&app, b, 0, vec![7]).await, StatusCode::NO_CONTENT);
-    let mut first = get_stream(&app, "/v1/down", a).await;
+    let mut first = get_stream(&public, "/v1/down", a).await;
     let mut second = get_stream(&app, "/v1/down", b).await;
     assert_eq!(
         second.next().await.unwrap().unwrap().as_ref(),

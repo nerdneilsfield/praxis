@@ -31,8 +31,8 @@ fn list(state: &Path, settings: &Daemon) -> Reply {
             let config: Settings = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
             Ok(RelaySite {
                 site: site.clone(),
+                relay: config.browser_endpoints().0.to_owned(),
                 name: config.name,
-                relay: config.relay,
                 app: config.app.or_else(|| settings.relay.app_url.clone()),
                 devices: load_devices(&dir)?.into_keys().collect(),
             })

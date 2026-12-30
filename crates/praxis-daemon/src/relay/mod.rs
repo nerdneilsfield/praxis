@@ -49,7 +49,13 @@ enum Action {
         /// HTTP or HTTPS URL for registration, control and uploads (optional port)
         #[arg(long, value_parser = endpoint)]
         relay_url: String,
-        /// Optional HTTP or HTTPS download URL served by the same relay
+        /// Browser relay address for invitations. Defaults to --relay-url.
+        #[arg(long, value_parser = endpoint)]
+        public_url: Option<String>,
+        /// Explicit browser download address. Defaults to --public-url when set.
+        #[arg(long, value_parser = endpoint)]
+        public_down_url: Option<String>,
+        /// Optional connector download address. Shared by browsers unless --public-url is set.
         #[arg(long, value_parser = endpoint)]
         down_url: Option<String>,
         /// Override [relay].app_url for this registration (HTTPS or loopback HTTP)
@@ -108,6 +114,10 @@ fn app_origin(raw: &str) -> std::result::Result<String, String> {
 struct Settings {
     relay: String,
     down: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_down_url: Option<String>,
     app: Option<String>,
     name: String,
     route: String,
@@ -115,6 +125,31 @@ struct Settings {
     private: String,
     signing_seed: String,
     public: String,
+}
+
+impl Settings {
+    fn browser_endpoints(&self) -> (&str, &str) {
+        let relay = self.public_url.as_deref().unwrap_or(&self.relay);
+        // A private download address must never leak into a public invitation.
+        let down = self
+            .public_down_url
+            .as_ref()
+            .or(self.public_url.as_ref())
+            .unwrap_or(&self.down);
+        (relay, down)
+    }
+
+    fn offer(&self, token: &str) -> Value {
+        let (relay, down) = self.browser_endpoints();
+        let mut offer = json!({
+            "v": 2, "relay": relay, "route": self.route, "key": self.public,
+            "invite": token, "name": self.name,
+        });
+        if down != relay {
+            offer["down"] = json!(down);
+        }
+        offer
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -300,6 +335,8 @@ pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> 
     let socket = control_socket(&dir);
     if let Action::Enable {
         relay_url,
+        public_url,
+        public_down_url,
         down_url,
         app_url,
         name,
@@ -324,11 +361,12 @@ pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> 
             eprintln!(
                 "Warning: HTTP exposes the registration token, route secret and connection tickets to the network. Use HTTPS on untrusted networks."
             );
-        } else if down_url
-            .as_deref()
-            .is_some_and(|url| url.starts_with("http://"))
+        } else if [&down_url, &public_url, &public_down_url]
+            .into_iter()
+            .flatten()
+            .any(|url| url.starts_with("http://"))
         {
-            eprintln!("Warning: HTTP downloads expose connection tickets to the network.");
+            eprintln!("Warning: HTTP relay endpoints expose connection tickets to the network.");
         }
         let mut request = http()?.post(format!("{relay_url}/v1/register"));
         if let Ok(token) = std::env::var("PRAXIS_RELAY_REGISTRATION_TOKEN") {
@@ -346,6 +384,8 @@ pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> 
         let mut public = keys.public;
         public.extend_from_slice(&Sha256::digest(signing.public_key().as_ref()));
         let settings = Settings {
+            public_url,
+            public_down_url,
             down: down_url.unwrap_or_else(|| relay_url.clone()),
             relay: relay_url,
             app: app_url,
@@ -417,7 +457,10 @@ pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> 
                 Err(_) => {
                     if matches!(action, Action::Status) {
                         let settings: Settings = serde_json::from_slice(&fs::read(&path)?)?;
-                        println!("Registered · connector offline · {}", settings.relay);
+                        println!(
+                            "Registered · connector offline · {}",
+                            settings.browser_endpoints().0
+                        );
                         return Ok(());
                     }
                     let _lock = lock(&dir)?;
@@ -597,7 +640,7 @@ impl Host {
                     "{} · {} · {} · {} devices",
                     self.settings.name,
                     if access.online { "online" } else { "offline" },
-                    self.settings.relay,
+                    self.settings.browser_endpoints().0,
                     access.devices.len()
                 )
             } else if let Some(id) = cmd["revoke"].as_str() {
@@ -618,17 +661,7 @@ impl Host {
                     Ok(_) if !self.access.lock().unwrap().online => "error relay is offline".into(),
                     Ok(app) => {
                         let token = B64.encode(rand::random::<[u8; 32]>());
-                        let mut offer = json!({
-                            "v": 2,
-                            "relay": self.settings.relay,
-                            "route": self.settings.route,
-                            "key": self.settings.public,
-                            "invite": token,
-                            "name": self.settings.name,
-                        });
-                        if self.settings.down != self.settings.relay {
-                            offer["down"] = json!(self.settings.down);
-                        }
+                        let offer = self.settings.offer(&token);
                         invite = Some(token);
                         format!("{}/#offer={}", app, B64.encode(offer.to_string()))
                     }

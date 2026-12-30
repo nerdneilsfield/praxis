@@ -25,7 +25,6 @@ const PENDING: usize = 4;
 const QUEUE: usize = 8;
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const HEARTBEAT: Duration = Duration::from_secs(15);
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Serialize)]
@@ -87,7 +86,9 @@ impl Lease {
         let state = (rx, self.deadline.clone(), self.closed.clone().drop_guard());
         let data = stream::unfold(state, move |(mut rx, deadline, guard)| async move {
             let bytes = if control {
-                timeout(HEARTBEAT, rx.recv())
+                // Keep idle controls staggered after a fleet reconnect.
+                let heartbeat = Duration::from_millis(rand::random_range(15_000..=25_000));
+                timeout(heartbeat, rx.recv())
                     .await
                     .unwrap_or_else(|_| Some(Bytes::from_static(b"\n")))?
             } else {

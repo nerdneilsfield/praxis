@@ -162,7 +162,7 @@ docker compose up -d
 
 ## 二进制部署 Relay（可选）
 
-从仓库根目录编译工作区（macOS 使用 `scripts/cargo-slot-macos.sh build --release --workspace`，Linux 使用 `scripts/cargo-slot.sh build -j2 --release --workspace`），将 `target/release/praxis-relay` 复制到服务器，并准备配置 `relay.toml`：
+从仓库根目录编译 Relay（macOS 使用 `scripts/cargo-slot-macos.sh build --release -p praxis-relay`，Linux 使用 `scripts/cargo-slot.sh build -j2 --release -p praxis-relay`），将 `target/release/praxis-relay` 复制到服务器，并准备配置 `relay.toml`：
 
 ```toml
 bind = "127.0.0.1:43879"
@@ -176,7 +176,7 @@ max_connections = 128
 PRAXIS_RELAY_REGISTRATION_TOKEN="<你的高熵令牌>" praxis-relay serve --config relay.toml
 ```
 
-> **Warning:** 直接运行二进制时，若未设置 `PRAXIS_RELAY_REGISTRATION_TOKEN`，Relay 会允许匿名注册（Compose 部署默认要求非空令牌）。对外暴露前必须配置相同的注册令牌。
+**升级提醒**　直接运行二进制时，未设置 `PRAXIS_RELAY_REGISTRATION_TOKEN` 或令牌为空白会关闭新注册（HTTP `403`）。已登记的连接器仍可用原有密钥上线。要添加主机，在 Relay 进程和注册命令中配置相同的非空令牌。Compose 默认要求设置令牌。
 
 两种部署方式均限制每分钟最多注册 60 次；登记记录保存在 `routes.sqlite3`，停用主机后原记录仍计入 `max_routes`。
 
@@ -184,10 +184,44 @@ PRAXIS_RELAY_REGISTRATION_TOKEN="<你的高熵令牌>" praxis-relay serve --conf
 
 ### Relay 地址与端口
 
-`--relay-url` 与 `--down-url` 支持 HTTP、HTTPS、自定义端口和路径前缀，必须为服务根地址（不含账号密码、查询参数、片段或末尾 `/v1`）。`--app-url` 须为 HTTPS 来源，仅回环地址允许 HTTP。
+`--relay-url`、`--down-url`、`--public-url` 和 `--public-down-url` 支持 HTTP、HTTPS、自定义端口和路径前缀，必须为服务根地址（不含账号密码、查询参数、片段或末尾 `/v1`）。`--app-url` 须为 HTTPS 来源，仅回环地址允许 HTTP。
 
 - **公网**：使用带可信证书的 HTTPS（如 `https://relay.example:8443`）。浏览器通常会拦截 HTTPS 页面访问公网 HTTP 中继；Chrome 访问内网 HTTP 中继时优先使用私有 IP 或 `.local` 域名并允许本地网络访问。
 - **内网 HTTP 风险**：会话正文仍受端到端加密保护，但纯 HTTP 主地址会向网络暴露注册令牌、路由密钥与连接票据；单独使用 HTTP 下载地址会暴露下载票据。
+
+### 主机与浏览器使用不同入口
+
+只配置 `bind` 时，原有单端口部署继续工作。如果主机能走内网，浏览器需要从公网访问，在同一个 `relay.toml` 增加 `public_bind` 即可分开两个入口。以下示例假设两个 HTTPS 反向代理都运行在 Relay 所在机器上。
+
+```toml
+bind = "127.0.0.1:43879"
+public_bind = "127.0.0.1:43881"
+state_dir = "/var/lib/praxis-relay"
+app_origins = ["https://app.example"]
+```
+
+| 用途 | HTTPS 入口 | 转发端口 | 可用接口 |
+| --- | --- | --- | --- |
+| 主机连接器 | `https://relay.internal.example` | `43879` | 注册、控制、上传、下载 |
+| 浏览器 | `https://relay.example` | `43881` | 建连、上传、下载 |
+
+只将浏览器入口对公网开放。两个端口共用同一进程的路由和连接队列，两个入口的上传、下载均按票据授权。启用 `public_bind` 后，原来指向主机端口的浏览器反代须切换到浏览器端口，主机端口不再接受 `/v1/open`。
+
+用 Docker Compose 时，容器内的两个监听地址应分别为 `0.0.0.0:43879` 和 `0.0.0.0:43881`。在 `compose.yaml` 的 `ports` 下保留原有主机端口映射，再启用 `127.0.0.1:43881:43881`。已有单端口部署无需添加映射。
+
+主机注册示例（`--app-url` 仍指向承载 Web 页面的站点）
+
+```sh
+praxis relay enable --site office \
+  --relay-url https://relay.internal.example \
+  --public-url https://relay.example \
+  --app-url https://app.example
+```
+
+- 主机通过 `--relay-url` 注册、接收控制通知和上传，下载默认使用相同地址，可用 `--down-url` 单独指定。
+- 邀请、设备列表中的站点选项和 `relay status` 显示 `--public-url`。指定后，浏览器下载也默认使用这个地址，主机的 `--down-url` 不会写进邀请。若浏览器另有专用下载域名，传 `--public-down-url https://download.example`。
+- 省略两个 `--public-*` 参数时，邀请沿用主机的主地址和下载地址。两个新参数也适用于多个反向代理共用一个 `bind` 的部署。
+- 已有浏览器书签保存的是配对时的地址。迁移时保留原浏览器域名并修改反代目标即可沿用书签。更换浏览器域名后，需要使用新地址生成邀请并重新配对。
 
 ### 反向代理要求
 
@@ -196,7 +230,9 @@ PRAXIS_RELAY_REGISTRATION_TOKEN="<你的高熵令牌>" praxis-relay serve --conf
 - 允许方法 `OPTIONS`、`GET`、`POST`，透传 `Authorization`、`Content-Type`、`X-Sequence` 请求头。
 - 关闭缓存与响应缓冲，及时发送响应头；请求体上限至少 `256 KiB`，流式连接空闲超时大于 `90 s`。
 - 关闭对上传请求的自动重试，不要记录请求体或 `Authorization` 头，并对注册与建连接口按来源限流。
-- `/v1/up` 接收按序密文，`/v1/down` 返回对端字节流（可代理至独立域名并在主机用 `--down-url` 指定），`/v1/control` 始终走主地址。所有请求必须落到同一个 `praxis-relay` 进程（连接票据与队列仅存于内存）。
+- `/v1/up` 接收按序密文，`/v1/down` 返回对端字节流。`/v1/control` 始终走连接器主地址。所有请求必须落到同一个 `praxis-relay` 进程（连接票据与队列仅存于内存）。
+
+控制流空闲时每隔 15–25 秒发送保活，连接器和浏览器在各自连续 25–35 秒无发送时保活。主机控制流断开后会在 0.5–1 秒内首次重连，随后按指数退避并随机错峰，间隔上限 30 秒。浏览器将同一轮同步发送的小消息合并到同一批次，每批最多 256 KiB。上传确认丢失时关闭连接，不重放已提交的批次。
 
 浏览器把 P-256 私钥与 HKDF 根密钥作为不可导出的 Web Crypto 密钥存入 IndexedDB，但站点脚本仍可派生 ML-DSA 私钥并读取已解密内容，因此务必使用受控 HTTPS 来源并避免引入第三方脚本。中继无需解密即可转发数据，但仍可见连接地址、路由、时间与流量大小。
 
