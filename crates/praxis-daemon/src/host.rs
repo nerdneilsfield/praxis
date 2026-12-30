@@ -212,8 +212,58 @@ pub(crate) fn capabilities(
             .then_some("需要配置 CRW/Firecrawl MCP")
     });
     json!([
+        entry(
+            "output.lines",
+            "await praxis.output.lines(outputId, contains='error', limit=20) — archived output, byte cursor nextOffset",
+            bridge
+        ),
+        entry(
+            "progress",
+            "await praxis.progress(label, current=n, total=count) — update progress in place",
+            bridge
+        ),
+        entry(
+            "notify",
+            "await praxis.notify(text) — session notice without waking the model",
+            bridge
+        ),
+        entry(
+            "ask_user",
+            "await praxis.ask_user(questions) — wait for a required user decision",
+            bridge.or(daemon)
+        ),
+        entry(
+            "ui.select",
+            "await praxis.ui.select(title, options) — wait for selected values",
+            bridge.or(daemon)
+        ),
+        entry(
+            "ui.form",
+            "await praxis.ui.form(title, fields) — wait for named fields",
+            bridge.or(daemon)
+        ),
+        entry(
+            "ui.table",
+            "await praxis.ui.table(columns, rows) — display without asking",
+            bridge
+        ),
+        entry(
+            "ui.panel",
+            "await praxis.ui.panel(title, body=text) — update with await panel.update(body=text)",
+            bridge
+        ),
+        entry(
+            "ui.open_file",
+            "await praxis.ui.open_file(path, mode='source', line=1) — workspace file preview",
+            bridge
+        ),
         entry("process.start", "help(praxis.process.start)", bridge),
         entry("jobs.start", "help(praxis.jobs.start)", bridge.or(daemon)),
+        entry(
+            "jobs.list",
+            "await praxis.jobs.list() — find a persistent job before resuming",
+            daemon
+        ),
         entry("jobs.get", "help(praxis.jobs.get)", daemon),
         entry("jobs.stop", "help(praxis.Job.stop)", daemon.or(control)),
         entry(
@@ -408,6 +458,17 @@ pub(crate) fn capabilities(
             "await praxis.skills.read(name) — workflow instructions",
             None
         ),
+        entry(
+            "context.pin",
+            "await praxis.context.pin(seq) — retain a user message through compaction",
+            bridge
+        ),
+        entry("context.unpin", "await praxis.context.unpin(seq)", bridge),
+        entry(
+            "context.unfold",
+            "await praxis.context.unfold() — restore folded output",
+            bridge
+        ),
         entry("context.status", "await praxis.context.status()", None),
         entry("skills.list", "await praxis.skills.list()", None),
         entry(
@@ -478,6 +539,11 @@ pub(crate) fn capabilities(
         entry(
             "mcp.search",
             "await praxis.mcp.search(query)",
+            bridge.or(mcp)
+        ),
+        entry(
+            "mcp.call",
+            "await praxis.mcp.call(server, tool, **args) — use the selected tool's inputSchema",
             bridge.or(mcp)
         ),
         entry("process.network", "/permissions", bridge.or(network)),
@@ -2473,7 +2539,25 @@ mod tests {
                 .find(|v| v["name"] == name)
                 .unwrap()
         };
-        for name in ["schedule.list", "schedule.runs", "auto.start"] {
+        for name in [
+            "output.lines",
+            "progress",
+            "ui.open_file",
+            "ui.panel",
+            "context.unfold",
+        ] {
+            assert_eq!(find(name)["available"], true, "{name}");
+        }
+        assert_eq!(find("mcp.call")["available"], false);
+        for name in [
+            "schedule.list",
+            "schedule.runs",
+            "auto.start",
+            "ask_user",
+            "ui.select",
+            "ui.form",
+            "jobs.list",
+        ] {
             assert_eq!(find(name)["available"], false, "{name} requires the daemon");
         }
         assert_eq!(find("web.search")["available"], true);
