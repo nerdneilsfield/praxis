@@ -1218,38 +1218,175 @@ impl Timeouts {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        // Edit only value spans, retaining comments and unrelated user settings.
-        #[derive(Default, Deserialize)]
-        struct Document {
-            #[serde(default)]
-            timeouts: BTreeMap<String, toml::Spanned<toml::Value>>,
-        }
-        let mut text = if path.exists() {
-            fs::read_to_string(path)?
+        update_section(path, "timeouts", toml::Table::try_from(self)?, None)
+    }
+}
+
+// Edit value spans so the TUI and workbench preserve comments and unrelated keys.
+#[cfg(feature = "local")]
+fn update_section(
+    path: &Path,
+    section: &str,
+    values: toml::Table,
+    remove: Option<&str>,
+) -> Result<()> {
+    type Fields = BTreeMap<toml::Spanned<String>, toml::Spanned<toml::Value>>;
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Document {
+        timeouts: Fields,
+        model: Fields,
+    }
+    let mut text = if path.exists() {
+        fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+    let doc: Document = toml::from_str(&text)?;
+    let fields = if section == "timeouts" {
+        doc.timeouts
+    } else {
+        doc.model
+    };
+    let mut edits = Vec::new();
+    let mut missing = String::new();
+    for (key, value) in values {
+        if let Some(old) = fields.get(key.as_str()) {
+            edits.push((old.span(), value.to_string()));
         } else {
-            String::new()
-        };
-        let doc: Document = toml::from_str(&text)?;
-        let mut edits = Vec::new();
-        let mut missing = String::new();
-        for (key, value) in toml::Table::try_from(self)? {
-            if let Some(old) = doc.timeouts.get(&key) {
-                edits.push((old.span(), value.to_string()));
-            } else {
-                missing.push_str(&format!("{key} = {value}\n"));
+            missing.push_str(&format!("{key} = {value}\n"));
+        }
+    }
+    if let Some((key, value)) = remove.and_then(|k| fields.get_key_value(k)) {
+        edits.push((key.span().start..value.span().end, String::new()));
+    }
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    for (range, value) in edits {
+        text.replace_range(range, &value);
+    }
+    if !missing.is_empty() {
+        text = insert_into_section(&text, section, &missing)
+            .unwrap_or_else(|| format!("{text}\n[{section}]\n{missing}"));
+    }
+    let _: Global = toml::from_str(&text)?;
+    write_atomic(path, text.as_bytes())
+}
+
+#[cfg(feature = "local")]
+pub fn workbench_defaults(path: &Path) -> Result<praxis_protocol::protocol::WorkbenchDefaults> {
+    let g = read_global(path, true)?;
+    let file = catalog::read_models_file(&path.with_file_name("models.json"))?;
+    let mut fast = BTreeMap::new();
+    for (provider, entry) in file.providers {
+        for model in entry.models {
+            if let Some(value) = model.fast {
+                fast.insert(format!("{provider}/{}", model.id), value);
             }
         }
-        edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
-        for (range, value) in edits {
-            text.replace_range(range, &value);
-        }
-        if !missing.is_empty() {
-            text = insert_into_section(&text, "timeouts", &missing)
-                .unwrap_or_else(|| format!("{text}\n[timeouts]\n{missing}"));
-        }
-        let _: Global = toml::from_str(&text)?;
-        write_atomic(path, text.as_bytes())
     }
+    Ok(praxis_protocol::protocol::WorkbenchDefaults {
+        model: g.model.name,
+        effort: g.model.effort,
+        fallback: g.model.fallback,
+        image: file.images.and_then(|v| v.default),
+        fast,
+        timeouts: serde_json::from_value(serde_json::to_value(g.timeouts)?)?,
+    })
+}
+
+#[cfg(feature = "local")]
+pub fn set_workbench_default(
+    path: &Path,
+    state: &Path,
+    change: praxis_protocol::protocol::DefaultChange,
+) -> Result<()> {
+    use praxis_protocol::protocol::DefaultChange as Change;
+    use serde_json::json;
+    let models = path.with_file_name("models.json");
+    let catalog = || ModelCatalog::load(&models, state).map(|v| v.0);
+    let (key, value) = match change {
+        Change::Model(name) => {
+            if let Some(key) = &name {
+                catalog()?.resolve(key)?;
+            }
+            ("name", name.map(toml::Value::String))
+        }
+        Change::Effort(effort) => {
+            if let Some(value) = &effort {
+                reasoning_effort(value).ok_or("unknown effort")?;
+            }
+            ("effort", effort.map(toml::Value::String))
+        }
+        Change::Fallback(keys) => {
+            let catalog = catalog()?;
+            for key in &keys {
+                catalog.resolve(key)?;
+            }
+            ("fallback", Some(toml::Value::try_from(keys)?))
+        }
+        Change::Timeouts(values) => {
+            let mut timeouts = serde_json::to_value(Timeouts::load(path)?)?;
+            for (field, ms) in values {
+                *timeouts.get_mut(&field).ok_or("unknown timeout")? = json!(ms);
+            }
+            return serde_json::from_value::<Timeouts>(timeouts)?.save(path);
+        }
+        Change::Image(_) | Change::Fast { .. } => {
+            let catalog = catalog()?;
+            let mut file = if models.exists() {
+                serde_json::from_slice(&fs::read(&models)?)?
+            } else {
+                json!({})
+            };
+            match change {
+                Change::Image(Some(key)) => {
+                    if !catalog.images.models.contains_key(&key)
+                        && !key.split_once('/').is_some_and(|(p, id)| {
+                            !id.is_empty() && catalog.images.magpie.iter().any(|v| v == p)
+                        })
+                    {
+                        return Err("unknown image provider or model".into());
+                    }
+                    file["images"]["default"] = json!(key);
+                }
+                Change::Image(None) => {
+                    if let Some(images) = file["images"].as_object_mut() {
+                        images.remove("default");
+                    }
+                }
+                Change::Fast { model, enabled } => {
+                    let (_, spec) = catalog.resolve(&model)?;
+                    let provider = spec.provider.ok_or("expected provider/model")?;
+                    let entries = &mut file["providers"][provider]["models"];
+                    if entries.is_null() {
+                        *entries = json!([]);
+                    }
+                    let entries = entries
+                        .as_array_mut()
+                        .ok_or("expected provider model list")?;
+                    if let Some(entry) = entries.iter_mut().find(|entry| entry["id"] == spec.id) {
+                        if let Some(on) = enabled {
+                            entry["fast"] = json!(on);
+                        } else {
+                            entry.as_object_mut().unwrap().remove("fast");
+                        }
+                    } else if let Some(on) = enabled {
+                        entries.push(json!({"id": spec.id, "fast": on}));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let mut bytes = serde_json::to_vec_pretty(&file)?;
+            bytes.push(b'\n');
+            return write_atomic(&models, &bytes);
+        }
+    };
+    let mut fields = toml::Table::new();
+    if let Some(v) = value {
+        fields.insert(key.to_owned(), v);
+    }
+    let remove = fields.is_empty().then_some(key);
+    update_section(path, "model", fields, remove)
 }
 
 /// Defaults for the session goal.
@@ -5488,6 +5625,42 @@ mod tests {
 
     fn config(root: &Path) -> std::path::PathBuf {
         root.join("config.toml")
+    }
+
+    #[test]
+    fn workbench_model_defaults_round_trip() -> crate::Result<()> {
+        use praxis_protocol::protocol::DefaultChange::*;
+        let dir = tempfile::tempdir()?;
+        let path = config(dir.path());
+        let models = path.with_file_name("models.json");
+        fs::write(
+            &path,
+            "[model]\neffort = \"low\" # keep\n[agents]\nmax_running = 3\n",
+        )?;
+        fs::write(
+            &models,
+            r#"{"providers":{"demo":{"baseUrl":"https://example.org","api":"openai-responses","models":[{"id":"chat"}],"magpieImages":true}},"images":{"magpie":["demo"]}}"#,
+        )?;
+        let save = |change| super::set_workbench_default(&path, dir.path(), change);
+        save(Model(Some("demo/chat".into())))?;
+        save(Effort(Some("high".into())))?;
+        save(Fast {
+            model: "demo/chat".into(),
+            enabled: Some(true),
+        })?;
+        save(Image(Some("demo/group/art".into())))?;
+        let d = super::workbench_defaults(&path)?;
+        assert_eq!(d.model.as_deref(), Some("demo/chat"));
+        assert!(d.fast["demo/chat"]);
+        assert_eq!(d.image.as_deref(), Some("demo/group/art"));
+        save(Model(None))?;
+        save(Image(None))?;
+        assert!(super::workbench_defaults(&path)?.model.is_none());
+        let catalog = ModelCatalog::load(&models, dir.path())?.0;
+        assert!(catalog.images.default.is_none());
+        assert_eq!(catalog.images.magpie, ["demo"]);
+        assert!(fs::read_to_string(&path)?.contains("effort = \"high\" # keep"));
+        Ok(())
     }
 
     #[test]

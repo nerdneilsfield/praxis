@@ -506,6 +506,13 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
         handlers::workspace_file_write,
     );
     register_blocking_default(&mut module, "config/show", handlers::config_show);
+    register_blocking_default(&mut module, "config/defaults", handlers::config_defaults);
+    register_blocking(
+        &mut module,
+        "config/setDefault",
+        handlers::config_set_default,
+    );
+    register_blocking_default(&mut module, "models/images", handlers::models_images);
     register_blocking_default(&mut module, "daemon/logs", handlers::daemon_logs);
     register_blocking_default(&mut module, "skills/list", handlers::skills_list);
     register_blocking(&mut module, "skills/read", handlers::skills_read);

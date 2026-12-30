@@ -127,10 +127,7 @@ pub(super) fn run(
     RUNTIME.block_on(async {
         let task = async {
             let Request::ImagesGenerate { prompt, model, reference: index } = req else {
-                let mut models = catalog.images.models.keys().cloned().collect::<Vec<_>>();
-                for provider in &catalog.images.magpie { models.extend(api::magpie_models(catalog, provider).await?); }
-                models.sort();
-                models.dedup();
+                let models = api::list_models(catalog).await?;
                 return Ok(json!({"models":models,"default":catalog.images.default}));
             };
             let key = model.as_ref().or(catalog.images.default.as_ref()).ok_or("请指定 model 或配置 models.json 的 images.default")?;

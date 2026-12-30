@@ -22,6 +22,7 @@ import {
   MessageSquareText,
   Moon,
   Settings,
+  SlidersHorizontal,
   Sparkles,
   Sun,
   Terminal,
@@ -381,6 +382,7 @@ interface WorkbenchMenuProps {
   pinnedAppsCount: number;
   connectionState: ConnectionState;
   connColor: string;
+  onOpenConfig: () => void;
   onOpenAuth: () => void;
   onOpenStatus: () => void;
   onOpenHelp: () => void;
@@ -410,6 +412,7 @@ export const WorkbenchMenu: React.FC<WorkbenchMenuProps> = ({
   onCommand, onPair, onTerminal, onOpenPrompts, onOpenArena, onOpenPinnedApps, onOpenAutomations, pinnedAppsCount,
   connectionState,
   connColor,
+  onOpenConfig,
   onOpenAuth,
   onOpenStatus,
   onOpenHelp,
@@ -526,6 +529,10 @@ export const WorkbenchMenu: React.FC<WorkbenchMenuProps> = ({
                 onClick={() => { setOpen(false);run() }}><Icon size={15}/>{label}{!!count && <span className="ml-auto">{count}</span>}</button>)}
               <h3>连接与系统</h3>
               <button className="menu-row" onClick={() => {setOpen(false);onPair()}}><QrCode size={15}/>配对设备</button>
+              <button className="menu-row" onClick={() => { setOpen(false); onOpenConfig(); }}>
+                <SlidersHorizontal size={15}/>模型与全局配置
+                <span className="mono ml-auto text-[length:var(--meta-size)] text-[var(--text-muted)]">/config</span>
+              </button>
               <div>
               <button
                 type="button"

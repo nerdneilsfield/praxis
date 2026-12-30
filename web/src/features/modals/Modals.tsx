@@ -74,7 +74,8 @@ import { sortByTabOrder } from "../../utils/tabOrder";
 import { collectBusyOrWaitingSessionIds, computeVisibleTabs, workspaceDotColor } from "../../components/TabBar";
 import { SLASH_COMMANDS } from "../chat/slashCommands";
 import { copyText } from "@/utils/clipboard";
-import { ConfigSettings, DaemonStatusView, TimeoutSettings } from "./DaemonStatusView";
+import { GlobalDefaults } from "./GlobalDefaults";
+import { ConfigSettings, DaemonStatusView } from "./DaemonStatusView";
 
 type AuthActionRpc = {
   call: (
@@ -110,38 +111,6 @@ function windowPercent(w: QuotaWindow): number | null {
     return Math.max(0, Math.min(100, ((w.limit - w.remaining) / w.limit) * 100));
   }
   return null;
-}
-
-function parseFailoverChain(
-  fields: Record<string, { value?: unknown; source?: string }> | undefined,
-  rawConfig: Record<string, unknown> | undefined,
-): string[] {
-  const candidate =
-    fields?.["model.fallback"]?.value ??
-    fields?.failover_models?.value ??
-    rawConfig?.failover_models;
-  if (Array.isArray(candidate)) {
-    return candidate.map((x) => String(x).trim()).filter(Boolean);
-  }
-  if (typeof candidate === "string") {
-    const trimmed = candidate.trim();
-    if (!trimmed) return [];
-    if (trimmed.startsWith("[")) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (Array.isArray(parsed)) {
-          return parsed.map((x) => String(x).trim()).filter(Boolean);
-        }
-      } catch {
-        // fall through to CSV split
-      }
-    }
-    return trimmed
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }
-  return [];
 }
 
 const QuotaBars: React.FC<{ snapshot: QuotaSnapshot }> = ({ snapshot }) => {
@@ -455,6 +424,12 @@ export const Modals: React.FC<{
   const { data: configData } = useQuery({
     queryKey: ["config-show", effectiveWorkspace],
     queryFn: () => rpc.call("config/show", { workspace: effectiveWorkspace, sources: true }),
+    enabled: activeModal === "status" && (statusTab === "config" || statusTab === "auth"),
+  });
+
+  const defaults = useQuery({
+    queryKey: ["config-defaults"],
+    queryFn: () => rpc.call("config/defaults", {}),
     enabled: activeModal === "status" && (statusTab === "config" || statusTab === "auth"),
   });
 
@@ -2370,14 +2345,21 @@ export const Modals: React.FC<{
 
           {statusTab === "config" && (
             <div className="max-h-[58dvh] overflow-auto">
-              <ConfigSettings config={configData} />
-              <TimeoutSettings config={configData} />
-              <pre
-                className="mono m-0 whitespace-pre-wrap rounded border p-3 text-[11px] leading-relaxed"
-                style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
-              >
-                {JSON.stringify(configData, null, 2) ?? "加载配置中..."}
-              </pre>
+              {defaults.data ? <GlobalDefaults workspace={effectiveWorkspace} defaults={defaults.data} />
+                : <p role="status">{defaults.error?.message ?? "正在读取全局配置…"}</p>}
+              <details className="mt-4 border-t border-[var(--border-subtle)] pt-3">
+                <summary className="mb-2 cursor-pointer text-sm font-medium">查看生效配置与来源</summary>
+                <ConfigSettings config={configData} />
+              </details>
+              <details className="mt-3">
+                <summary className="mb-2 cursor-pointer text-sm font-medium">查看配置 JSON</summary>
+                <pre
+                  className="mono m-0 whitespace-pre-wrap rounded border p-3 text-[11px] leading-relaxed"
+                  style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
+                >
+                  {JSON.stringify(configData, null, 2) ?? "加载配置中..."}
+                </pre>
+              </details>
             </div>
           )}
 
@@ -2393,7 +2375,7 @@ export const Modals: React.FC<{
               (activeSessionShow as Record<string, unknown> | undefined)?.model ?? "",
             );
             const displayModel = sessionModel || defaultModelName;
-            const failoverModels = parseFailoverChain(fields, rawConfig);
+            const failoverModels = defaults.data?.fallback ?? [];
             const quotas = authData?.quotas ?? [];
 
             const switchActiveAccount = async (providerId: string, accountName: string) => {
@@ -2450,7 +2432,8 @@ export const Modals: React.FC<{
                   style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold">模型与容灾链 (Model & Failover)</span>
+                    <span className="flex-1 font-semibold">模型与容灾链</span>
+                    <button type="button" className="text-[var(--accent)]" onClick={() => setStatusTab("config")}>编辑默认模型</button>
                     <button
                       type="button"
                       onClick={() => void refetchAuth()}
@@ -2488,7 +2471,7 @@ export const Modals: React.FC<{
                       style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
                     >
                       <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-                        容灾备选链 (failover_models)
+                        备用模型顺序
                       </div>
                       {failoverModels.length > 0 ? (
                         <div className="mt-1 flex flex-wrap items-center gap-1">
@@ -2511,7 +2494,7 @@ export const Modals: React.FC<{
                         </div>
                       ) : (
                         <div className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                          未配置容灾备选模型（可在 config.toml 配置）
+                          未配置备用模型
                         </div>
                       )}
                     </div>

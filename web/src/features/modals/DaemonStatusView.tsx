@@ -683,16 +683,6 @@ export const DaemonStatusView: React.FC<{
   );
 };
 
-const timeoutLabels = {
-  acp_connect_ms: "ACP 连接与配置",
-  acp_commands_ms: "ACP 命令目录",
-  acp_idle_ms: "ACP 对话空闲",
-  acp_compact_ms: "ACP 压缩空闲",
-  hook_ms: "Hook",
-  shell_ms: "Shell",
-  goal_check_ms: "目标检查",
-};
-
 type ConfigFieldEntry = {
   value?: unknown;
   source?: string;
@@ -818,31 +808,6 @@ export function ConfigSettings({ config }: { config: unknown }) {
           );
         })}
       </dl>
-    </section>
-  );
-}
-
-export function TimeoutSettings({ config }: { config: unknown }) {
-  const fields = (config as { fields?: Record<string, { value: string }> })?.fields;
-  const entries = Object.entries(timeoutLabels).flatMap(([key, label]) => {
-    const value = fields?.[`timeouts.${key}`]?.value;
-    if (value == null) return [];
-    const ms = Number(value);
-    return [
-      <div key={key} className="flex items-center justify-between gap-3 py-1">
-        <dt>{label}</dt>
-        <dd className="mono m-0" title={`${ms} ms`}>{ms === 0 ? "不限" : `${ms / 1000} 秒`}</dd>
-      </div>,
-    ];
-  });
-  if (!entries.length) return null;
-  return (
-    <section className="mb-3 text-xs">
-      <h3 className="mb-2 text-sm font-semibold">默认超时</h3>
-      <dl className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">{entries}</dl>
-      <p className="mt-2" style={{ color: "var(--text-muted)" }}>
-        在本机 TUI 的 <code>/settings</code> 中修改。ACP 收到进度时重新计时。
-      </p>
     </section>
   );
 }

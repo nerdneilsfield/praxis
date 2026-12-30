@@ -4868,6 +4868,45 @@ fn list_workspace_files(root: &Path) -> Vec<String> {
     files
 }
 
+pub(super) fn config_defaults(
+    svc: &Service,
+    params: super::types::DefaultsParams,
+) -> std::result::Result<super::types::WorkbenchDefaults, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "config/defaults")?;
+    config::global_config_path(svc.settings.config.as_deref())
+        .and_then(|path| config::workbench_defaults(&path))
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+}
+
+pub(super) fn config_set_default(
+    svc: &Service,
+    params: super::types::SetDefaultParams,
+) -> std::result::Result<super::types::WorkbenchDefaults, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "config/setDefault")?;
+    config::global_config_path(svc.settings.config.as_deref())
+        .and_then(|path| {
+            config::set_workbench_default(&path, &svc.state, params.change)?;
+            config::workbench_defaults(&path)
+        })
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+}
+
+pub(super) fn models_images(
+    svc: &Service,
+    params: super::types::DefaultsParams,
+) -> std::result::Result<Vec<String>, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "models/images")?;
+    config::global_config_path(svc.settings.config.as_deref())
+        .and_then(|path| {
+            config::ModelCatalog::load(&path.with_file_name("models.json"), &svc.state)
+        })
+        .and_then(|(catalog, _)| {
+            tokio::runtime::Handle::current()
+                .block_on(crate::provider::images::list_models(&catalog))
+        })
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+}
+
 pub(super) fn config_show(
     svc: &Service,
     params: ConfigShowParams,

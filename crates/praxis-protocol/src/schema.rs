@@ -619,6 +619,25 @@ pub fn document() -> Value {
         .subschema_for::<types::ConfigShowParams>()
         .to_value();
     add("config/show", p, json!({ "type": "object" }));
+    let p = generator
+        .subschema_for::<types::DefaultsParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WorkbenchDefaults>()
+        .to_value();
+    add("config/defaults", p.clone(), r.clone());
+    add(
+        "models/images",
+        p,
+        generator.subschema_for::<Vec<String>>().to_value(),
+    );
+    add(
+        "config/setDefault",
+        generator
+            .subschema_for::<types::SetDefaultParams>()
+            .to_value(),
+        r,
+    );
 
     let p = generator
         .subschema_for::<types::WorkspaceConfigParams>()

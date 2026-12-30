@@ -358,6 +358,34 @@ export type WorkspaceGitActionParams1 =
 export type WorkspacePrActionKind = "create" | "failed_logs" | "merge";
 /**
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "DefaultChange".
+ */
+export type DefaultChange =
+  | {
+      model: string | null;
+    }
+  | {
+      effort: string | null;
+    }
+  | {
+      fallback: string[];
+    }
+  | {
+      image: string | null;
+    }
+  | {
+      fast: {
+        model: string;
+        enabled?: boolean | null;
+      };
+    }
+  | {
+      timeouts: {
+        [k: string]: number;
+      };
+    };
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
  * via the `definition` "ReuseCompact".
  */
 export type ReuseCompact = "auto" | "always" | "never";
@@ -2767,6 +2795,37 @@ export interface ConfigEnvParams {
   log_stdout?: string | null;
 }
 /**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "DefaultsParams".
+ */
+export interface DefaultsParams {
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkbenchDefaults".
+ */
+export interface WorkbenchDefaults {
+  model?: string | null;
+  effort?: string | null;
+  fallback: string[];
+  image?: string | null;
+  fast: {
+    [k: string]: boolean;
+  };
+  timeouts: {
+    [k: string]: number;
+  };
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SetDefaultParams".
+ */
+export interface SetDefaultParams {
+  origin?: Origin | null;
+  change: DefaultChange;
+}
+/**
  * Parameters for `skills/list` and `mcp/list`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -5140,6 +5199,9 @@ export interface RpcMethodMap {
   "workspace/fileReadChunk": { params: WorkspaceFileReadChunkParams; result: WorkspaceFileReadChunkResult };
   "workspace/fileWrite": { params: WorkspaceFileWriteParams; result: WorkspaceFileWriteResult };
   "config/show": { params: ConfigShowParams; result: unknown };
+  "config/defaults": { params: DefaultsParams; result: WorkbenchDefaults };
+  "models/images": { params: DefaultsParams; result: unknown };
+  "config/setDefault": { params: SetDefaultParams; result: WorkbenchDefaults };
   "skills/list": { params: WorkspaceConfigParams; result: unknown };
   "skills/read": { params: SkillsReadParams; result: SkillsReadResult };
   "mcp/list": { params: WorkspaceConfigParams; result: unknown };

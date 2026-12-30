@@ -54,6 +54,16 @@ async fn read(req: RequestBuilder, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub async fn list_models(catalog: &ModelCatalog) -> Result<Vec<String>> {
+    let mut models = catalog.images.models.keys().cloned().collect::<Vec<_>>();
+    for provider in &catalog.images.magpie {
+        models.extend(magpie_models(catalog, provider).await?);
+    }
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
 pub async fn magpie_models(catalog: &ModelCatalog, provider: &str) -> Result<Vec<String>> {
     let rt = catalog.image_runtime(provider, "")?;
     let (_, base) = runtime_model_url(&rt)?;

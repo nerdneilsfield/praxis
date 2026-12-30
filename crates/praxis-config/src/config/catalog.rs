@@ -1164,7 +1164,7 @@ pub(super) fn read_models_file_optional(path: &Path) -> ModelsFile {
     }
 }
 
-fn read_models_file(path: &Path) -> Result<ModelsFile> {
+pub(super) fn read_models_file(path: &Path) -> Result<ModelsFile> {
     match fs::read_to_string(path) {
         Ok(text) => super::parse_models_file(path, &text, true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ModelsFile::default()),

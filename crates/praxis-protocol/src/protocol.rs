@@ -1345,6 +1345,41 @@ pub struct SessionUploadStatusResult {
     pub size: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DefaultsParams {
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbenchDefaults {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub fallback: Vec<String>,
+    pub image: Option<String>,
+    pub fast: std::collections::BTreeMap<String, bool>,
+    pub timeouts: std::collections::BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultChange {
+    Model(Option<String>),
+    Effort(Option<String>),
+    Fallback(Vec<String>),
+    Image(Option<String>),
+    Fast {
+        model: String,
+        enabled: Option<bool>,
+    },
+    Timeouts(std::collections::BTreeMap<String, u64>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SetDefaultParams {
+    pub origin: Option<Origin>,
+    pub change: DefaultChange,
+}
+
 /// Parameters for `models/list`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ModelsListParams {

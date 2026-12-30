@@ -2737,6 +2737,7 @@ export const App: React.FC = () => {
         onTerminal={() => { leaveSidebarBot(); void createStandaloneTerminal(); }}
         onOpenPrompts={() => window.dispatchEvent(new CustomEvent("praxis:open-prompts"))} onOpenArena={() => setArenaOpen(true)}
         onOpenPinnedApps={() => setPinnedAppsOpen(true)} onOpenAutomations={() => setAutomationsOpen(true)}
+        onOpenConfig={() => { leaveSidebarBot(); openStatusTab("config"); }}
         onOpenAuth={() => { leaveSidebarBot(); openStatusTab("auth"); }}
         onOpenStatus={() => setActiveModal("status")}
         onOpenHelp={() => setShortcutsOpen(true)}
