@@ -2213,6 +2213,8 @@ struct ModelsFile {
 #[serde(default, rename_all = "camelCase")]
 struct ProviderEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
+    magpie_images: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     base_url: Option<String>,
@@ -2935,7 +2937,7 @@ const GLOBAL_TOP_LEVEL_KEYS: &[&str] = &[
 #[cfg(feature = "local")]
 const PROJECT_TOP_LEVEL_KEYS: &[&str] = &["memory", "hooks"];
 #[cfg(feature = "local")]
-const MODELS_TOP_LEVEL_KEYS: &[&str] = &["$schema", "providers"];
+const MODELS_TOP_LEVEL_KEYS: &[&str] = &["$schema", "providers", "images"];
 
 fn warn_unknown_top_level<'a>(
     path: &Path,
@@ -3736,6 +3738,12 @@ impl ModelCatalog {
             self.images = images;
         }
         for (provider_id, provider) in file.providers {
+            if mode == MergeMode::User
+                && provider.magpie_images == Some(true)
+                && !self.images.magpie.contains(&provider_id)
+            {
+                self.images.magpie.push(provider_id.clone());
+            }
             model_count += self.merge_provider(path, provider_id, provider, mode, &mut seen)?;
         }
         Ok(model_count)

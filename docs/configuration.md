@@ -413,6 +413,8 @@ Praxis 按 `api` 选择请求字段，保留原模型 ID 和推理强度。通�
 | `google-generative-ai` | `generateContent` 只取最终图片，跳过思考草稿 |
 | `google-interactions` | `/interactions` 读取最终 `model_output` 中的图片 |
 
+使用新版 `magpie-praxis` 插件时，插件在自己的 provider 中写入 `"magpieImages": true`。Praxis 将它加入 `images.magpie` 的有效列表，保留已有网关和默认图片模型。手工配置时，指定 `images.magpie` 或 provider 的 `magpieImages` 任一项即可。
+
 Magpie 复用已配置的网关 provider，其 `baseUrl` 应指向 `/v1`。`await praxis.images.models()` 按需查询 `GET /v1/models?kind=image`。例如网关返回 `group/art`，则在 Praxis 里指定 `magpie/group/art`，发往网关的 ID 仍是 `group/art`。显式配置的静态路由按 `images.models` 直接调用。
 
 `await praxis.capabilities('images')` 显示当前权限、静态路由和默认值。它不会试用密钥或验证上游配额。仅在受信任工作区、允许写入和联网的原生会话中使用。远程 Bridge 来源、其他会话代发和钩子不能直接调用。修改配置后用 `/reload` 刷新。

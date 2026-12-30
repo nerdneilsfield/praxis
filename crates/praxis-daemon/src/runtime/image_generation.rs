@@ -178,8 +178,13 @@ mod tests {
             then.json_body(json!({"data":[{"b64_json":input.data}],"usage":{"input_tokens":12}}));
         });
         let path = root.path().join("models.json");
-        std::fs::write(&path,json!({"providers":{"gateway":{"apiKey":"sample","baseUrl":server.url("/v1")}},"images":{"default":"gateway/group/alpha","magpie":["gateway"]}}).to_string()).unwrap();
+        let models = json!({
+            "providers":{"gateway":{"apiKey":"sample","baseUrl":server.url("/v1"),"magpieImages":true}},
+            "images":{"default":"gateway/group/alpha","magpie":["other"]}
+        });
+        std::fs::write(&path, models.to_string()).unwrap();
         let (catalog, _) = ModelCatalog::load(&path, root.path()).unwrap();
+        assert_eq!(catalog.images.magpie, ["other", "gateway"]);
         assert!(!catalog.contains("gateway/group/alpha"));
         let mut config = SessionConfig::default();
         config.sandbox.mode = SandboxMode::WorkspaceWrite;
