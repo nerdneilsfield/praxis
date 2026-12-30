@@ -1,3 +1,4 @@
+import { renderHighlightedSnippet } from "../../components/SearchSnippet";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -25,6 +26,7 @@ import {
   Search,
   Terminal as TerminalIcon,
   Trash2,
+  X,
 } from "lucide-react";
 import { chatMarkdown, downloadMarkdown, readChatMessages } from "../chat/chatMarkdown";
 import { WorkspaceTrustDefault } from "../overview/Permissions";
@@ -163,7 +165,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
   const [selected, setSelected] = useState<string[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [filter, setFilter] = useState("");
-  const { storage } = useConnection();
+  const { storage, sync } = useConnection();
   const collapsedKey = `${storageKey}:collapsed`;
   const [collapsed, setCollapsed] = useState(() => loadStringArray(storage, collapsedKey));
   const [hiddenMatches, setHiddenMatches] = useState<string[]>([]);
@@ -328,7 +330,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
     queryFn: () => rpc.call("workspace/list", {}),
   });
 
-  const { data: sessionsData, isLoading } = useQuery({
+  const { data: sessionsData, isLoading, isError: listFailed } = useQuery({
     queryKey: ["sessions", "with-archived"],
     queryFn: () => rpc.call("sessions/list", { all: true, include_archived: true }),
   });
@@ -490,6 +492,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
   const pinnedSet = useMemo(() => new Set(pinnedSessions), [pinnedSessions]);
 
   const {
+    scopeIds,
     pinnedRoots,
     pinnedChildrenByParent,
     grouped,
@@ -504,14 +507,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
       if (selectedWorkspace && s.project !== selectedWorkspace && s.workspace !== selectedWorkspace) {
         return false;
       }
-      if (!q) return true;
-      return (
-        (s.name ?? "").toLowerCase().includes(q) ||
-        (s.title ?? "").toLowerCase().includes(q) ||
-        s.session_id.toLowerCase().includes(q) ||
-        s.workspace.toLowerCase().includes(q) ||
-        (s.backend_profile ?? "").toLowerCase().includes(q)
-      );
+      return true;
     });
 
     const unarchivedBase = baseFiltered.filter((s) => !s.archived_at);
@@ -550,7 +546,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
       }
     }
 
-    const visible =
+    const scoped =
       sidebarFilter === "archived"
         ? archivedBase
         : sidebarFilter === "active"
@@ -559,6 +555,16 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
             ? unarchivedBase.filter((s) => pinnedSet.has(s.session_id))
             : unarchivedBase;
 
+    const visible = scoped.filter((s) => {
+      if (!q) return true;
+      return (
+        (s.name ?? "").toLowerCase().includes(q) ||
+        (s.title ?? "").toLowerCase().includes(q) ||
+        s.session_id.toLowerCase().includes(q) ||
+        s.workspace.toLowerCase().includes(q) ||
+        (s.backend_profile ?? "").toLowerCase().includes(q)
+      );
+    });
     const visibleIds = new Set(visible.map((s) => s.session_id));
     const pinnedRootsList: SessionSummary[] = [];
     const pinnedChildren = new Map<string, SessionSummary[]>();
@@ -619,6 +625,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
     }
 
     return {
+      scopeIds: scoped.map(s => s.session_id).sort(),
       pinnedRoots: pinnedRootsList,
       pinnedChildrenByParent: pinnedChildren,
       grouped: Array.from(byProject.entries()),
@@ -639,6 +646,21 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
     pinnedSet,
     pinnedSessions,
   ]);
+
+  const keyword = filter.trim();
+  const [debounced, setDebounced] = useState("");
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebounced(keyword), 300);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
+  const messages = useQuery({
+    queryKey: ["sidebar-messages", storageKey, keyword, scopeIds],
+    enabled: searching && debounced === keyword && scopeIds.length > 0,
+    queryFn: () => rpc.call("session/search", {
+      query: keyword, scope: { session_ids: scopeIds }, kinds: ["question", "answer"], limit: 30,
+    }),
+    retry: false,
+  });
 
   const handlePickLocalDirectory = async () => {
     if (!localDesktop) return;
@@ -1632,7 +1654,16 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
       <div className="library-filters">
         <div className="library-search">
           <Search size={15} />
-          <input type="search" value={filter} onChange={e => { setFilter(e.target.value); setHiddenMatches([]); }} placeholder="筛选会话" aria-label="筛选会话" />
+          <input type="text" role="searchbox" value={filter}
+            onChange={e => { setFilter(e.target.value); setHiddenMatches([]); }}
+            onKeyDown={e => {
+              if (e.key === "Escape" && !e.nativeEvent.isComposing && filter) {
+                e.preventDefault();
+                e.stopPropagation();
+                setFilter("");
+              }
+            }} placeholder="搜索会话或消息" aria-label="搜索会话或消息" />
+          {filter && <button aria-label="清除搜索" onClick={() => setFilter("")}><X size={15} /></button>}
           <button title="搜历史 (⌘ / Ctrl Shift F)" aria-label="搜历史" onClick={() => {
             leaveSidebarBot();
             setActiveModal("search");
@@ -1736,7 +1767,8 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
             })}
           </section>
         )}
-        {isLoading ? (
+        {searching && <h3 className="px-2 py-1 text-xs font-medium">会话</h3>}
+        {listFailed ? <p role="alert" className="p-2">会话列表加载失败</p> : isLoading ? (
           <div className="space-y-2 p-2">
             {[1, 2, 3, 4].map((i) => (
               <div
@@ -1748,7 +1780,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
           </div>
         ) : pinnedRoots.length === 0 && grouped.length === 0 ? (
           <div className="space-y-2 p-4 text-center text-xs leading-relaxed" style={{ color: "var(--text-muted)" }}>
-            {workspaces.length === 0 && remoteHost ? (
+            {searching && scopeIds.length ? "没有匹配的会话" : searching && !allSessions.length ? "暂无会话" : workspaces.length === 0 && remoteHost ? (
               "暂无可用工作区。可在启动时传入 --workspace <远程路径>，或在远端执行 praxis trust allow。"
             ) : sidebarFilter === "active" ? (
               <>
@@ -1861,6 +1893,28 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
               </div>
             ))}
           </>
+        )}
+        {searching && scopeIds.length > 0 && !listFailed && (
+          <section aria-label="消息记录" className="mt-2 border-t border-[var(--border-subtle)] pt-2 text-[13px]">
+            <h3 className="px-2 py-1 text-xs font-medium">消息记录</h3>
+            {messages.isError ? <p role="alert" className="p-2">消息搜索失败，{messages.error.message}</p>
+              : !messages.data ? <p role="status" className="p-2">正在搜索消息…</p>
+              : !messages.data.items.length ? <p role="status" className="p-2">没有匹配的消息</p>
+              : messages.data.items.map(hit => (
+                <button key={hit.cursor} className="block w-full rounded-lg p-2 text-left hover:bg-[var(--bg-hover)]"
+                  onClick={() => {
+                    leaveSidebarBot();
+                    if (window.innerWidth < 768) setSidebarOpen(false);
+                    void sync.jumpToSeq(hit.session_id, hit.seq);
+                  }}>
+                  <span className="flex items-center gap-1 text-xs text-[var(--text-secondary)]">
+                    <span className="flex-1 truncate">{hit.name || hit.session_id.slice(0, 8)}</span>
+                    <time dateTime={hit.at}>{hit.at.slice(0, 16).replace("T", " ")}</time>
+                  </span>
+                  <span className="line-clamp-3 break-words">{renderHighlightedSnippet(hit.snippet, hit.match_ranges)}</span>
+                </button>
+              ))}
+          </section>
         )}
       </div>
 
