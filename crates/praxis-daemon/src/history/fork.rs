@@ -116,6 +116,7 @@ impl History {
         let target_workspace = &result.workspace;
         let project = &result.project;
         let session = &result.session_id;
+        let manual_name = name.is_some();
         let generated = if name.is_none() {
             crate::nickname::allocate(tx, None)?
         } else {
@@ -123,10 +124,10 @@ impl History {
         };
         let name = name.or(generated.as_deref());
         let inserted = tx.execute(
-            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session,name) \
-             SELECT ?1,?2,?3,config,snapshot_id,NULL,?5 FROM sessions WHERE id=?4 \
+            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session,name,manual_name) \
+             SELECT ?1,?2,?3,config,snapshot_id,NULL,?5,?6 FROM sessions WHERE id=?4 \
              ON CONFLICT(name) WHERE name IS NOT NULL DO NOTHING",
-            params![session, target_workspace, project, self.session, name],
+            params![session, target_workspace, project, self.session, name, manual_name],
         )?;
         if let Some(name) = name
             && inserted == 0

@@ -167,7 +167,7 @@ pub(crate) fn allocate(tx: &Connection, parent: Option<&str>) -> Result<Option<S
     }
     let wanted: HashSet<&str> = candidates.iter().map(String::as_str).collect();
     let mut stmt = tx.prepare(
-        "SELECT id, name FROM sessions WHERE name IS NOT NULL \
+        "SELECT id, name FROM sessions WHERE name IS NOT NULL AND manual_name=0 \
          ORDER BY COALESCE((SELECT MAX(rowid) FROM events WHERE session_id=sessions.id),0), rowid",
     )?;
     let mut rows = stmt.query([])?;
@@ -182,7 +182,9 @@ pub(crate) fn allocate(tx: &Connection, parent: Option<&str>) -> Result<Option<S
     };
     drop(rows);
     drop(stmt);
-    let (id, name) = found.ok_or("nickname candidates are taken but no session holds one")?;
+    let Some((id, name)) = found else {
+        return Ok(None);
+    };
     tx.execute("UPDATE sessions SET name=NULL WHERE id=?1", [&id])?;
     Ok(Some(name))
 }
@@ -192,6 +194,34 @@ pub(crate) fn allocate(tx: &Connection, parent: Option<&str>) -> Result<Option<S
 pub(crate) fn fill_missing(state: &std::path::Path) -> Result<()> {
     let mut db = crate::history::connect(state)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Only legacy rows lack provenance. Require the actual parent prefix for child nicknames.
+    let legacy = tx
+        .prepare(
+            "SELECT s.id, s.name, p.name, s.bot_instructions IS NOT NULL FROM sessions s
+             LEFT JOIN sessions p ON p.id=s.parent_session
+             WHERE s.manual_name IS NULL AND s.name IS NOT NULL",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, name, parent, bot) in legacy {
+        let generated = name.rsplit_once('-').is_some_and(|(base, word)| {
+            match parent.as_deref() {
+                Some(prefix) => base == prefix && PLANTS.contains(&word),
+                None => FRUITS.contains(&base) && ANIMALS.contains(&word),
+            }
+        });
+        tx.execute(
+            "UPDATE sessions SET manual_name=?2 WHERE id=?1",
+            rusqlite::params![id, bot || !generated],
+        )?;
+    }
     let missing=tx.prepare("SELECT id FROM sessions WHERE name IS NULL AND parent_session IS NULL AND bot_instructions IS NULL AND archived_at IS NULL ORDER BY rowid DESC")?
         .query_map([],|row|row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     if !missing.is_empty() {
@@ -199,7 +229,7 @@ pub(crate) fn fill_missing(state: &std::path::Path) -> Result<()> {
         use rand::seq::SliceRandom;
         free.shuffle(&mut rand::rng());
         for (id, name) in missing.into_iter().zip(free) {
-            tx.execute("UPDATE sessions SET name=?2 WHERE id=?1", [id, name])?;
+            tx.execute("UPDATE sessions SET name=?2, manual_name=0 WHERE id=?1", [id, name])?;
         }
     }
     tx.commit()?;

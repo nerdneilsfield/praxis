@@ -88,6 +88,13 @@ fn task_title(text: &str) -> String {
 }
 
 impl TurnStream {
+    fn set_phase(&mut self, phase: &str) {
+        if self.view.phase != phase {
+            self.view.phase_started_at = crate::schedule::now_millis();
+            phase.clone_into(&mut self.view.phase);
+        }
+    }
+
     fn delta(&mut self, delta: &Delta<'_>) {
         self.view.retry = None;
         let phase = match delta {
@@ -101,14 +108,13 @@ impl TurnStream {
             }
             Delta::ToolCall => "tool_call",
         };
-        self.view.phase.clear();
-        self.view.phase.push_str(phase);
+        self.set_phase(phase);
     }
 
     fn event(&mut self, event: &Event) {
         let view = &mut self.view;
         let payload = &event.payload;
-        view.phase = match event.kind.as_str() {
+        let phase = match event.kind.as_str() {
             "agent_report" => {
                 let mut parts = Vec::new();
                 for (key, label) in [
@@ -178,13 +184,20 @@ impl TurnStream {
             "execution_started" => {
                 view.calls += 1;
                 view.tool = payload["tool"].as_str().map(str::to_owned);
-                view.command = payload["command"].as_str().map(str::to_owned);
+                view.command = payload["command"]
+                    .as_str()
+                    .or_else(|| payload["path"].as_str())
+                    .or_else(|| payload["file"].as_str())
+                    .map(str::to_owned);
                 view.execution_id = payload["execution_id"].as_str().map(str::to_owned);
                 view.retry = None;
                 view.progress = None;
                 "executing"
             }
             "execution_finished" => {
+                if view.execution_id.as_deref() != payload["execution_id"].as_str() {
+                    return;
+                }
                 view.tool = None;
                 view.command = None;
                 view.execution_id = None;
@@ -207,8 +220,8 @@ impl TurnStream {
                 return;
             }
             _ => return,
-        }
-        .into();
+        };
+        self.set_phase(phase);
     }
 }
 
@@ -238,14 +251,16 @@ impl Drop for Turn {
 
 impl Turn {
     fn new(id: String, steerable: bool, depth: u32) -> Arc<Self> {
-        LAST_ACTIVITY.store(crate::schedule::now_millis(), Ordering::Relaxed);
+        let started_at = crate::schedule::now_millis();
+        LAST_ACTIVITY.store(started_at, Ordering::Relaxed);
         Arc::new(Self {
             started: Instant::now(),
             children: Mutex::new(Some(Vec::new())),
             stream: Mutex::new(TurnStream {
                 view: TurnProgress {
                     turn_id: id.clone(),
-                    started_at: crate::schedule::now_millis(),
+                    started_at,
+                    phase_started_at: started_at,
                     phase: "waiting".into(),
                     ..Default::default()
                 },
@@ -11048,8 +11063,10 @@ fn drive(
                         sender,
                     )?;
                 }
+                let started_at = turn.stream.lock().unwrap().view.started_at;
                 active.turn_started(
                     &turn.id,
+                    started_at,
                     op.kind(),
                     origin.as_ref(),
                     turn.depth,
@@ -11261,6 +11278,9 @@ impl Decider<'_> {
                 &opened,
                 |event| self.notify(event),
             )?;
+            if let Some(turn) = &guard.active {
+                turn.stream.lock().unwrap().set_phase("decision");
+            }
             guard.decisions.insert(id.clone(), answer);
             guard.decision_summary = Some(stored);
             send_event(&mut guard, &event);
@@ -11395,6 +11415,13 @@ impl Decider<'_> {
             guard.decisions.remove(&id);
             if guard.decisions.is_empty() {
                 guard.decision_summary = None;
+                if let Some(turn) = &guard.active {
+                    let mut stream = turn.stream.lock().unwrap();
+                    if stream.view.phase == "decision" {
+                        let executing = stream.view.execution_id.is_some();
+                        stream.set_phase(if executing { "executing" } else { "waiting" });
+                    }
+                }
             }
             if let Ok(event) = &committed {
                 send_event(&mut guard, event);

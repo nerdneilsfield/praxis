@@ -198,7 +198,7 @@ pub fn create_chat(
     let session = new_id();
     let grant = new_id();
     db.execute("INSERT INTO snapshots(id,session_id,body) SELECT ?1,?1,p.body FROM snapshots p JOIN sessions s ON s.snapshot_id=p.id WHERE s.id=?2",params![session,r.session_id])?;
-    if db.execute("INSERT INTO sessions(id,workspace,project,config,snapshot_id,name) SELECT ?1,workspace,project,config,?1,?2 FROM sessions WHERE id=?3 AND EXISTS(SELECT 1 FROM snapshots WHERE id=?1)",params![session,name,r.session_id])?!=1{return Err("missing template snapshot".into())}
+    if db.execute("INSERT INTO sessions(id,workspace,project,config,snapshot_id,name,manual_name) SELECT ?1,workspace,project,config,?1,?2,0 FROM sessions WHERE id=?3 AND EXISTS(SELECT 1 FROM snapshots WHERE id=?1)",params![session,name,r.session_id])?!=1{return Err("missing template snapshot".into())}
     // A Chat's mode and sandbox overrides live in events, outside sessions.config.
     // Preserve both, without copying conversation, decisions or approvals.
     for kind in ["mode_changed", "sandbox_changed"] {

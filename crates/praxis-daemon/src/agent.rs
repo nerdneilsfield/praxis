@@ -1040,7 +1040,15 @@ impl Session {
             question_id: None,
         });
         let result = self
-            .turn_started(&turn, "message", None, 0, from.map(|id| (id, None)), 0)
+            .turn_started(
+                &turn,
+                crate::schedule::now_millis(),
+                "message",
+                None,
+                0,
+                from.map(|id| (id, None)),
+                0,
+            )
             .and_then(|()| {
                 self.turn_inner(
                     prompt,
@@ -1173,16 +1181,18 @@ impl Session {
 
     /// Record that a turn was registered, before it writes anything else. A
     /// watcher learns from this that a session has work.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn turn_started(
         &mut self,
         turn: &str,
+        started_at: i64,
         kind: &str,
         origin: Option<&Value>,
         depth: u32,
         from: Option<(&str, Option<&str>)>,
         unattended: u32,
     ) -> Result<()> {
-        let mut payload = json!({"kind": kind, "depth": depth, "unattended": unattended});
+        let mut payload = json!({"kind": kind, "depth": depth, "unattended": unattended, "started_at": started_at});
         if let Some(origin) = origin {
             payload["origin"] = origin.clone();
         }

@@ -882,7 +882,7 @@ pub(super) fn bot_update(
     let name = bot_name(&params.name)?;
     let db = history::open_state(&svc.state).map_err(|e| map_op_err(OpError::classify(e)))?;
     let changed = db.execute(
-        "UPDATE sessions SET name=?2, bot_instructions=?3 WHERE id=?1 AND bot_instructions IS NOT NULL",
+        "UPDATE sessions SET name=?2, manual_name=1, bot_instructions=?3 WHERE id=?1 AND bot_instructions IS NOT NULL",
         [&params.session_id, name, params.instructions.trim()],
     ).map_err(|e| map_op_err(OpError::classify(e)))?;
     if changed == 0 {
@@ -1597,6 +1597,7 @@ pub(super) fn sessions_list(
             pending: summary.pending,
             parent: summary.parent,
             name: summary.name,
+            manual_name: row.manual_name,
             group: summary.group,
             backend: summary.backend,
             backend_profile: summary.backend_profile,

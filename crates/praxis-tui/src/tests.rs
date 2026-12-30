@@ -2317,6 +2317,7 @@ fn at_mention_completes_files_and_history_sessions() {
         "src/tui/state.rs".into(),
     ]);
     let summary = |id: &str, name: Option<&str>, title: &str| crate::rpc::types::SessionSummary {
+        manual_name: false,
         activity: None,
         bot_scope: None,
         bot_instructions: None,

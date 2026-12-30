@@ -1107,8 +1107,8 @@ fn import_doc(
         params![snapshot_id, session_id, snapshot],
     )?;
     tx.execute(
-        "INSERT INTO sessions(id, workspace, project, config, snapshot_id, parent_session,name)
-         VALUES (?1, ?2, ?3, ?4, ?5, NULL,?6)",
+        "INSERT INTO sessions(id, workspace, project, config, snapshot_id, parent_session,name,manual_name)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL,?6,0)",
         params![
             session_id,
             ws_str,

@@ -370,6 +370,9 @@ pub enum BotScope {
 /// Summary row for a session in `sessions/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSummary {
+    /// Explicitly named, including names that also occur in the nickname pool.
+    #[serde(default)]
+    pub manual_name: bool,
     /// Short activity preview for running descendants. No response or reasoning text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
@@ -481,6 +484,8 @@ pub struct TurnProgress {
     pub task: Option<String>,
     pub turn_id: String,
     pub started_at: i64,
+    /// Unix milliseconds at the last phase transition, independent of turn start.
+    pub phase_started_at: i64,
     pub phase: String,
     pub text: String,
     pub reasoning: String,

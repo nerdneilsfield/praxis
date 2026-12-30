@@ -624,7 +624,7 @@ impl History {
     /// Give this session a name. A name another session already has is refused.
     pub fn set_name(&self, name: &str) -> Result<()> {
         match self.db.execute(
-            "UPDATE sessions SET name=?2 WHERE id=?1",
+            "UPDATE sessions SET name=?2, manual_name=1 WHERE id=?1",
             params![self.session, name],
         ) {
             Ok(_) => Ok(()),

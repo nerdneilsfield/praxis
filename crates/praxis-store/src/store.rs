@@ -111,7 +111,7 @@ pub struct Watched {
 /// Serializes SQLite schema creation/migration inside this process.
 static MIGRATE: Mutex<()> = Mutex::new(());
 
-const SCHEMA_VERSION: i64 = 37;
+const SCHEMA_VERSION: i64 = 38;
 const MAX_POOLED_DBS: usize = 16;
 const MAX_IDLE_PER_DB: usize = 8;
 const MAX_MIGRATED_KEYS: usize = 128;
@@ -303,7 +303,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 35] = [
+const MIGRATIONS: [&str; 36] = [
     include_str!("../../../migrations/001.sql"),
     include_str!("../../../migrations/002.sql"),
     include_str!("../../../migrations/003.sql"),
@@ -339,6 +339,7 @@ const MIGRATIONS: [&str; 35] = [
     include_str!("../../../migrations/033.sql"),
     include_str!("../../../migrations/034.sql"),
     include_str!("../../../migrations/035.sql"),
+    include_str!("../../../migrations/036.sql"),
 ];
 
 fn open_configured(db_path: &Path) -> Result<Connection> {
@@ -563,7 +564,7 @@ pub fn connect(state: &Path) -> Result<PooledConnection> {
 
 /// The time an event is written: RFC 3339 local time to the second.
 fn now() -> String {
-    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false)
 }
 
 /// A new random id: a lowercase hyphenated UUID.
@@ -1278,6 +1279,8 @@ pub fn read_page(
                AND (kind IN ('turn_finished','turn_failed','turn_cancelled')
                     OR (?3 IS NULL AND kind IN ('user_message','execution_finished'))
                     OR (?3 IS NULL AND ?6 AND kind IN ('turn_started','execution_started','workspace_changed'))
+                    OR (?3 IS NULL AND ?6 AND kind='model_usage' AND payload->>'purpose'='turn'
+                        AND payload->>'first_token_ms' IS NOT NULL)
                     OR (?3 IS NULL AND ?6 AND kind IN ('model_output','todo_updated','acp_compaction')
                         AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND backend='acp'))
                     OR (?3 IS NOT NULL AND kind='model_output'))
@@ -1527,6 +1530,7 @@ fn pending_inbox_count_on(db: &Connection, session: &str, include_retained: bool
 
 /// Summary row together with the per-session list fields fetched on one connection.
 pub struct ListSummary {
+    pub manual_name: bool,
     pub workspace_bot: bool,
     pub bot_instructions: Option<String>,
     pub summary: Summary,
@@ -1549,6 +1553,7 @@ type RawSummaryRow = (
     Option<i64>,
     Option<String>,
     bool,
+    bool,
 );
 
 fn summary_rows(
@@ -1559,7 +1564,7 @@ fn summary_rows(
 ) -> Result<Vec<RawSummaryRow>> {
     let mut stmt = db.prepare(
         "SELECT id, workspace, project, COALESCE((SELECT MAX(seq) FROM events WHERE session_id=sessions.id),0),
-                parent_session, name, group_name, unattended_wakes, backend, backend_profile, archived_at, bot_instructions, workspace_bot
+                parent_session, name, group_name, unattended_wakes, backend, backend_profile, archived_at, bot_instructions, workspace_bot, coalesce(manual_name, name IS NOT NULL)
          FROM sessions WHERE (?2 OR parent_session IS NULL) AND (?1 IS NULL OR project=?1) AND (?3 OR archived_at IS NULL)
          ORDER BY COALESCE((SELECT MAX(rowid) FROM events WHERE session_id=sessions.id),0), rowid",
     )?;
@@ -1579,6 +1584,7 @@ fn summary_rows(
                 r.get::<_, Option<i64>>(10)?,
                 r.get::<_, Option<String>>(11)?,
                 r.get::<_, bool>(12)?,
+                r.get::<_, bool>(13)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1614,8 +1620,7 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
                 backend,
                 backend_profile,
                 archived_at,
-                _,
-                _,
+                ..
             )| {
                 let pending = pending_inbox_count_on(&db, &id, false)?;
                 Ok(Summary {
@@ -1671,6 +1676,7 @@ pub fn list_summaries(
         archived_at,
         bot_instructions,
         workspace_bot,
+        manual_name,
     ) in rows
     {
         if let Some(allowed) = admitted
@@ -1685,6 +1691,7 @@ pub fn list_summaries(
         let limited = max_unattended_wakes.is_some_and(|limit| unattended >= limit)
             && unattended_blocked_on(&db, &id)?;
         out.push(ListSummary {
+            manual_name,
             workspace_bot,
             bot_instructions,
             summary: Summary {
@@ -2244,7 +2251,7 @@ pub fn rename_session(state: &Path, id: &str, name: &str) -> Result<()> {
         return Err("name cannot be empty".into());
     }
     let db = open_state(state)?;
-    match db.execute("UPDATE sessions SET name=?2 WHERE id=?1", params![id, name]) {
+    match db.execute("UPDATE sessions SET name=?2, manual_name=1 WHERE id=?1", params![id, name]) {
         Ok(0) => Err(format!("unknown session {id}").into()),
         Ok(_) => Ok(()),
         Err(error)
@@ -5354,8 +5361,8 @@ impl Session {
             None => (allocate(&tx, parent_session)?, None, false),
         };
         tx.execute(
-            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session,name,bot_instructions,workspace_bot) \
-             VALUES (?1,?2,?3,?4,?1,?5,?6,?7,?8)",
+            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session,name,bot_instructions,workspace_bot,manual_name) \
+             VALUES (?1,?2,?3,?4,?1,?5,?6,?7,?8,?7 IS NOT NULL)",
             params![
                 session,
                 workspace.to_str().ok_or("non UTF-8 workspace")?,
