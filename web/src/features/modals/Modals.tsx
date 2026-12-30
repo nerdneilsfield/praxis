@@ -74,6 +74,7 @@ import { sortByTabOrder } from "../../utils/tabOrder";
 import { collectBusyOrWaitingSessionIds, computeVisibleTabs, workspaceDotColor } from "../../components/TabBar";
 import { SLASH_COMMANDS } from "../chat/slashCommands";
 import { copyText } from "@/utils/clipboard";
+import { ModelFingerprint } from "./ModelFingerprint";
 import { GlobalDefaults } from "./GlobalDefaults";
 import { ConfigSettings, DaemonStatusView } from "./DaemonStatusView";
 
@@ -676,6 +677,14 @@ export const Modals: React.FC<{
   // ============================================================================
   // 1. Raycast/Linear-grade Command Palette powered by `cmdk`
   // ============================================================================
+  if (activeModal === "fingerprint") {
+    return (
+      <ModalShell title="模型指纹" onClose={close}>
+        <ModelFingerprint workspace={effectiveWorkspace} initialProfile={activeSessionSummary?.backend_profile} />
+      </ModalShell>
+    );
+  }
+
   if (activeModal === "external") {
     return (
       <ModalShell title="外部会话 · 当前网关主机" onClose={close} wide>

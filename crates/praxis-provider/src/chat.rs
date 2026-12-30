@@ -565,6 +565,17 @@ impl Provider for Chat {
     }
 
     fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
+        self.respond_inner(request, false)
+    }
+}
+
+impl Chat {
+    /// A measurement must not retry or switch to another candidate on failure.
+    pub fn probe_once(&mut self, request: Value) -> Result<ProviderResponse> {
+        self.respond_inner(request, true)
+    }
+
+    fn respond_inner(&mut self, request: Value, single_attempt: bool) -> Result<ProviderResponse> {
         let turn_id = request["turn_id"].as_str().map(str::to_owned);
         // A request with `"stream": false` (compaction) is not the assistant's answer: nothing streams.
         let quiet = request["stream"] == false;
@@ -867,6 +878,7 @@ impl Provider for Chat {
                             );
                             return Ok(response);
                         }
+                        Err(error) if single_attempt => return Err(error),
                         Err(error) => error,
                     };
                     let Some(failure) = error.downcast_ref::<Failure>() else {

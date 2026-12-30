@@ -12,6 +12,7 @@ pub fn browser_frame(value: &mut Value, surface_url: Option<&str>, device: Optio
             Some(
                 "session/unsubscribe"
                     | "session/btwUnsubscribe"
+                    | "models/fingerprintCancel"
                     | "events/unwatch"
                     | "agent/wait/unwait"
                     | "session/ask/unwait"

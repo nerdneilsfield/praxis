@@ -12,6 +12,7 @@ import {
   ChevronsLeftRight,
   Clock,
   Columns2,
+  Fingerprint,
   FileCode2,
   FileDiff,
   HelpCircle,
@@ -418,6 +419,7 @@ export const WorkbenchMenu: React.FC<WorkbenchMenuProps> = ({
   onOpenHelp,
   onLogout,
 }) => {
+  const setActiveModal = useAppStore(s => s.setActiveModal);
   const detailConfig = useAppStore((s) => s.detailConfig);
   const setDetailPreset = useAppStore((s) => s.setDetailPreset);
   const [open, setOpen] = useState(false);
@@ -523,6 +525,7 @@ export const WorkbenchMenu: React.FC<WorkbenchMenuProps> = ({
                 {icon: Terminal, label:"新建终端标签", run:onTerminal},
                 {icon: MessageSquareText, label:"提示词库", run:onOpenPrompts},
                 {icon: Columns2, label:"Arena 双模型对比", run:onOpenArena},
+                {icon: Fingerprint, label:"模型指纹", run:() => setActiveModal("fingerprint")},
                 {icon: Sparkles, label:"微应用中心", run:onOpenPinnedApps, count:pinnedAppsCount},
                 {icon: Clock, label:"自动化任务", run:onOpenAutomations},
               ].map(({icon: Icon, label, run, count}) => <button type="button" className="menu-row" key={label}

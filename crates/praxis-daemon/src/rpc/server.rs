@@ -250,6 +250,13 @@ struct ConnectionState {
     lagged: tokio::sync::Notify,
 }
 
+struct CancelOnDrop(crate::cancel::Cancellation);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Build the `RpcModule` with Stage 1 methods and subscriptions.
 fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     let mut module = RpcModule::new(svc);
@@ -783,6 +790,53 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
 
     module
         .register_subscription(
+            "models/fingerprint",
+            "models/fingerprintEvent",
+            "models/fingerprintCancel",
+            |params, pending, svc, _| async move {
+                use super::types::{FingerprintEvent, FingerprintParams};
+                let args: FingerprintParams = match params.parse() {
+                    Ok(args) => args,
+                    Err(err) => return pending.reject(err).await,
+                };
+                if let Err(err) =
+                    handlers::reject_remote(args.origin.as_ref(), "models/fingerprint")
+                {
+                    return pending.reject(err).await;
+                }
+                let Ok(sink) = pending.accept().await else {
+                    return;
+                };
+                let cancel = crate::cancel::Cancellation::new();
+                let _guard = CancelOnDrop(cancel.clone());
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(error) =
+                        super::fingerprint::run(&svc, args.action, &cancel, |event| {
+                            tx.send(event)?;
+                            Ok(())
+                        })
+                    {
+                        let _ = tx.send(FingerprintEvent::Error {
+                            message: crate::logging::redact_secrets(&error.to_string())
+                                .into_owned(),
+                        });
+                    }
+                });
+                loop {
+                    tokio::select! {
+                        _ = sink.closed() => break,
+                        event = rx.recv() => {
+                            let Some(event) = event else { break };
+                            if send_notif(&sink, &event).await.is_err() { break; }
+                        }
+                    }
+                }
+            },
+        )
+        .expect("register models/fingerprint");
+    module
+        .register_subscription(
             "session/btwSubscribe",
             "session/btwNotification",
             "session/btwUnsubscribe",
@@ -830,12 +884,6 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                         return;
                     }
                 };
-                struct CancelOnDrop(crate::cancel::Cancellation);
-                impl Drop for CancelOnDrop {
-                    fn drop(&mut self) {
-                        self.0.cancel();
-                    }
-                }
                 let cancel = prepared.cancel.clone();
                 let _cancel_on_drop = CancelOnDrop(cancel.clone());
                 let Ok(sink) = pending.accept().await else {

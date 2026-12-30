@@ -39,6 +39,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "/trust", usage: "/trust [on|off|all on|all off]", desc: "查看或切换项目、主机默认信任", group: "system" },
   { name: "/status", usage: "/status", desc: "查看 Daemon、Bridge 与运行概览", group: "system" },
   { name: "/doctor", usage: "/doctor", desc: "运行环境与配置诊断", group: "system" },
+  { name: "/fingerprint", usage: "/fingerprint", desc: "检测原生模型或临时 ACP 会话的模型指纹", group: "tools" },
   { name: "/config", usage: "/config", desc: "设置默认聊天和生图模型、备用模型与超时，查看生效配置", group: "system" },
   { name: "/skills", usage: "/skills", desc: "查看当前可用 Skills 列表", group: "system" },
   { name: "/mcp", usage: "/mcp", desc: "查看 MCP 服务器与工具状态", group: "system" },
@@ -341,6 +342,9 @@ export async function executeSlashOrBang(
       return true;
     case "/skills":
       store.openStatusTab("skills");
+      return true;
+    case "/fingerprint":
+      store.setActiveModal("fingerprint");
       return true;
     case "/config":
       store.openStatusTab("config");

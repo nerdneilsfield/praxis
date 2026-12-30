@@ -1451,7 +1451,7 @@ pub(crate) fn acp_agent_kind(
     crate::acp_client::AcpAgentKind::detect(agent_name.as_deref(), profile)
 }
 
-fn acp_model_option<'a>(
+pub(crate) fn acp_model_option<'a>(
     options: &'a [crate::acp_client::AcpConfigOption],
     category: &str,
     ids: &[&str],

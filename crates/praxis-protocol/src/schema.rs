@@ -1260,6 +1260,12 @@ pub fn document() -> Value {
     add("notify/send", p, r);
 
     let subscriptions = json!({
+        "models/fingerprint": {
+            "unsubscribe": "models/fingerprintCancel",
+            "notification_method": "models/fingerprintEvent",
+            "params": generator.subschema_for::<types::FingerprintParams>().to_value(),
+            "notification": generator.subschema_for::<types::FingerprintEvent>().to_value(),
+        },
         "session/subscribe": {
             "unsubscribe": "session/unsubscribe",
             "notification_method": "session/notification",

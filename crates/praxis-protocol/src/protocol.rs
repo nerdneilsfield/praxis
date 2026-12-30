@@ -1380,6 +1380,67 @@ pub struct SetDefaultParams {
     pub change: DefaultChange,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FingerprintParams {
+    pub action: FingerprintAction,
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FingerprintAction {
+    Update,
+    AcpModels {
+        profile: String,
+    },
+    Detect {
+        model: String,
+        quick: bool,
+    },
+    Acp {
+        profile: String,
+        model: Option<String>,
+        quick: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FingerprintMatch {
+    pub model: String,
+    pub name: String,
+    pub family: String,
+    pub score: f64,
+    pub probability: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FingerprintEvent {
+    AcpModels {
+        current: Option<String>,
+        models: std::collections::BTreeMap<String, String>,
+    },
+    Library {
+        built_at: String,
+    },
+    Sample {
+        model: Option<String>,
+        expected: u64,
+        received: usize,
+        elapsed_ms: u64,
+        tokens: Option<u64>,
+        truncated: bool,
+    },
+    Result {
+        used: usize,
+        decision: String,
+        matches: Vec<FingerprintMatch>,
+    },
+    Error {
+        message: String,
+    },
+}
+
 /// Parameters for `models/list`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ModelsListParams {

@@ -24,7 +24,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 `build` 对 Rust 客户端必填、对外部客户端可选（省略时 `build_match` 为 `true`）。构建标识由编译期源码信息确定，不依赖本地可执行文件的 inode 或修改时间，因此跨机器通过 SSH 连接同一源码构建时可以准确匹配。
 
-返回结果为 `{"protocol":2,"version":"0.8.1","build":"<构建标识>","build_match":true,"pid":1234}`（`PROTOCOL_VERSION = 2`，当前 Schema 导出 170 个方法与 10 个订阅）。`protocol` 不一致时客户端报错断开；`build_match` 为 `false` 时，本机客户端在空闲时按规则重启旧后台，远程客户端仅提示版本不一致并继续工作。在 `initialize` 之前调用任何其他方法返回 `-32600`（Invalid Request）。
+返回结果为 `{"protocol":2,"version":"0.8.1","build":"<构建标识>","build_match":true,"pid":1234}`（`PROTOCOL_VERSION = 2`，当前 Schema 导出 173 个方法与 11 个订阅）。`protocol` 不一致时客户端报错断开；`build_match` 为 `false` 时，本机客户端在空闲时按规则重启旧后台，远程客户端仅提示版本不一致并继续工作。在 `initialize` 之前调用任何其他方法返回 `-32600`（Invalid Request）。
 
 ## 方法
 
@@ -235,6 +235,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | 订阅方法 | 取消方法 | 参数 | 通知方法与 `params.result`（带 `type` 标签） |
 | --- | --- | --- | --- |
 | `session/subscribe` | `session/unsubscribe` | `session_id`、`after`（`>= 0`）、`snapshot_only?`、`origin?` | `session/notification`：`event`（`seq`、`cursor`、`at`、`turn_id`、`kind`、`payload`）、`delta`（`turn_id?`、`delta`）、`reasoning_delta`（`turn_id?`、`delta`）、`tool_call_started`（`turn_id?`）、`state`（`caught_up: true`、`busy`、`turn_id`、`model`、`effort`、`progress?`） |
+| `models/fingerprint` | `models/fingerprintCancel` | `action`，见下文 | `models/fingerprintEvent`，推送 `library`、`acp_models`、`sample`、`result` 或 `error` |
 | `session/btwSubscribe` | `session/btwUnsubscribe` | `session_id`、`question`、`history?`（`[{question, answer}]`）、`request_id?`、`workspace?`、`config?`、`origin?` | `session/btwNotification`（`SessionBtwNotification`）：`delta`（`request_id?`、`text`）、`reset`（`request_id?`）、`done`（`request_id?`、`text`）、`cancelled`（`request_id?`）、`error`（`request_id?`、`message`）。需 `read` 与 `message`；与 `session/btw` 共用 `(session_id, request_id)` 隔离取消（`Delta` 推送正文增量，`Reset` 表示重试前清空未提交输出且不向主历史写入 `model_retry`，`Done`/`Cancelled`/`Error` 结束本次流；取消订阅或断连即中止请求） |
 | `events/watch` | `events/unwatch` | `after?`（默认 `0`）、`workspace?`、`origin?` | `events/notification`：`event`（`session_id`、`workspace`、`project`、`seq`、`cursor`、`at`、`turn_id`、`kind`、`payload`）、`state`（`caught_up: true`）。`workspace` 先解析成 `project` 后过滤 |
 | `agent/events` | `agent/events/unwatch` | `session_id`、`target`、`after?` | `agent/events/notification`：格式同 `session/notification`（`deny_unknown_fields`，无 `origin`） |
@@ -244,6 +245,8 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `group/wait` | `group/wait/unwait` | `name`、`any?`、`timeout?`、`session_id?`、`origin?` | `group/wait/notification`：`done`（`sessions`、`timed_out`）。`any` 为假时等到除调用方外全员空闲，为真时等到在场运行者任一结束；等待不包括调用方自身，远程调用须非空 `session_id`，且调用方与全组成员 `project` 具备 `read` 权限 |
 | `terminal/subscribe` | `terminal/unsubscribe` | `terminal_id`、`origin?` | `terminal/output`：`{terminal_id, data_base64, replay, exited, exit_code?}`（`reject_remote`、`deny_unknown_fields`） |
 | `ports/tunnel` | `ports/tunnelUnsubscribe` | `port_id`、`conn_id` 等隧道参数 | `ports/tunnelData`：向本机回环转发端口双向透传 HTTP/SSE/WebSocket 字节帧（配合 `ports/tunnelWrite` 与 `ports/tunnelClose` 使用，`reject_remote`） |
+
+`models/fingerprint` 仅供本机和工作台使用。`action.type` 为 `update` 时刷新参考库并返回 `library`。`acp_models` 需要 `profile`，返回模型 ID 到名称的映射和当前选择。`detect` 需要原生 `model`，`acp` 需要 `profile` 和可选的 `model`。这两种检测都要求 `quick`，为 `true` 时采样一次，否则三次。每份样本只回传模型、数字计数、耗时、可选 token 数和截断状态。`result.decision` 为 `scored`、`partial`、`unscorable` 或 `not_model`，`matches` 为最多五个库内候选。订阅结束时关闭临时会话，断线不自动重新发题。
 
 `session/subscribe` 在同一把锁内读取 `after` 之后的已提交事件、采集运行快照并注册实时接收端，确保衔接点不遗漏且增量不乱序。补读完毕后，在同一条 FIFO 通道中发出 `state`（`caught_up: true`），会话在回合完全收尾转为空闲时也会发出 `busy: false` 的 `state`，确保 `busy` 与 `turn_id` 严格对齐补读边界，`delta` 也不会乱序到 `model_output` 或终结事件之后。订阅在回合结束后持续保持，TUI 每个标签页只需维持一条订阅。
 

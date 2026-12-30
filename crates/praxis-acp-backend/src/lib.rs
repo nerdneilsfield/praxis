@@ -2781,8 +2781,7 @@ impl AcpSessionHandle {
         Some(delta)
     }
 
-    #[cfg(test)]
-    async fn prompt(
+    pub async fn prompt(
         &self,
         text: String,
         images: Vec<AcpImage>,

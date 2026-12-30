@@ -1,4 +1,5 @@
 mod model;
+pub(crate) use model::prepare_runtime;
 pub use crate::ops::{ControlOp, TurnOp};
 use crate::{
     Provider, Result,

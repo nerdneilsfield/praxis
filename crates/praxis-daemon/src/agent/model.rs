@@ -7,7 +7,7 @@ pub(super) fn is_context_overflow(error: &(dyn std::error::Error + 'static)) -> 
     error.is::<crate::provider::chat::ContextOverflow>()
 }
 
-fn prepare_runtime(
+pub(crate) fn prepare_runtime(
     mut runtime: crate::config::RuntimeModel,
     session_id: &str,
 ) -> crate::config::RuntimeModel {

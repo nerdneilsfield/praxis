@@ -3,6 +3,8 @@
 pub mod client;
 pub mod format;
 #[cfg(feature = "local")]
+mod fingerprint;
+#[cfg(feature = "local")]
 mod handlers;
 #[cfg(feature = "local")]
 pub mod proxy;
