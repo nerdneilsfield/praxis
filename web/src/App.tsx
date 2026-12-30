@@ -2885,7 +2885,7 @@ export const App: React.FC = () => {
 
           {!sidebarBot && <button type="button" ref={toolsTrigger} className="flex min-w-0 flex-1 items-center gap-1 text-sm font-medium lg:hidden"
             aria-label="会话与工作区工具" aria-expanded={phoneTools} onClick={() => setPhoneTools(!phoneTools)}>
-            <span className="truncate">{isChatStageActive ? activeSummary?.name || activeSummary?.title || "对话" : activeTerminalTab?.title || STAGE_VIEWS.find(v => v.id === viewMode)?.label}</span>
+            <span className="truncate">{isChatStageActive ? activeSummary?.title || activeSummary?.name || "对话" : activeTerminalTab?.title || STAGE_VIEWS.find(v => v.id === viewMode)?.label}</span>
             <ChevronDown size={14} className={`shrink-0 ${phoneTools ? "rotate-180" : ""}`} />
           </button>}
         </div>
@@ -2897,7 +2897,7 @@ export const App: React.FC = () => {
             <div className="min-w-0">
               <strong>会话工具</strong>
               {isChatStageActive && activeSummary?.title && activeSummary.name && activeSummary.title !== activeSummary.name && (
-                <div className="mt-1 line-clamp-2 break-words text-xs" style={{ color: "var(--text-secondary)" }}>{activeSummary.title}</div>
+                <div className="mt-1 line-clamp-2 break-words text-xs" style={{ color: "var(--text-secondary)" }}>{activeSummary.name}</div>
               )}
             </div>
             <button aria-label="收起会话工具" onClick={() => setPhoneTools(false)}><X size={18} /></button>

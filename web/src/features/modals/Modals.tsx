@@ -703,7 +703,7 @@ export const Modals: React.FC<{
                     }
                     const s = sessionMap.get(tabSession(parsed.id));
                     const isActive = activeTerminalTabId === null && activeView === parsed.id;
-                    const title = s?.name || s?.title || parsed.id.slice(0, 8);
+                    const title = s?.title || s?.name || parsed.id.slice(0, 8);
                     const ws = s?.workspace || "";
                     const wsShort = ws ? ws.replace(/\/+$/, "").split("/").pop() || ws : "";
                     return (
@@ -721,7 +721,7 @@ export const Modals: React.FC<{
                             style={{ background: workspaceDotColor(ws) }}
                           />
                           {pinned && <Pin size={10} className="shrink-0" style={{ color: "var(--signal)" }} />}
-                          <span className="truncate font-medium">{title}</span>
+                          <span className="truncate font-medium" title={s?.name || undefined}>{title}</span>
                         </span>
                         <span className="mono shrink-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
                           {isActive ? "当前 · " : ""}
@@ -869,8 +869,8 @@ export const Modals: React.FC<{
                         close();
                       }}
                     >
-                      <span className="min-w-0 flex-1 truncate font-medium">
-                        {s.name || s.title || s.session_id.slice(0, 8)}
+                      <span className="min-w-0 flex-1 truncate font-medium" title={s.name || undefined}>
+                        {s.title || s.name || s.session_id.slice(0, 8)}
                       </span>
                       <span className="mono shrink-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
                         {s.state} · #{s.last_seq}

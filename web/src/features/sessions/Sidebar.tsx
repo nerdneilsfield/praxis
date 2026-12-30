@@ -50,7 +50,7 @@ function shortDir(path: string): string {
 }
 
 function sessionLabel(s: SessionSummary): string {
-  return s.name || s.title || "（空会话）";
+  return s.name || s.session_id.slice(0, 8);
 }
 
 function formatCost(cost: number | null | undefined): string {
@@ -946,6 +946,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
     showWorkspaceBadge = false,
   ) => {
     visibleIds.push(s.session_id);
+    const label = sessionLabel(s);
     const kids = childrenByParent.get(s.session_id) ?? [];
     const hasWaitingDescendant = kids.some(
       (k) => k.waiting || (waitingBySession.get(k.session_id) ?? 0) > 0,
@@ -1023,7 +1024,6 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
           ) : (
             <button
               type="button"
-              title={sessionLabel(s)}
               aria-pressed={selected?.includes(s.session_id)}
               onClick={() => {
                 clearHoverTimers();
@@ -1057,15 +1057,20 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                             : "var(--border-strong)",
                 }}
               />
-              <span
-                className="truncate font-medium"
-                style={{ color: isArchived && !isActive ? "var(--text-secondary)" : "var(--text-primary)" }}
-              >
-                {sessionLabel(s)}
+              <span className="min-w-0 flex-1 leading-[18px]">
+                <span
+                  className="block truncate font-medium"
+                  style={{ color: isArchived && !isActive ? "var(--text-secondary)" : "var(--text-primary)" }}
+                >
+                  {label}
+                </span>
+                {s.title && s.title !== label && (
+                  <span className="block truncate text-xs text-[var(--text-secondary)]">{s.title}</span>
+                )}
               </span>
               {showWorkspaceBadge && !selectedWorkspace && (s.project || s.workspace) && (
                 <span
-                  className="shrink-0 rounded px-1 text-[10px]"
+                  className="max-w-[35%] truncate rounded px-1 text-[10px]"
                   style={{
                     background: "var(--bg-elevated)",
                     color: "var(--text-muted)",
@@ -1142,7 +1147,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
             {!selected && (
               <button
                 type="button"
-                aria-label={`会话操作 · ${sessionLabel(s)}`}
+                aria-label={`会话操作 · ${label}`}
                 aria-haspopup="menu"
                 aria-expanded={contextMenu?.sessionId === s.session_id}
                 className="session-more flex shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
@@ -1942,7 +1947,7 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                           {sessionLabel(s)}
                         </span>
                       </div>
-                      {s.name && s.title && s.title !== s.name && (
+                      {s.title && s.title !== sessionLabel(s) && (
                         <div
                           className="mt-0.5 line-clamp-2 break-words text-[11px]"
                           style={{ color: "var(--text-secondary)" }}
@@ -2147,6 +2152,9 @@ function SessionSidebar({ storageKey, children }: React.PropsWithChildren<{ stor
                 className="session-menu praxis-animate-in z-[110] overflow-y-auto rounded-lg border p-1 text-xs"
                 style={contextMenuStyle}
               >
+                <div className="mb-1 break-all border-b border-[var(--border-subtle)] px-2.5 py-1.5 font-medium">
+                  {label}
+                </div>
                 <button
                   type="button"
                   role="menuitem"

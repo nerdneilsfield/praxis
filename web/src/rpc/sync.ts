@@ -467,7 +467,17 @@ export class SessionSyncManager {
     }
 
     const payload = (notif.payload ?? {}) as Record<string, unknown>;
-    if (notif.kind === "decision_opened") {
+    // Show live titles immediately. The normal list refresh reconciles missed events and usage.
+    if (notif.kind === "session_subtitle" && this.watchCaughtUp) {
+      const title = payload.text;
+      if (typeof title === "string" && title) {
+        this.queryClient.setQueriesData<SessionsListResult>({ queryKey: ["sessions"] }, list => list && ({
+          ...list,
+          sessions: list.sessions.map(s => s.session_id === notif.session_id && s.last_seq < notif.seq
+            ? { ...s, title, last_seq: notif.seq } : s),
+        }));
+      }
+    } else if (notif.kind === "decision_opened") {
       const id = String(payload.decision_id ?? "");
       if (id) {
         store.upsertDecision({

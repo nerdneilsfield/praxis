@@ -113,6 +113,7 @@ export type TabItem =
   | {
       kind: "session";
       view: string;
+      name: string;
       key: TabKey;
       id: string;
       pinned: boolean;
@@ -182,6 +183,7 @@ export function computeVisibleTabs(input: ComputeTabsInput): {
     const sid = tabSession(view);
     const key = sessionTabKey(view);
     const summary = input.sessionsById.get(sid);
+    const name = summary?.name || sid.slice(0, 8);
     const fallbackWorkspace = input.sessionWorkspaces?.[sid] || "";
     const live = parseLiveTabMeta(input.liveMetaEncoded?.[sid]);
     const busy = live.busy || summary?.state === "running";
@@ -193,7 +195,8 @@ export function computeVisibleTabs(input: ComputeTabsInput): {
       id: sid, view,
       pinned: pinnedSet.has(key),
       active: view === (input.activeView ?? input.activeSessionId) && input.activeTerminalTabId === null,
-      title: summary?.name || summary?.title || sid.slice(0, 8),
+      name,
+      title: summary?.title || name,
       workspace: summary?.workspace || fallbackWorkspace,
       project: summary?.project || "",
       summary,
@@ -567,8 +570,8 @@ export const TabBar: React.FC<TabBarProps> = ({
         }
         e.preventDefault();
         e.stopPropagation();
-        const { title, id } = target;
-        const text = title && title !== id ? `${title} (${id})` : id;
+        const { name, id } = target;
+        const text = name !== id ? `${name} (${id})` : id;
         strip.dismiss();
         void copySessionField(text, "名称与 Session ID");
       }
@@ -670,7 +673,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         t.title,
         t.workspace,
         ...(t.kind === "session"
-          ? [t.summary?.title, t.summary?.backend_profile, t.summary?.backend, t.model]
+          ? [t.name, t.summary?.backend_profile, t.summary?.backend, t.model]
           : [t.info?.shell]),
       ),
     );
@@ -919,7 +922,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               <button
                 type="button"
                 onClick={() => activateTab(tab)}
-                aria-description={tab.kind === "session" ? tab.summary?.title || undefined : undefined}
+                aria-description={tab.kind === "session" && tab.name !== tab.title ? tab.name : undefined}
                 aria-current={tab.active ? "page" : undefined}
                 className="flex min-w-0 items-center gap-1.5 truncate text-left"
               >
@@ -1029,16 +1032,16 @@ export const TabBar: React.FC<TabBarProps> = ({
                       <Pin size={11} className="shrink-0" style={{ color: "var(--signal)" }} />
                     )}
                     <span className="break-words font-semibold" style={{ color: "var(--text-primary)" }}>
-                      {hoverState.tab.title}
+                      {hoverState.tab.name}
                     </span>
                   </div>
                 </div>
                 {renderSessionStatusPill(hoverState.tab)}
               </div>
 
-              {hoverState.tab.summary?.title && hoverState.tab.summary.title !== hoverState.tab.title && (
+              {hoverState.tab.title !== hoverState.tab.name && (
                 <div className="break-words text-[13px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  {hoverState.tab.summary.title}
+                  {hoverState.tab.title}
                 </div>
               )}
 
@@ -1210,6 +1213,11 @@ export const TabBar: React.FC<TabBarProps> = ({
 
       {contextMenu && target && (
         <TabMenu anchor={contextMenu} label={target.title} dismiss={strip.dismiss}>
+          {target.kind === "session" && (
+            <div className="mb-1 break-all border-b border-[var(--border-subtle)] px-2.5 py-1.5 font-medium">
+              {target.name}
+            </div>
+          )}
           {strip.movement}
           {createItems(target)}
           {target.kind === "session" && <>
@@ -1229,13 +1237,13 @@ export const TabBar: React.FC<TabBarProps> = ({
           </TabAction>
           <div className="my-1 border-t border-[var(--border-subtle)]" />
           {target.kind === "session" ? <>
-            <TabAction onClick={() => void copySessionField(target.title && target.title !== target.id
-              ? `${target.title} (${target.id})` : target.id, "名称与 Session ID")}>
+            <TabAction onClick={() => void copySessionField(target.name !== target.id
+              ? `${target.name} (${target.id})` : target.id, "名称与 Session ID")}>
               <Copy size={12}/><span className="flex-1">复制名称与 ID</span><kbd className="mono">C</kbd>
             </TabAction>
-            <TabAction onClick={() => void copySessionField(target.title, "会话名称")}><Copy size={12}/>复制名称</TabAction>
+            <TabAction onClick={() => void copySessionField(target.name, "会话名称")}><Copy size={12}/>复制名称</TabAction>
             <TabAction onClick={() => void copySessionField(target.id, "Session ID")}><Copy size={12}/>复制 Session ID</TabAction>
-            <TabAction onClick={() => setRenameState({ sessionId: target.id, value: target.title, x: contextMenu.x, y: contextMenu.y })}>
+            <TabAction onClick={() => setRenameState({ sessionId: target.id, value: target.name, x: contextMenu.x, y: contextMenu.y })}>
               <Pencil size={12}/>重命名
             </TabAction>
             {!target.archived && <TabAction onClick={() => void archiveAndCloseSession(target.id)}>
@@ -1357,7 +1365,7 @@ export const TabBar: React.FC<TabBarProps> = ({
             }}
           >
           <div className="mb-1.5 font-medium" style={{ color: "var(--text-secondary)" }}>
-            重命名会话标签
+            重命名会话
           </div>
           <form
             onSubmit={(e) => {
@@ -1580,9 +1588,9 @@ export const TabBar: React.FC<TabBarProps> = ({
                                   </span>
                                 )}
                               </div>
-                              {tab.kind === "session" && tab.summary?.title && tab.summary.title !== tab.title && (
+                              {tab.kind === "session" && tab.name !== tab.title && (
                                 <div className="truncate text-xs" style={{ color: "var(--text-secondary)" }}>
-                                  {tab.summary.title}
+                                  {tab.name}
                                 </div>
                               )}
                               <div

@@ -21,7 +21,7 @@ export function SplitSessionPicker({ sessions, current, primary, onSelect }: Pro
   const index = Math.max(0, matches.findIndex((s) => s.session_id === highlight));
   const selected = sessions.find((s) => s.session_id === current);
   const label = (s: SessionSummary) =>
-    (s.name || s.title || s.session_id.slice(0, 8)) +
+    (s.title || s.name || s.session_id.slice(0, 8)) +
     (s.session_id === primary ? " (主栏)" : "");
 
   useLayoutEffect(() => {
@@ -39,6 +39,7 @@ export function SplitSessionPicker({ sessions, current, primary, onSelect }: Pro
     <>
       <button
         type="button"
+        title={selected?.name || undefined}
         aria-haspopup="dialog"
         className="min-w-0 flex-1 truncate rounded border px-1.5 py-0.5 text-left text-[11px]"
         style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
@@ -102,7 +103,7 @@ export function SplitSessionPicker({ sessions, current, primary, onSelect }: Pro
             >
               {label(s)} {s.session_id === current && "✓ 当前"}
               <div className="text-xs" style={{ color: "var(--text-muted)" }}>
-                {s.workspace} · {s.session_id}
+                {s.name && s.name !== s.title && s.title ? `${s.name} · ` : ""}{s.workspace} · {s.session_id}
               </div>
             </div>
           ))}
