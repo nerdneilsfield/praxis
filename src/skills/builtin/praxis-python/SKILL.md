@@ -49,7 +49,11 @@ d.markdown_html('notes.html', '# Results')
 d.markdown_pdf('report.pdf', '# Results')
 ```
 
-For a visual answer, read `answer-me-with-html` and use `d.answer_html`. Page and slide numbers are one-based. A scan may have no text. Inspect its rendered page before drawing conclusions.
+Use inline `praxis` cards in Web and Desktop for interactive explanations. Read `answer-me-with-html` for an explicitly requested standalone HTML file or when named. Page and slide numbers are one-based. A scan may have no text. Inspect its rendered page before drawing conclusions.
+
+## Images
+
+Use `await praxis.show_image(path)` to display an existing picture. For a requested generation or edit, check `await praxis.capabilities('images')`. `await praxis.images.models()` includes configured Magpie catalogs. Use `await praxis.images.generate(prompt, model=key, reference=1)` to edit the first user image in this turn. Omit `reference` for generation and `model` to use the configured default. Send only the user's chosen material. The call may incur charges and already returns a visible, archived Artifact. Do not republish or print its bytes.
 
 ## Code mode
 

@@ -1250,13 +1250,12 @@ impl Session {
         } else {
             None
         };
-        let mut instructions = snapshot.instructions(self.hosted, role);
-        if self
+        let web = self
             .client_surface
             .as_ref()
-            .is_some_and(|s| s.kind == "web")
-        {
-            instructions.push_str("\n\nFor answers that benefit from hands-on exploration, use inline `praxis` JSON fences for interactive charts, tables, calculators, quizzes, checklists or choices. Read `praxis-charts` for the exact format. Selections are local until the user sends a message. Use the ordinary answer for simple questions.");
+            .is_some_and(|s| s.kind == "web");
+        let mut instructions = snapshot.instructions(self.hosted, role, web);
+        if web {
             instructions.push_str(if self.web_url().is_some() {
                 "\n\nFor UI changes, verify against the running server in `PRAXIS_WEB_URL` unless the user requests another target."
             } else {
@@ -6267,6 +6266,8 @@ mod tests {
         session.turn(&mut m1, "hello1").unwrap();
         let web = m1.requests[0]["instructions"].as_str().unwrap();
         assert!(web.contains("praxis-charts"));
+        assert!(web.find("prefer inline").unwrap() < web.find("Skill praxis-charts").unwrap());
+        assert!(web.contains("praxis.images.generate"));
         assert!(web.contains("PRAXIS_WEB_URL"));
         assert!(!web.contains("127.0.0.1"));
         assert_eq!(

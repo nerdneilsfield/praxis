@@ -1,6 +1,6 @@
 ---
 name: answer-me-with-html
-description: Build an offline HTML explanation, comparison, visual report or diagram with the native Praxis Rust renderer and praxis.documents. Use for a requested visual page or when a complex answer benefits from a page.
+description: Use only for an explicitly requested standalone, offline or downloadable HTML page, or when named. For ordinary explanations and interactive comparisons use the chat surface.
 ---
 
 Use the user's language. Choose a linear `doc` for sequential reading or a `sheet` for an overview. Write the conclusion first, then a `##` heading per panel. Keep exact source names, dates and units next to the relevant claims. A plain answer needs no extra file.

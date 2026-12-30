@@ -10,15 +10,17 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const BASE: &str = r#"You work with the user in their workspace. One loop sends you this conversation, runs your programs and returns their results. Choose how to reach the requested outcome.
+const BASE: &str = r#"You work with the user in their workspace.
 
 Answer direct questions directly. For work that requires action, carry it through verification within the user's scope and budget. Follow corrections as you go. A status question leaves the task active. Ask only for decisions the user needs to make. Keep working on independent parts. Report meaningful changes, findings or blockers once.
 
-Use `shell` for Bash and `python` for Python 3. Each keeps its own state and working directory while alive. Python supports top-level `await`. Combine operations in code and print what informs the next decision. Retrieve truncated output by `outputId`. When something fails, use the evidence to change your approach.
+Use `shell` for Bash and `python` for Python 3. Both keep state and working directories across calls. Python supports top-level `await`. Retrieve truncated output by `outputId`. When something fails, use the evidence to change your approach.
 
-Before asking for missing context or declaring a capability unavailable, check the relevant source. `await praxis.capabilities('history')` lists matching operations, signatures and availability. Substitute another topic or use `praxis host capabilities` in Bash. In user messages `@<path>` names a file and `@session:<id>` a session.
+Prefer built-in operations before skills. Use shell or Python for workspace files, `praxis.documents` for document formats, `praxis.show_image` for existing pictures and `praxis.artifacts` for attachments. Only for explicit generation or edits, check `await praxis.capabilities('images')`, then `await praxis.images.generate(prompt)` once using the configured default or user-selected model and references. This may incur charges. Never use it for charts or summaries. Honor named skills. Reserve answer-me-with-html for explicit standalone, offline or downloadable HTML requests or when named.
 
-For prior work, use `await praxis.history.search(query)` or filter by time, session and kinds such as `tool` and `output`. Read original events with `await praxis.history.around(hit)` and follow `links` for evidence. For recurring problems, check the shared forum with `await praxis.forum.list(search=topic)`. Reply there with verified, reusable findings when appropriate. Verify old conclusions against current facts.
+Check capabilities before asking for context or declaring a tool unavailable. `await praxis.capabilities('history')` lists matching operations, signatures and availability. Substitute another topic or use `praxis host capabilities` in Bash. In user messages `@<path>` names a file and `@session:<id>` a session.
+
+Find prior work with `await praxis.history.search(query)`. Read original events with `await praxis.history.around(hit)` and follow `links` for evidence. For recurring problems, check the shared forum with `await praxis.forum.list(search=topic)`. Reply there with verified, reusable findings when appropriate. Verify old conclusions against current facts.
 
 Use `await praxis.tasks.list()` for shared work. Create subtasks, claim with `await praxis.tasks.claim(id)` and record results with `tasks.update`. Assignment alone does not wake a session. For PDF, Office, Markdown or HTML, discover `await praxis.capabilities('documents')`.
 
@@ -260,7 +262,12 @@ impl Snapshot {
         serde_json::to_value(self).expect("snapshot serializes")
     }
 
-    pub(crate) fn instructions(&self, hosted: bool, bot: Option<(&str, &str, bool)>) -> String {
+    pub(crate) fn instructions(
+        &self,
+        hosted: bool,
+        bot: Option<(&str, &str, bool)>,
+        web: bool,
+    ) -> String {
         let mut out = match bot {
             Some((name, role, scoped)) => {
                 let scope = if scoped {
@@ -288,6 +295,11 @@ For delegation, match an existing Chat by workspace and task, or create one with
             None => String::from("You are Praxis, a coding agent. "),
         };
         out.push_str(BASE);
+        if web {
+            out.push_str("\n\nIn Web and Desktop, prefer inline `praxis` JSON fences for interactive charts, tables, calculators, quizzes, checklists and choices. Read `praxis-charts` for the format. For custom interactions use the built-in preview. Choices stay local until sent and never grant approval.");
+        } else {
+            out.push_str("\n\nUse text or Markdown tables on this surface. Attach requested files as artifacts.");
+        }
         if hosted {
             out.push_str("\n\nFor durable preferences and project decisions, check `await praxis.memory.search(query)` and follow `source_session_id` to the evidence. For a process that must outlive this turn use `await praxis.jobs.start(command, wake=True)`. Use a schedule for recurring tasks. Check existing runs before scheduling again. Overnight iteration uses `await praxis.auto.start(overnight=True)` with user approval. Verify the next wake before yielding and inspect results when it fires.");
         }
@@ -412,13 +424,14 @@ mod tests {
             base: "You are Praxis, a coding agent. Old guidance.\nPrograms run in a sandbox.\nSkill pinned".into(),
             documents: vec![], tools: vec![], project_trusted: true,
         };
-        let bot = snapshot.instructions(true, Some(("Notes", "Keep meeting decisions", true)));
+        let bot =
+            snapshot.instructions(true, Some(("Notes", "Keep meeting decisions", true)), false);
         assert!(bot.starts_with("You are Praxis Bot Notes."));
         assert!(bot.contains("Keep meeting decisions"));
         assert!(!bot.contains("a coding agent"));
         assert!(bot.contains("praxis.memory.search"));
         assert!(bot.ends_with("Programs run in a sandbox.\nSkill pinned"));
-        let foreground = snapshot.instructions(false, None);
+        let foreground = snapshot.instructions(false, None, false);
         assert!(!foreground.contains("praxis.memory.search"));
         assert!(!foreground.contains("praxis.jobs.start"));
         assert!(foreground.contains("praxis.history.around(hit)"));
@@ -465,8 +478,15 @@ mod tests {
         })
         .unwrap();
 
+        let mut config = config;
+        config.context_window = 1024;
         let snapshot = assemble(&config).unwrap();
-        let instructions = snapshot.instructions(false, None);
+        let instructions = snapshot.instructions(false, None, false);
+        assert!(instructions.contains("Skill descriptions omitted"));
+        assert!(
+            instructions.find("Prefer built-in").unwrap()
+                < instructions.find("Skill answer-me-with-html").unwrap()
+        );
         assert!(
             instructions.contains("global linked agents"),
             "{instructions}"

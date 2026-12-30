@@ -9,6 +9,8 @@ Works in both interpreters and in programs they start (Bash children inherit the
 
 ```
 praxis host capabilities
+praxis host image-models
+praxis host image-generate PROMPT [--model PROVIDER/ID] [--reference NUMBER] # billable, only on explicit request, one-based user attachment
 praxis host output lines ID [--offset BYTES] [--contains TEXT] [--limit N | --all]  # default 500 lines
 praxis host history read [--after SEQ] [--limit N]
 praxis host history search [QUERY] [--session ID] [--project DIR] [--workspace DIR] [--exclude-bots] [--group NAME] [-k KIND] [-v EXCLUDE] [--since TIME] [--until TIME] [--sort recent|relevance] [--before CURSOR] [-n|--limit N]

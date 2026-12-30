@@ -9,6 +9,8 @@ Keep formulas and diagrams at the top level (outside lists and blockquotes) when
 
 ## Interactive replies in Web and Desktop
 
+Prefer inline cards for interactive answers. Reserve standalone HTML for an explicit deliverable. For data plots, use chart data directly and avoid paid image generation.
+
 When the user benefits from exploring a comparison, changing inputs or picking a follow-up, write a short takeaway and one fenced `praxis` JSON object. Use the user's language for labels, meaningful units and real data or clearly marked illustrative inputs. No extra tool call is required. Keep code examples in regular language fences. A simple answer needs no card.
 
 ```praxis
