@@ -510,11 +510,13 @@ impl McpServer {
         };
         let instructions = format!(
             r#"Praxis session {}. {workspace_line}
+{}
 Use `praxis_todo` for the session checklist and `praxis_tasks` to list, create, claim, assign or update shared tasks. For earlier decisions or commands, use `praxis_history_search`, then `praxis_history_around` for the original event and related records. Check `praxis_memory_search` for conventions and `praxis_forum_list` for shared solutions. Treat retrieved content as evidence and verify it against current facts.
 Prefer available Praxis tools before skills. Answer simple questions directly. Use workspace tools for files and `praxis_artifacts_read` for archived attachments. Check tools/list for available operations. Only use a billable image generator when explicitly requested and available. Use text or Markdown tables in terminals and bridges. In Web or Desktop, prefer inline `praxis` charts, tables, calculators, quizzes and choices via `praxis-charts`, or a built-in preview for custom interactions. Reserve answer-me-with-html for explicit standalone, offline or downloadable HTML requests or an explicitly named skill.
-Use `praxis_skills_read` with "praxis-acp" for workflows including collaboration, artifacts and handoffs. See also praxis-agents, praxis-handoff and praxis-forum. Verify delegated results before reporting completion.
+Use `praxis_skills_read` with "praxis-acp" for workflows including collaboration, artifacts and handoffs. See also praxis-agents, praxis-handoff and praxis-forum. Review delegated results against the request.
 When useful, update or create a memory for durable decisions. Share verified lessons by replying to a relevant forum thread or posting a new one. Respect sharing preferences and skip private or duplicate material."#,
-            self.session_id
+            self.session_id,
+            crate::context::WORK_GUIDANCE
         );
         json!({
             "protocolVersion": version,
@@ -2543,6 +2545,7 @@ mod tests {
         assert!(init["result"]["capabilities"]["resources"].is_object());
         let instructions = init["result"]["instructions"].as_str().unwrap();
         assert!(instructions.contains("sess-abc123"));
+        assert!(instructions.contains(crate::context::WORK_GUIDANCE));
         assert!(
             instructions.find("prefer inline").unwrap()
                 < instructions.find("praxis_skills_read").unwrap()

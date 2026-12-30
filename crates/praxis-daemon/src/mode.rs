@@ -39,7 +39,7 @@ pub fn plan_context(choice: &str) -> Option<PlanContext> {
 
 /// The rules appended as a note at the end of each request in plan mode.
 #[cfg(feature = "local")]
-pub(crate) const PLAN_RULES: &str = "Plan mode is active. Investigate read-only: do not modify files or run commands that write. Write the implementation steps with `await praxis.todo.set(...)`, then call `await praxis.plan.propose(summary)` with a self-contained plan including user constraints and verification. The user can choose to execute with only this plan. Do not start implementing until the user approves.";
+pub(crate) const PLAN_RULES: &str = "Plan mode is active. Investigate read-only: do not modify files or run commands that write. Write the implementation steps with `await praxis.todo.set(...)`, then call `await praxis.plan.propose(summary)` with a self-contained plan including user constraints and the smallest check needed to establish success. The user can choose to execute with only this plan. Do not start implementing until the user approves.";
 
 #[cfg(feature = "local")]
 pub(crate) mod plan {
