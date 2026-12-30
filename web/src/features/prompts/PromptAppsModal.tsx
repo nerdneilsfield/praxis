@@ -1,8 +1,9 @@
 import { enhancerTemplate } from "./enhancer";
-import { library, inferFields, templateParts } from "./library";
+import { collections, library, inferFields, templateParts } from "./library";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowRight, Blocks, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
+import { copyText } from "../../utils/clipboard";
 import { useAppStore } from "../../stores/app";
 
 export type PromptFieldType = "text" | "textarea" | "select" | "multiselect";
@@ -22,6 +23,9 @@ export interface PromptAppRecipe {
   name: string;
   description: string;
   category?: string;
+  original?: string;
+  sourceUrl?: string;
+  followUp?: string;
   builtin?: boolean;
   skill?: string;
   mode?: string;
@@ -221,6 +225,8 @@ function saveCustomRecipes(items: PromptAppRecipe[]): string | null {
   }
 }
 
+const group = (r: PromptAppRecipe) => r.category ?? (r.builtin ? "常用" : "我的模板");
+
 function initialValuesForRecipe(recipe: PromptAppRecipe): Record<string, string> {
   const vals: Record<string, string> = {};
   for (const f of recipe.fields) {
@@ -258,15 +264,17 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
 
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
-  const group = (r: PromptAppRecipe) => r.category ?? (r.builtin ? "常用" : "我的模板");
-  const visible = allRecipes.filter(
-    (r) =>
-      (!category || group(r) === category) &&
-      [r.name, r.description, r.template, group(r)]
+  const visible = useMemo(() => {
+    const terms = query.toLowerCase().trim().split(/\s+/);
+    return allRecipes.filter((r) => {
+      if (category && group(r) !== category) return false;
+      if (!query.trim()) return true;
+      const text = [r.name, r.description, r.template, group(r), r.original, r.sourceUrl, r.followUp]
         .join(" ")
-        .toLowerCase()
-        .includes(query.trim().toLowerCase()),
-  );
+        .toLowerCase();
+      return terms.every((term) => text.includes(term));
+    });
+  }, [query, category, allRecipes]);
   const [selectedId, setSelectedId] = useState<string>(BUILTIN_RECIPES[0].id);
   const [values, setValues] = useState<Record<string, string>>(() =>
     initialValuesForRecipe(BUILTIN_RECIPES[0]),
@@ -295,6 +303,8 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
         const found = updated.find((r) => r.id === createdId);
         if (found) {
           setCreating(false);
+          setCategory("我的模板");
+          setQuery("");
           setSelectedId(found.id);
           setValues(initialValuesForRecipe(found));
         }
@@ -324,10 +334,13 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [open, onClose]);
 
-  const activeRecipe = useMemo(
-    () => allRecipes.find((r) => r.id === selectedId) ?? allRecipes[0],
-    [allRecipes, selectedId],
-  );
+  const activeRecipe = visible.find((r) => r.id === selectedId) ?? visible[0];
+  useEffect(() => {
+    if (activeRecipe && activeRecipe.id !== selectedId) {
+      setSelectedId(activeRecipe.id);
+      setValues(initialValuesForRecipe(activeRecipe));
+    }
+  }, [activeRecipe, selectedId]);
 
   const selectRecipe = (recipe: PromptAppRecipe) => {
     setCreating(false);
@@ -338,6 +351,17 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
         ?.querySelector<HTMLElement>("[data-missing=true]")
         ?.focus({ preventScroll: true }),
     );
+  };
+
+  const filterRecipes = (search: string, filter: string) => {
+    setQuery(search);
+    setCategory(filter);
+    setCreating(false);
+  };
+
+  const copyExcerpt = async (text: string) => {
+    if (await copyText(text)) pushToast("ok", "已复制到剪贴板");
+    else pushToast("error", "复制失败，请手动选择文字复制");
   };
 
   const resolvedFields = useMemo(() => {
@@ -351,7 +375,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     });
   }, [activeRecipe, availableSkills]);
 
-  const parts = useMemo(() => partsFor(activeRecipe, values), [activeRecipe, values]);
+  const parts = useMemo(() => activeRecipe ? partsFor(activeRecipe, values) : [], [activeRecipe, values]);
   const renderedPrompt = parts
     .map((part) => (part.field?.required && !part.text ? "（未填写）" : part.text))
     .join("")
@@ -528,10 +552,10 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
           </button>
         </div>
 
-        <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] md:grid-cols-[240px_1fr] md:grid-rows-none">
+        <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] md:grid-cols-[280px_minmax(0,1fr)] md:grid-rows-none">
           {/* Left recipe list */}
           <div
-            className="flex max-h-48 min-h-0 flex-col border-b md:max-h-none md:border-r md:border-b-0"
+            className="flex max-h-56 min-h-0 min-w-0 flex-col border-b md:max-h-none md:border-r md:border-b-0"
             style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
           >
             <div className="flex items-center justify-between px-3 py-2 text-[11px]">
@@ -549,20 +573,33 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
               </button>
             </div>
 
+            <div className="mb-2 flex gap-1 px-2">
+              {collections.map(({ category: label, items }) => (
+                <button
+                  type="button"
+                  key={label}
+                  aria-pressed={category === label}
+                  className="flex-1 rounded-md border border-[var(--border-default)] py-1.5 text-xs hover:bg-[var(--bg-hover)] aria-pressed:border-[var(--accent-border)] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]"
+                  onClick={() => filterRecipes("", category === label ? "" : label)}
+                >
+                  {label} · {items.length}
+                </button>
+              ))}
+            </div>
             <div className="mb-2 flex gap-1 px-2 text-xs">
               <input
                 type="search"
-                placeholder="搜索模板"
+                placeholder="搜索作者、模板或原文"
                 aria-label="搜索模板"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(e) => filterRecipes(e.target.value, category)}
                 className="min-w-0 flex-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-input)] px-2 py-2"
               />
               <select
                 value={category}
                 aria-label="模板分类"
                 className="max-w-24 rounded-md bg-[var(--bg-surface)]"
-                onChange={(e) => setCategory(e.target.value)}
+                onChange={(e) => filterRecipes(query, e.target.value)}
               >
                 <option value="">全部</option>
                 {[...new Set(allRecipes.map(group))].map((k) => (
@@ -623,7 +660,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
           </div>
 
           {/* Right form or creator */}
-          <div className="flex min-h-0 flex-col overflow-y-auto p-4 text-xs">
+          <div className="flex min-h-0 min-w-0 flex-col overflow-y-auto p-4 text-xs">
             {creating ? (
               <form onSubmit={handleSaveCustom} className="space-y-3">
                 <div className="flex items-center justify-between">
@@ -744,7 +781,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                 </div>
               </form>
             ) : activeRecipe ? (
-              <div className="flex min-h-0 flex-1 flex-col gap-3">
+              <div key={activeRecipe.id} className="flex min-w-0 grow flex-col gap-3">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="text-sm font-semibold">{activeRecipe.name}</h3>
@@ -781,7 +818,20 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                   )}
                   <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
                     {activeRecipe.description}
+                    {activeRecipe.original && " · 中文改写"}
                   </p>
+                  {activeRecipe.original && (
+                    <details className="mt-2 rounded-lg border border-[var(--border-subtle)] p-2">
+                      <summary className="cursor-pointer font-medium text-[var(--accent)]">查看英文原文与出处</summary>
+                      <div className="mt-2 flex items-center gap-4 text-[var(--accent)]">
+                        <button type="button" onClick={() => void copyExcerpt(activeRecipe.original!)}>复制原文</button>
+                        <a href={activeRecipe.sourceUrl} target="_blank" rel="noreferrer">打开来源 ↗</a>
+                      </div>
+                      <p className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap break-words leading-relaxed" lang="en">
+                        {activeRecipe.original}
+                      </p>
+                    </details>
+                  )}
                 </div>
 
                 {/* Structured fields */}
@@ -966,6 +1016,16 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                     )}
                   </pre>
                 </div>
+
+                {activeRecipe.followUp && (
+                  <div className="rounded-lg bg-[var(--accent-soft)] p-2.5 leading-relaxed">
+                    <div className="mb-1 flex items-center justify-between font-medium text-[var(--accent)]">
+                      再问一句
+                      <button type="button" onClick={() => void copyExcerpt(activeRecipe.followUp!)}>复制追问</button>
+                    </div>
+                    {activeRecipe.followUp}
+                  </div>
+                )}
 
                 {/* Footer actions */}
                 <div className="flex flex-wrap items-center justify-end gap-2 pt-1">

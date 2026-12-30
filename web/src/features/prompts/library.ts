@@ -1,3 +1,5 @@
+import asking from "./asking.json";
+import practitioners from "./practitioners.json";
 import { decisionRule, enhancerTemplate } from "./enhancer";
 import type { PromptAppRecipe } from "./PromptAppsModal";
 
@@ -201,20 +203,37 @@ const catalog: Recipe[] = [
     "对 {{已完成工作}} 查找已有记忆和论坛讨论，整理问题、触发条件、根因、解决步骤、验证与限制。生成适用于 {{复用场景}} 的经验条目，去除私密内容。",
   ],
 ];
-export const library: PromptAppRecipe[] = catalog.map(([category, name, template]) => ({
-  id: `library-${name}`,
-  builtin: true,
-  category,
-  name,
-  template,
-  description:
-    template === enhancerTemplate
-      ? "保留原意，补清楚执行时容易误解的地方。"
-      : template === decisionRule
-        ? "追加到草稿，要求实施者边做边记，最后列出你没指定的设计决定和考虑过的其他选项。"
-        : template.replaceAll(/[{}]/g, ""),
-  fields: inferFields(template),
-}));
+export const collections = [
+  { category: "从业者提示词", items: practitioners },
+  { category: "提问与追问", items: asking },
+];
+
+export const library: PromptAppRecipe[] = [
+  ...catalog.map(([category, name, template]) => ({
+    id: `library-${name}`,
+    builtin: true,
+    category,
+    name,
+    template,
+    description:
+      template === enhancerTemplate
+        ? "保留原意，补清楚执行时容易误解的地方。"
+        : template === decisionRule
+          ? "追加到草稿，要求实施者边做边记，最后列出你没指定的设计决定和考虑过的其他选项。"
+          : template.replaceAll(/[{}]/g, ""),
+    fields: inferFields(template),
+  })),
+  ...collections.flatMap(({ category, items }) =>
+    items.map((item) => ({
+      ...item,
+      id: `library-${item.name}`,
+      builtin: true,
+      category,
+      fields: inferFields(item.template),
+    })),
+  ),
+];
+
 export function templateParts(template: string) {
   return template
     .split(/(\{\{[^{}\r\n]+\}\})/gu)

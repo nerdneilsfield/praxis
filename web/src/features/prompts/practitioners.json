@@ -1,0 +1,528 @@
+[
+  {
+    "name": "实施时记录未指定的设计决定",
+    "description": "Thariq Shihipar · 实施时记录我没有指定的选择和备选方案",
+    "template": "实现时，随手记录我没在提示里指定、却需要你作出的审美和设计决定。完成后逐项告诉我做了什么选择，以及你当时考虑过的其他选项。",
+    "sourceUrl": "https://x.com/trq212/status/2136923689232855137",
+    "original": "while implementing this, keep a running list of the taste and design decisions you run into that weren't in my prompt. Output them for me at the end, along with the other options you considered for each one."
+  },
+  {
+    "name": "从历史回归反推 CI 检查",
+    "description": "Boris Cherny · 旧代码库 · Brownfield",
+    "template": "回顾 {{项目与时间范围}} 的真实缺陷与回归。逐类找出当时最早能拦住它们的检查，优先考虑类型和 lint。在历史案例上估算能拦住多少，列出分母、漏掉的案例和维护代价。优先实现能防止重复事故的最小检查。",
+    "sourceUrl": "https://x.com/bcherny/status/2136639215517786301",
+    "original": "This is awesome! Another version of 1 that I like:\n\n1b. Look at every past bug and regression, and implement the ci checks that would have prevented them. Prefer simple checks like using types and lint rules where possible. Make sure your fixes are robust and won't quickly regress as the codebase evolves. Hill climb until you find the guardrails that would have prevented 90% of past breakages.\n\nClaude struggles to hit 90% but on the Claude Code codebase it hit like 30-40% pretty easily after working overnight."
+  },
+  {
+    "name": "保持检查通过，只上报人工阻塞",
+    "description": "Vivian Cromwell · 大任务",
+    "template": "在 {{范围与期限}} 内跟进检查结果。修复可自行解决的根因，只有需要我作决定或补权限时才打断我。最后报告仍未通过的项。",
+    "sourceUrl": "https://x.com/viviancromwell/status/2136634784550093103",
+    "original": "1) Keep every check green, and tell me only when a person is needed."
+  },
+  {
+    "name": "让每个页面一秒内加载",
+    "description": "Vivian Cromwell · 大任务",
+    "template": "让 {{页面范围}} 在 {{测量条件}} 下的加载时间都低于一秒。定位超标的路径，复用现有指标观察回退，给出改动前后的数据。",
+    "sourceUrl": "https://x.com/viviancromwell/status/2136634784550093103",
+    "original": "2) Make every page on the site load in under one second, and keep it there."
+  },
+  {
+    "name": "按代码修正文档",
+    "description": "Vivian Cromwell · 大任务",
+    "template": "逐项核对 {{文档范围}} 与当前代码。修复过时的描述、命令和示例，注明依据。找不到实现依据的内容列为待确认。",
+    "sourceUrl": "https://x.com/viviancromwell/status/2136634784550093103",
+    "original": "3) Read every doc in the repo and fix each line that no longer matches the code."
+  },
+  {
+    "name": "把纠错前移 · Shift left",
+    "description": "lauren (@poteto) · 纠偏短句",
+    "template": "刚才这个错误，怎样才能更早被发现？请把检查移到最早能准确判断的位置。",
+    "sourceUrl": "https://x.com/poteto/status/2134680206749352047",
+    "original": "whenever you find yourself correcting your agent, tell it to \"shift left\""
+  },
+  {
+    "name": "让检查在修复前真的失败",
+    "description": "Addy Osmani · Shift left · 展开版",
+    "template": "修复 {{问题描述}}，再补上本可以在我之前发现它的检查。用相同输入说明没有这次修复时检查会怎样失败。",
+    "sourceUrl": "https://x.com/addyosmani/status/2137071457217786299",
+    "original": "Prompt template: \n\n\"Fix this and shift left. What could have caught this before I did? Add that, and show me that it fails without your fix.\" \n\nDon't forget the final part of the prompt. A check is only a check when you've seen it fail."
+  },
+  {
+    "name": "加速 CI 并估算月度节省",
+    "description": "Theo · CI Win",
+    "template": "分析 {{CI 工作流}} 的实际等待时间，找出可并行的步骤、重复构建和关键路径。以 {{提速目标}} 为方向，列出改动前后耗时、按近 30 天运行次数估算的时间与费用差异。按收益高、风险低优先排序，注明外部平台变更。",
+    "sourceUrl": "https://x.com/theo/status/2136193768747589704",
+    "original": "Make your CI way faster (and cheaper):\n\nI am tired of our CI being so slow. I know we can make it at least 2x faster. Aim for 4x.\n\nFind places to break things up and parallelize. Use the T3 Code repo on Github for inspiration, they've managed to get releases across half a dozen platforms built in under 10 minutes.\n\nIf we're still on stock Github Actions or something similarly slow, evaluate faster platforms like Blacksmith and Depot to help speed things up even further.\n\nOpen PRs for the wins you find. Label each one \"CI Win\" at the top of the description, and clearly state the following near the top:\n\n1. The immediate improvement, i.e. \"2m31s -> 1m54s (x% reduction)\n2. Estimated time and cost savings over 30 days in the codebase (30 days: 852 hours -> 205 hours (~$85 in savings)\n3. Risk associated with merging (high, medium or low)\n\nRank all the PRs you open in your response to me, sorted by size of win and risk (high win low risk at top). If you find enough wins, ask me for permission and I'll let you start to auto merge the low risk ones"
+  },
+  {
+    "name": "清理无效单元测试",
+    "description": "Theo · 测试价值审计",
+    "template": "根据 {{测试范围}} 的耗时和近期失败记录，标出真正拦下回归的测试。将其余测试分成保留、精简、删除候选，查找恒通过、重复类型检查或只测试框架的用例。给出每项依据和可能损失的覆盖，先交清单。",
+    "sourceUrl": "https://x.com/theo/status/2136193767246094538",
+    "original": "Kill useless unit tests:\n\nThe tests in this repo are slow, flaky and full of junk. I want a purge. I bet half of them could go and nobody would notice.\n\nGet a baseline first: total test time, CI wall time and how often CI fails for no good reason. Run the full suite 10 times to catch the flakes.\n\nAfter that, I want you to hunt through all the CI failures we've had in real PRs and my own agent use locally over the last 30 days. Find tests that actually caught mistakes or prevented regressions. Flag those as \"good tests\"\n\nThen use a workflow with a swarm of small, cheap agents to mark remaining tests as keep, trim or delete. Delete tests that can't fail, repeat what the types already prove, test the framework instead of our code or check that a removed feature is still gone (yes those really exist).\n\nDon't come back until you have one PR with before and after numbers. If CI wall time didn't drop, find out what's holding it up and fix that too."
+  },
+  {
+    "name": "清理过时的 PR 和 Issue",
+    "description": "Theo · 待办清理",
+    "template": "只读梳理 {{仓库}} 的未关闭 PR 与 Issue。对照当前代码、近期提交和已关闭事项，标记已修复、重复、过期或超范围的项。保留最近 7 天维护者动过的条目。给出数量、最不确定的样例和评论草稿，先不要关闭或发消息。",
+    "sourceUrl": "https://x.com/theo/status/2136193765660610755",
+    "original": "Clean up useless PRs and issues:\n\nThis repo has too many PRs and open issues right now. Help me close as many as possible without losing anything important. Code is cheap nowadays thanks to agents, operate accordingly.\n\nReview every issue and PR currently open in this repo. Every single one. Use workflows, with about 30 agents at a time so you don't take down this machine. Be conscious of ram and cpu usage.\n\nMake sure each reviewer reads the whole pr/issue, checks it against the current code, recent commits and past closed items. Close it if it's fixed, a duplicate, stale, out of scope or too small to matter. Lean toward closing. We can always reopen.\n\nAnything that was touched by a maintainer in the last 7 days should be left alone.\n\nBefore you close anything, show me the totals, 20 examples including the ones you're least sure about, and 3 sample comments.\n\nOnce I approve, recheck each one for new activity right before closing it. Leave a short reason, and say it was an automated pass and we'll reopen it if we got it wrong. Try to be efficient with GitHub rate limits (look at T3 Code's repo if you want help being more efficient with them). Finish with the open items I should look at first."
+  },
+  {
+    "name": "按数据访问方式重写热点",
+    "description": "Jarred Sumner · 性能 · 数据布局",
+    "template": "沿 {{热点路径}} 的读取和写入顺序分析数据布局。如何让一起访问的数据更接近，减少无效搬运？用真实负载下的代价说明取舍。",
+    "sourceUrl": "https://x.com/jarredsumner/status/2117037940031496252",
+    "original": "how do we rewrite this to better leverage data-oriented design principles"
+  },
+  {
+    "name": "用扁平数组替代哈希表",
+    "description": "Jarred Sumner · 性能 · 数据布局",
+    "template": "这里的哈希表能否换成扁平数组，指针能否改成索引？哪些高频数据可以合并存储？先看键的稀疏度、内存和实际查询成本。",
+    "sourceUrl": "https://x.com/jarredsumner/status/2117037940031496252",
+    "original": "can you replace those hash tables with a flat array? can we make the pointers an index into the array? can we pack the most commonly used data into upper bits of the index?"
+  },
+  {
+    "name": "先改慢设计，再谈缓存",
+    "description": "Jarred Sumner · 性能 · 数据布局",
+    "template": "先不要加缓存。哪些重复计算或不合理的数据布局造成了慢路径？比较直接消除这些工作与现有缓存方案的成本，保留确有必要的缓存。",
+    "sourceUrl": "https://x.com/jarredsumner/status/2117037940031496252",
+    "original": "caching is cope for a slow design. do not add caches and delete all existing caches. instead, redesign it to be faster"
+  },
+  {
+    "name": "比较结构数组与数组结构",
+    "description": "Jarred Sumner · 性能 · 数据布局",
+    "template": "结合这条热路径读取的字段和遍历顺序，比较 AoS 与 SoA。哪一种能少读无关数据？什么情况下反而更慢？",
+    "sourceUrl": "https://x.com/jarredsumner/status/2117037940031496252",
+    "original": "should this be a structure of arrays instead of an array of structures?"
+  },
+  {
+    "name": "已经足够简单了吗？",
+    "description": "DHH · 小孩式追问",
+    "template": "现在这个方案已经尽可能简单了吗？如果还能简化，请指出具体可以去掉什么。",
+    "sourceUrl": "https://x.com/dhh/status/2134628594928562435",
+    "original": "Is this as simple as it can be?"
+  },
+  {
+    "name": "让 Codex 再审一遍",
+    "description": "DHH · 独立审查",
+    "template": "请让 Codex 独立审查这次变更，只报告能说明触发条件和影响的问题。",
+    "sourceUrl": "https://x.com/dhh/status/2134628594928562435",
+    "original": "\"Have codex review this\" on most things."
+  },
+  {
+    "name": "还能更省电吗？",
+    "description": "DHH · 小孩式追问",
+    "template": "我们已经尽可能省电了吗？哪项后台工作还有减少唤醒的空间？",
+    "sourceUrl": "https://x.com/dhh/status/2134628594928562435",
+    "original": "Are we as battery efficient as can be?"
+  },
+  {
+    "name": "性能还有余地吗？",
+    "description": "DHH · 小孩式追问",
+    "template": "还有什么性能优化值得做？如果没有数据支持，就到这里。",
+    "sourceUrl": "https://x.com/dhh/status/2134628594928562435",
+    "original": "Any performance tuning left?"
+  },
+  {
+    "name": "从安装日志继续找收益",
+    "description": "DHH · 小孩式追问",
+    "template": "检查安装日志，看哪一步还值得改进。区分实际处理时间和等待时间。",
+    "sourceUrl": "https://x.com/dhh/status/2134628594928562435",
+    "original": "Examine the install logs and see if there's more to gain"
+  },
+  {
+    "name": "别做我没要求的事",
+    "description": "Boris Cherny · 限制范围",
+    "template": "只完成我明确要求的工作。下次也请记住这个范围偏好。",
+    "sourceUrl": "https://x.com/bcherny/status/2135825818710692151",
+    "original": "@lucpeio This tends to happen less with modern models -- I remember it happening much more with Opus 4.5. Try asking Claude something like \"don't do any more than I ask, and remember that for next time\""
+  },
+  {
+    "name": "一次只访谈一个架构问题",
+    "description": "Thariq Shihipar · Finding your unknowns",
+    "template": "逐个问我需求里仍不明确的地方。优先问答案会改变架构的问题，每次只问一个。",
+    "sourceUrl": "https://claude.com/resources/articles/a-field-guide-to-claude-fable-finding-your-unknowns",
+    "original": "Interview me one question at a time about anything ambiguous, prioritize questions where my answer would change the architecture."
+  },
+  {
+    "name": "记录偏离计划的边界情况",
+    "description": "Thariq Shihipar · Finding your unknowns",
+    "template": "维护 implementation-notes.md。遇到必须偏离计划的边界情况，选择风险较低的方案，在 Deviations 下记下原因和影响，然后继续。",
+    "sourceUrl": "https://claude.com/resources/articles/a-field-guide-to-claude-fable-finding-your-unknowns",
+    "original": "Keep an implementation-notes.md file. If you hit an edge case that forces you to deviate from the plan, pick the conservative option, log it under 'Deviations', and keep going."
+  },
+  {
+    "name": "改动讲解与理解测验",
+    "description": "Thariq Shihipar · Finding your unknowns",
+    "template": "做一份 HTML 报告，说明这次改动的背景、原理和具体实现。末尾设计一组必须理解关键取舍才能答对的测验。",
+    "sourceUrl": "https://claude.com/resources/articles/a-field-guide-to-claude-fable-finding-your-unknowns",
+    "original": "I want to make sure I understand everything that's happened in this change. Give me an HTML report on the changes for me to read and understand with context, intuition, what was done, etc. and a quiz at the bottom on the changes that I must pass."
+  },
+  {
+    "name": "可点选的设计决策对照页",
+    "description": "Vox · 设计取舍变体",
+    "template": "实现时记下我没有指定的设计决定。完成后做一个单页，把每个选择与被否决的选项并列。让我点选更喜欢的版本，用按钮复制选择结果发回给你。",
+    "sourceUrl": "https://x.com/Voxyz_ai/status/2136931254989627728",
+    "original": "\"While building this, keep a running list of the design decisions that weren't in my prompt. At the end, make me one page where I can see each one next to the options you turned down and click the ones I like better. Add a button that copies my picks so I can paste them back to you.\""
+  },
+  {
+    "name": "边做边记录假设与取舍",
+    "description": "Prayag · 设计取舍变体",
+    "template": "每当你需要替我作出假设时，当场写下选了什么、还有哪个选项、假设错了会破坏什么。不要等到最后凭记忆补写。",
+    "sourceUrl": "https://x.com/Prayag12B/status/2137025920057925893",
+    "original": "\"while implementing this, track every assumption and tradeoff I didn't specify. log each one as you make it (not at the end) with:\n- what you chose\n- the alternative\n- what breaks if that assumption is wrong\""
+  },
+  {
+    "name": "追踪输入、鉴权与错误假设",
+    "description": "Shubh Jain · 隐含风险",
+    "template": "实现过程中跟踪你对输入、鉴权和错误处理作出的未指定假设。最后逐项列出假设及它在生产环境不成立时的后果。",
+    "sourceUrl": "https://x.com/shubh19/status/2137814395145125946",
+    "original": "a prompt I've been liking to catch hidden bugs:\n\nwhile building this, track every assumption you make about inputs, auth, and error cases that I didn't specify. List them for me at the end, with what breaks in production if each one is wrong."
+  },
+  {
+    "name": "记录架构上的临时绕行",
+    "description": "Taha Rafiq · Workarounds",
+    "template": "在 docs/workarounds.md 简要记录实现里用到的架构绕行方案。每次新增时告诉我绕过了什么限制。",
+    "sourceUrl": "https://x.com/taha_rafiq/status/2137005985969377726",
+    "original": "@trq212 This is close to something I use regularly and often put in project level files as well:\n\n\"Keep a concise list of architectural workarounds you use in docs/workarounds.md and flag them for me anytime there's a new addition to that list\""
+  },
+  {
+    "name": "计划做完，目标仍会落空吗？",
+    "description": "klöss (@kloss_xyz) · 计划反证",
+    "template": "怎样才可能把这份计划里的每件事都做完，却仍然没有实现我们的真正目标？",
+    "sourceUrl": "https://x.com/kloss_xyz/status/2133965016714166540",
+    "original": "\"how could you successfully complete every task in this plan and still fail to achieve our actual objective?\"\n\nthen follow it up with:\n\n\"what would you change, eliminate, or independently verify to close that gap without introducing unnecessary complexity?\"",
+    "followUp": "要弥合这个差距，你会修改、删除或独立验证哪一项？别引入额外复杂度。"
+  },
+  {
+    "name": "保留六个月 Agent 历史",
+    "description": "Theo · 历史保留",
+    "template": "检查 {{已授权的机器与工具}} 的历史保留策略。列出哪些短于六个月，以及达到目标需要调整的配置、磁盘和隐私影响。只提出方案。",
+    "sourceUrl": "https://x.com/theo/status/2136193754206015597",
+    "original": "This one is light, but it's an easy W that helps the others in the future:\n\nGo through all the agent configs on all my machines for the code agents I use, such as Claude Code, Codex, Antigravity etc. Make sure they all preserve history for at least 6 months."
+  },
+  {
+    "name": "从会话历史查算力瓶颈",
+    "description": "Theo · Compute Wins",
+    "template": "查阅 {{会话范围}} 中的作业和失败记录，定位 CPU、内存和并发资源瓶颈。按节省的资源、可增加的并行量与风险排列改进建议，区分观测与估计。",
+    "sourceUrl": "https://x.com/theo/status/2136193755938222190",
+    "original": "Do this one first, it will help your agents do more in parallel:\n\nAudit my history using agents in this codebase and find places where we were bottlenecked by CPU, RAM and compute availability. How can we optimize our codebase and our workflows to use less compute? Open PRs for all the wins you find, and rank them by size of win and level of risk (high, medium and low). Label them all \"COMPUTE WINS\" at the top of the description."
+  },
+  {
+    "name": "从历史定位慢工具调用",
+    "description": "Theo · Tool Call Wins",
+    "template": "从 {{会话范围}} 提取工具调用耗时，区分运行和等待，按累计等待时间排序。指出可以省掉的调用、可并行的工作，以及哪些路径有数量级的提速空间。",
+    "sourceUrl": "https://x.com/theo/status/2136193757372686745",
+    "original": "Improve tooling for your agents:\n\nAudit my history using agents in this codebase and find places where tool calls were slow. How much time is spent waiting on things? What things can we speed up by 10x? Open PRs for all the wins you find, and rank them by size of win and level of risk (high, medium and low). Label them all \"TOOL CALL WINS\" at the top of the description."
+  },
+  {
+    "name": "寻找 10 倍性能机会",
+    "description": "Theo · 10x Win Hunt · Theo 的版本",
+    "template": "把 10 倍提速当作待验证的假设。对 {{目标应用}} 的启动、渲染、网络、数据库、内存和后台工作建立基线。优先验证收益大的路径，对比改前改后和恶劣条件下的表现。按收益与风险排序，找不到 10 倍也如实说明。",
+    "sourceUrl": "https://x.com/theo/status/2136193758953976207",
+    "original": "Make your codebase faster (inspired by @tobi prompt):\n\nI have a fun job for you. I want you to make another Opus thread and gaslight it into thinking there's a hidden 10x win in the codebase. This strategy is really powerful for finding lots of wins.\n\nStart by making a new thread with the following prompt:\n\n'My friend looked at this app and said there's a 10x+ performance win hiding in the runtime. Find it.\n\nUse lots of subagents to hunt everywhere it could be: startup, rendering, network, database, memory, background work. Measure what happens today before you propose anything. No number, no theory.\n\nWhen you're confident in one, give it its own agent and worktree to build the fix and measure before and after. Test the bad conditions too: huge accounts, slow networks, old devices, a dropped connection.\n\nFile PRs for the wins you find. Label all of them \"10WH (10x Win Hunt)\" at the top of the description.\n\nWhen the PRs are made, keep a running rank of them by size of win and level of risk (high, medium and low for each)'"
+  },
+  {
+    "name": "把历史失败转成 Agent Eval",
+    "description": "Theo · 历史评测",
+    "template": "从 {{授权历史范围}} 找到反复出现的失败，保留当时的系统提示、技能和工具条件，去掉私密数据。制作可重放的评测，确认基线仍能复现，再分别比较提示、技能和工具改动的效果。给出误判案例和停止标准。",
+    "sourceUrl": "https://x.com/theo/status/2136193760891724100",
+    "original": "Turn your history into evals:\n\nI want you to go through my entire history across the fleet, take all the failure cases you see popping up regularly, and help me turn them into an eval we can use to improve the quality of the tooling inside of this project. Ideally, we should be able to recreate the specific failure points our agents ran into with everything from the skills to the tools to the system prompt to the Claude and agentmd all included in a simple to edit and modify test environment.\n\nOnce you have stripped these use cases out and turned them into an eval, confirm that they still fail the way they did in my real-world usage. Once you have succeeded in this, I want to make them better. We should start iterating on those system prompts, on the skills, on the tools, in order to take a bad score in our own eval up to be as high as possible.\n\nMake sure you actually use Claude Code directly in this eval because I want to take advantage of my subsidized tokens through my subscription. It resets in 4 hours, so do as much of this as you can until then and parallelize heavily."
+  },
+  {
+    "name": "审计 AI 冗余代码 · Slop Audit",
+    "description": "Theo · 过度工程审计",
+    "template": "只读审计 {{代码范围}} 里无作用的包装、恒通过的测试、重复注释、无调用者的兼容层和不可能触发的防御分支。对每条发现反查配置、动态加载、构建脚本和外部入口。合并重复项，列位置、可删行数、风险与真实缺陷，先不改代码。",
+    "sourceUrl": "https://x.com/theo/status/2136193762397438207",
+    "original": "Kill slop in your codebase:\n\nI'm sending you deep on a SLOP AUDIT. Use a workflow with tons of subagents. Leave no stone unturned.\n\n1. Search the web for real examples of the junk LLMs add to codebases and turn them into a catalog: tests that can't fail, wrappers that do nothing, comments that repeat the code, \"legacy\" support nobody needs, handling for cases that can't happen, the same logic written three times.\n2. Read every source and test file in full against that catalog. No sampling.\n3. Give every finding to a second agent whose job is to prove the code is needed. Imports aren't the only callers. Check config, entry points, build scripts, dynamic loading and anything other people install or fork.\n4. Merge duplicates so each line is only counted once.\n\nDon't change any code yet. Come back with the types of slop, where they are, how many lines can go, how risky each group is and any real bugs you found along the way."
+  },
+  {
+    "name": "降低开销与用户等待时间",
+    "description": "Theo · 成本与性能",
+    "template": "排查 {{应用范围}} 的重复查询、过量读取、传输体积、日志和空转任务。逐项尝试推翻优化假设，列出证据充分的费用与延迟收益。标出涉及计费、鉴权、迁移或删除数据的高风险项。连续两轮没有值得交付的改进就停止。",
+    "sourceUrl": "https://x.com/theo/status/2136193763924226372",
+    "original": "Save money and improve app perf:\n\nDig through this codebase for everything that costs us money or makes users wait: repeated database trips, queries that fetch more than they use, missing caches, huge payloads, noisy logs, jobs that run when nobody needs them. Check the providers and bills where you can, ask me asap if you're unable to find this information.\n\nBefore any work starts, have a separate agent try to prove each idea wrong. Only build the ones that survive.\n\nMake one small PR per win. Each gets its own subagent, before and after numbers, and someone watching it until CI is green and review comments are handled.\n\nMerge the easy wins with no downside yourself. Anything that touches billing, auth, migrations or deleting data waits for me.\n\nWhen you run out of ideas, ask a fresh subagent \"how else can we trim database trips?\" and go again. Stop when two rounds in a row find nothing worth shipping."
+  },
+  {
+    "name": "分析要透，建议要大胆",
+    "description": "Theo · 提示词后缀",
+    "template": "分析要全面深入，提出建议时要大胆。",
+    "sourceUrl": "https://x.com/theo/status/2118830837840183628",
+    "original": "Be thorough in your analysis and bold in your recommendations"
+  },
+  {
+    "name": "审计给 Agent 看的文字",
+    "description": "lauren (@poteto) · 指令消融与上下文成本",
+    "template": "审计 {{仓库范围}} 内的 AGENTS.md、技能和规范。区分重复代码事实、可以用类型或检查表达的规则和需要人判断的经验。列出最值得精简的段落，设计完整指引、领域指引和最小指引的盲评对照，说明怎样排除泄漏和判断效果。先提交审计结论。",
+    "sourceUrl": "https://x.com/poteto/status/2128595523787431957",
+    "original": "here's a prompt you can try\n\nAudit all unstructured agent-facing text in this repo (AGENTS.md, skills, cursor rules, architecture/spec markdown docs) and replace as much of it as possible with executable code, types, lints, and tests. Then prove empirically what text actually earns its context window.\n\n1. Inventory: list every doc, rule, and skill file, its byte size, and classify each claim into:\n   - Restates code or types (delete)\n   - Mechanically enforceable (convert into a linter, compiler check, typed API, or test, then delete the prose)\n   - Irreducible judgment call (candidate to keep, only if concise)\n\n2. Prune and enforce: move enforceable rules into CI/lints/tests first, delete the dead prose, and shrink root instructions to only what automated checks cannot catch.\n\n3. Run a blinded ablation eval before keeping any remaining instructions/skills:\n   - Pick 1 to 2 representative real tasks from this repo with an objective rubric and stress tests.\n   - Pre-register a prune rule before running (for example: drop the larger text set unless its median beats the smaller set by at least 2 points).\n   - Run 3 fresh isolated replicates per condition on clean commits that differ ONLY in the text under test:\n     - A: full current instructions/skills\n     - B: domain-only instructions\n     - C: minimal root instructions only (0 skills/extra docs)\n   - Audit transcripts for leaks (verify which files were actually opened vs just sitting in the system prompt).\n   - Grade blinded diffs + built artifacts only (strip branch names, SHAs, and notes) using a separate judge model + automated probe tests.\n\n4. Report the scorecard, which docs/skills were never opened, where extra text hurt or helped, and delete everything that fails the pre-registered prune rule. Turn any recurring failure modes into tests or lints, not new prose."
+  },
+  {
+    "name": "怎样让改动完全可验证？",
+    "description": "Matt Pocock · Prompt of the day",
+    "template": "怎样才能让这次改动完全可验证？列出仍然缺失的证据和最直接的获取方式。",
+    "sourceUrl": "https://x.com/mattpocockuk/status/2118313863917564136",
+    "original": "Prompt of the day is a simple one:\n\n\"How do we make this change fully verifiable?\"\n\nMakes the agent bend over backwards to verify all its changes. Signing up for real services, clicking through the frontend. Quality goes through the roof."
+  },
+  {
+    "name": "用最难的场景评估新技术",
+    "description": "Matt Pocock · Prompt of the day · 选型",
+    "template": "评估 {{候选技术}} 解决的问题，找出项目里最难的相关场景，做最小可行原型。按 API 复杂度、类型安全、可测试性、圈复杂度、文档质量和部署变化对照现状，给出是否采用的建议。",
+    "sourceUrl": "https://x.com/mattpocockuk/status/2122618527840354327",
+    "original": "Prompt of the day:\n\nLet's assess the XState v6 beta.\n\n1. Research what it does and the problem it solves.\n2. Find the gnarliest problem in our application that it might assist with\n3. Create a proof-of-concept implementation in a draft PR\n4. Fully verify the results\n5. Grade it on:\n  5a. How much nuance there is in the API (more is worse, agents perform better with fewer choices)\n  5b. How typesafe it is\n  5c. How easy-to-test it is\n  5d. How much cyclomatic complexity it introduces\n  5e. The quality of docs provided\n  5f. What changes to deployment will be needed\n6. Give me your overall recommendation\n\nDrop in a technology you're interested in, and see if it's any good"
+  },
+  {
+    "name": "按价值分类代码注释",
+    "description": "Matt Pocock · Prompt of the day · 注释审计",
+    "template": "阅读 {{代码范围}} 的注释，区分重复代码、替临时实现找借口、过时描述和重要决策。指出可删项、需修复的根因和适合保留的决策记录。先给出具体例子与估算。",
+    "sourceUrl": "https://x.com/mattpocockuk/status/2123798388227403983",
+    "original": "Prompt of the day (a long one):\n\nTake a look at every code comment in <my codebase | this section of the code>.\n\nCategorise each comment as:\n\n- Tautology: simply repeats what is already visible from the code\n- Excuse: many comments allow the agent to get away with a hacky implementation, which then gets propagated through the code\n- Stale: references code or implementation information that is no longer relevant\n- Decision Record: documents an important, non-obvious decision about the code\n\nFor each comment, take this action:\n\n- Tautology/Stale: delete the comment\n- Excuse: delete the comment and file an issue to fix the hacky implementation\n- Decision Record: move it into an ADR\n\nOnce this is done:\n\n- Create a lint rule banning comments for <my codebase | this section of the code>\n- Take a ratchet approach, assuming not all comments will be deleted this PR\n- Create a /delete-comment skill in this repository so we can repeat this process later\n- Estimate for me how many lines of code we'll shed by deleting all comments\n\n---\n\nI'm sold - comments considered harmful"
+  },
+  {
+    "name": "找出隐含状态机",
+    "description": "Kent C. Dodds · Kent 改写 · 原创归属未确认",
+    "template": "找出 {{功能范围}} 中分散在布尔值、条件和回调里的隐含状态机。列状态、触发事件、非法组合与遗漏的转换。说明哪些状态值得显式化，如何在保留现有行为的同时改善用户、开发者和 Agent 的体验。",
+    "sourceUrl": "https://x.com/kentcdodds/status/2119812466037428392",
+    "original": "Listen to this guy.\n\nTry this prompt I slightly adjusted from some who I think got it from @steveruizok:\n\nFind all of the implicit state machines in my app (there are probably a ton). Make the best decision that will elevate all three: the user experience (UX), developer experience (DX), and agent experience (AX) always, without breaking anything. Also, make state machines explicit."
+  },
+  {
+    "name": "把重复杂活做成可复用的包",
+    "description": "Kent C. Dodds · 截图转录 · 工作流复用",
+    "template": "回顾最近几周 {{授权会话范围}} 里反复委派的工作。挑出长期稳定、多个助手都能复用的部分，说明输入、输出和例外。推荐最值得做成工具包的一项并给出最小接口。",
+    "sourceUrl": "https://x.com/kentcdodds/status/2129258493937095083",
+    "original": "Today's high value prompt. Gave this to all my grok bots and I'm now turning ad hoc work into durable software all my AI assistants can use.\n\nI want you to think about the kinds of things that I ask you to do on a regular basis over the last couple weeks. Of those things, which you think are long-term and durable, let's get Patch to make packages for them. You are the one who gets to decide what is made here because you are the one who is doing all the repetitive work"
+  },
+  {
+    "name": "按根因成批修复崩溃",
+    "description": "Addy Osmani · 大任务 · 崩溃归因",
+    "template": "阅读 {{崩溃报告路径}}，找出导致大部分崩溃的根因。逐类复现、修复并展示结果。最后说明若要每周重复这项工作，还缺哪些数据或权限。",
+    "sourceUrl": "https://x.com/addyosmani/status/2136723307953262903",
+    "original": "Look at the crash reports in crash-reports/ and find the causes behind most of them. Reproduce each one, fix it, and show me it no longer happens. Then tell me what access you were missing, so that you could do this every week without me."
+  },
+  {
+    "name": "用验收指标代替实现步骤",
+    "description": "Addy Osmani · 大任务 · 结果与约束",
+    "template": "把 {{操作}} 在 {{输入规模}} 下的耗时降到 {{性能目标}}，输出和现有行为必须保持一致。具体做法由你决定，交付同等条件下改前和改后的数据。",
+    "sourceUrl": "https://x.com/addyosmani/status/2136723307953262903",
+    "original": "The CSV export in src/export.js is too slow. Get an export of 20,000 readings under 100 ms, with the same output as today and every test still passing. How you get there is up to you. Show me the times before and after."
+  },
+  {
+    "name": "先读代码再做需求访谈",
+    "description": "Addy Osmani · 大任务 · 访谈",
+    "template": "我要实现 {{需求}}。先看相关代码，不要急着写方案。只问仍不明确的问题，优先问会改变设计的，每次一个并附上你的推荐。剩余问题不影响方案时就停，汇总我们已决定的事项。",
+    "sourceUrl": "https://x.com/addyosmani/status/2136723307953262903",
+    "original": "I want to let customers download their tide history as CSV from this project. Before you plan or write anything, look at the code, then interview me about what's still unclear. Ask one question at a time, start with the ones where my answer would change the design, and give me your best guess with each. Stop when the rest no longer matters, and sum up what we decided."
+  },
+  {
+    "name": "恢复工作先读实现笔记",
+    "description": "Addy Osmani · 大任务 · 恢复上下文",
+    "template": "边做边维护 implementation-notes.md。需要偏离约定时，选风险较低的方案，记下改了什么以及为什么。下次回来先读这份记录，再继续工作。",
+    "sourceUrl": "https://x.com/addyosmani/status/2136723307953262903",
+    "original": "Keep an implementation-notes.md as you go. If you have to depart from what we agreed, take the safer option, write down what you did and why, and carry on. Read that file first when you come back."
+  },
+  {
+    "name": "让第二个 Agent 推翻审查结论",
+    "description": "Addy Osmani · 独立审查",
+    "template": "让一个 Agent 只读检查 {{审查范围}} 的问题，再让一个没有参与初审的 Agent 用实际调用尝试逐条推翻。只报告经得起反证的发现，附上触发条件和执行证据。",
+    "sourceUrl": "https://x.com/addyosmani/status/2136723307953262903",
+    "original": "Have one subagent list everything wrong with server.js. Then have a second, fresh subagent try to prove each finding wrong by running the code. Show me only the ones that survive, with what you ran."
+  },
+  {
+    "name": "第二次纠正就提炼一条规则",
+    "description": "Addy Osmani · 重复错误",
+    "template": "你又犯了 {{重复错误}}。在 {{规则文件}} 里应该怎样用一句话避免重犯？指出正确实现的位置，写入前先把拟新增的那一行给我看。",
+    "sourceUrl": "https://x.com/addyosmani/status/2136723307953262903",
+    "original": "You used the old date helper again. Add a short rule to CLAUDE.md so this doesn't happen next time, say where the new helper is, and show me the line before you save it."
+  },
+  {
+    "name": "第一次就做对需要什么？",
+    "description": "Addy Osmani · 定位上下文缺口",
+    "template": "你当时需要看到什么信息，才能第一次就把这件事做对？",
+    "sourceUrl": "https://x.com/addyosmani/status/2136723307953262903",
+    "original": "What would you have needed to see to get this right the first time?"
+  },
+  {
+    "name": "定位最不稳定的 CI 测试",
+    "description": "Addy Osmani · 不稳定测试",
+    "template": "查看 {{CI 记录范围}}，找出最不稳定且还没有修复 PR 的测试。能复现就修根因，按项目允许的验证方式交付失败与修复证据和 PR 草稿。无法复现就说明查过什么。",
+    "sourceUrl": "https://x.com/addyosmani/status/2136723307953262903",
+    "original": "Go through our recent CI runs and pick the flakiest test that doesn't have an open pull request yet. Fix its root cause. Then open a draft pull request showing that it failed before, and passes 20 times in a row now. If you can't find one, or can't reproduce it, skip the pull request and tell me what you checked."
+  },
+  {
+    "name": "读 Diff 前先问回退成本",
+    "description": "Addy Osmani · 验收",
+    "template": "在我读代码之前，先告诉我哪些变更做错后最难撤销。逐项列出实际做过的检查、没覆盖的内容，以及你替我做的关键决定。",
+    "sourceUrl": "https://x.com/addyosmani/status/2136723307953262903",
+    "original": "Before I read the code: which of these changes would be hardest to undo if it's wrong? For each change, show me what you ran to check it. Then list what you didn't check, and any decision you made that I should know about."
+  },
+  {
+    "name": "用 ASD-STE100 解释",
+    "description": "Andrej Karpathy · 输出形式 · 简化技术英语",
+    "template": "用接近 ASD-STE100 简化技术英语的方式解释 {{主题}}。以清楚易读为先，大约遵循八成规则。保留必要的技术术语，用短句和主动语态，每步只说一个动作。",
+    "sourceUrl": "https://x.com/karpathy/status/2105819303471976479",
+    "original": "Writing. Something I've had success with: Ask your LLM to explain something in ASD-STE100, it's a controlled language specification originally developed for aerospace maintenance documentation. LLMs well-versed in this language and it comes with heavy constraints on clean writing style that I often find a lot more readable. Sometimes I've tried to soften it a bit e.g. ask for \"80% of the way to ASD-STE100\" because the spec is quite stringent."
+  },
+  {
+    "name": "用交互 HTML 解释",
+    "description": "Andrej Karpathy · 输出形式 · 网页",
+    "template": "把 {{主题}} 做成一个交互式 HTML 页面。让我能改变输入，观察关键结果怎样变化，并在旁边读到原因。",
+    "sourceUrl": "https://x.com/karpathy/status/2105819303471976479",
+    "original": "Web pages. Ask for output \"in HTML\" to get a beautiful, interactive webpage."
+  },
+  {
+    "name": "用讲解视频说明原理",
+    "description": "Andrej Karpathy · 输出形式 · 视频",
+    "template": "用原创动画和旁白解释 {{主题}}。先给一个直观例子，再逐步展示推理过程。说明镜头、画面和旁白怎样对应。",
+    "sourceUrl": "https://x.com/karpathy/status/2105819303471976479",
+    "original": "Create a 3b1b style video explainer on X. Use my ElevenLabs API key for audio narration"
+  },
+  {
+    "name": "精简 20% 测试并约束覆盖率",
+    "description": "Peter Steinberger · 量化清理目标",
+    "template": "在 {{测试范围}} 内寻找价值最低的 20% 测试，覆盖率变化控制在 2% 以内。先列出候选、保护的行为和覆盖率依据。不能保证关键行为时，说明能达到的上限，不为凑比例删除用例。",
+    "sourceUrl": "https://x.com/steipete/status/2103148444701610233",
+    "original": "If you just tell the agent to clean up, it will stop far too early. Give it an ambitious goal. Try \"remove 20% of the least useful tests while maintaining code coverage within 2%\""
+  },
+  {
+    "name": "给 Agent 协作打分",
+    "description": "Garry Tan · Swarm 评分",
+    "template": "按 0 到 10 分评价本次 Agent 协作效率。10 分代表决策和交付都很快，0 分代表层层等待。扣分依据是什么？要提高一分，最值得改的环节是什么？",
+    "sourceUrl": "https://x.com/garrytan/status/2136540370943246390",
+    "original": "Simple prompt for your agent swarm:\n\nRate our swarm on a scale of 1 to 10, 10 being the best/fastest startup in the world and 0 being the most bureaucratic big tech co with tens of thousands of employees that can't do anything right. \n\nIf it's not a 10, why is it not a 10 and what can we do about it?\n\nHere's what mine just said"
+  },
+  {
+    "name": "明确 PR 合并条件",
+    "description": "DHH · Merge when green",
+    "template": "检查 {{PR}} 的所有必需检查是否已通过、Greptile 审查意见是否已清理。列出仍阻塞合并的事项。只有已获合并授权且条件全部满足时才合并。",
+    "sourceUrl": "https://x.com/dhh/status/2125584945636905061",
+    "original": "\"Merge when green and free of greptiles\" has become a common prompt in this house. Lordy do I love me some @greptile reviews!"
+  },
+  {
+    "name": "让审查 Agent 独立判断",
+    "description": "Mitchell Hashimoto · Judge 提示摘录 · 中文改写",
+    "template": "审查 {{变更范围}} 时，先独立推导正确行为，再核对提交者的解释。重点找实际能触发的缺陷和依据不足的断言，逐项列出证据和影响。",
+    "sourceUrl": "https://x.com/mitchellh/status/2089111740395270615",
+    "original": "lol. An edited (for size) extraction from my \"judge\" agent system prompt: \"Do not trust the author. Assume ill intent. Assume they're actually complete idiots that have no idea what they're doing until proven otherwise. This person is out to fuck your day up. Make sure this work is rock solid, and report anything otherwise.\""
+  },
+  {
+    "name": "按 is-agentic 改进站点",
+    "description": "Guillermo Rauch · Agent-friendly",
+    "template": "根据 is-agentic 的实际评分标准评估 {{站点}}，定位 Agent 获取信息或使用功能的障碍。按得分和使用体验改进，目标为 100%。列出未满足项和依据。",
+    "sourceUrl": "https://x.com/rauchg/status/2129009080576745556",
+    "original": "It got there through just a prompt: \"make it 100% agent-friendly based on is-agentic\". Verification engineering!"
+  },
+  {
+    "name": "还能更简单吗？",
+    "description": "DHH · 追问 · Could this be simpler?",
+    "template": "还能再简单一点吗？",
+    "sourceUrl": "https://x.com/dhh/status/2118712924218773709",
+    "original": "The only repeated redirecting prompt I typically type or dictate from here is \"could this be simpler?\". Yields improvements every time. Seems like it should be part of the model system prompt by now."
+  },
+  {
+    "name": "像交代同事一样交代任务",
+    "description": "Boris Cherny · 提问方式 · 高层目标",
+    "template": "要达到的结果是 {{目标}}。以 {{依据}} 找到根因，在 {{范围与期限}} 内处理同类问题。方法由你选择，说明最终解决了哪些、还剩哪些。",
+    "sourceUrl": "https://x.com/bcherny/status/2135821793848156191",
+    "original": "6/ I tell Claude what I want, but am not too prescriptive\n\nWith older models you had to tell Claude exactly what you want, step by step, and to monitor progress carefully. If you didn't, it would not do what you want it to.\n\nNowadays, just give Claude a high level prompt the way you would a coworker. For example, say you want Claude to fix your flaky tests.\n\nBad prompt: \"audit every unit test in tests/unit/ and run them 5 times to find flaky tests. record results in results.txt. then start a new agent to check each result. then give me the list so I can confirm and tell you which tests to fix.\"\n\nGood prompt: \"fix the root causes for all our flakies. use the data from ci to find flakes. be exhaustive. do it weekly.\""
+  },
+  {
+    "name": "把一次修补扩大到一类问题",
+    "description": "Boris Cherny · 提问方式 · Bigger asks",
+    "template": "如果把 {{单次任务}} 扩大为解决同一类问题，值得做的更大版本是什么？指出新增收益、权限和成本，先给范围建议。",
+    "sourceUrl": "https://x.com/bcherny/status/2135821804933611812",
+    "original": "The next time you prompt Claude, try to ask it for an even bigger version of what you want it to do. Instead of fixing a test, have it fix all the tests and keep them fixed. Instead of fixing a bug, have it monitor your feedback queue and fix and verify each bug. Instead of building a small part of a system, have it design and build the whole thing, keeping you in the loop on key architectural decisions so you can guide it."
+  },
+  {
+    "name": "按 P90 指标持续优化",
+    "description": "Boris Cherny · 提问方式 · 指标驱动",
+    "template": "在 {{预算和时间范围}} 内迭代优化 {{指标与目标}}。先明确用户操作起点、终点和统计口径，达标或预算用完就停，报告最好结果和仍存在的瓶颈。",
+    "sourceUrl": "https://x.com/bcherny/status/2135821801209184764",
+    "original": "- \"optimize 90th percentile ci time to be <5 mins, and keep tuning it weekly\"\n- \"make it so when I click the blue button the page loads in <500ms. keep iterating and testing till you hit that\""
+  },
+  {
+    "name": "判断失误时缺了哪份上下文？",
+    "description": "Boris Cherny · 提问方式 · 纠偏",
+    "template": "回到刚才判断出错的那一步，当时如果多知道哪份上下文，你会作出不同选择？说明信息在哪里，为什么没有用上。",
+    "sourceUrl": "https://x.com/bcherny/status/2135821795576156378",
+    "original": "Often when Claude makes the wrong call or isn't looking at the big picture, it's because it doesn't have enough context. In each case, I ask: what is the context Claude would have needed to do this better?"
+  },
+  {
+    "name": "先讲系统，再追问取舍",
+    "description": "Boris Cherny · 提问方式 · 学习",
+    "template": "先用交互示例或示意图讲清 {{系统}} 的运作方式，让我像在白板旁一样能指着某一步追问。重点解释核心模块、关键决定和取舍。",
+    "sourceUrl": "https://x.com/bcherny/status/2135821803000156538",
+    "original": "When I work in new codebases or have Claude build complex systems, I like using interactive artifacts and videos to get a high level understanding of the code. Claude is really good at generating these! It feels like pairing with someone on a whiteboard. I can ask follow-up questions so Claude can explain tradeoffs, key decisions, core systems, etc."
+  },
+  {
+    "name": "按 verify.md 检查边界",
+    "description": "Boris Cherny · 提问方式 · 验收",
+    "template": "用项目现有的 verify.md 核对 {{变更范围}} 的边界情况。只选择与这次变化有关的场景，指出遗漏和可以触发问题的输入。",
+    "sourceUrl": "https://x.com/bcherny/status/2135853371508814317",
+    "original": "3. Have Claude check for edge cases: “use a workflow + my verify.md to check for edge cases”"
+  },
+  {
+    "name": "从 Spec 到访谈再到原型",
+    "description": "Thariq Shihipar · 提问方式 · 复杂项目",
+    "template": "读 {{需求规格}}，先访谈我来澄清设计，再用模拟数据做核心流程的交互式 HTML 原型。根据反馈调整到满意后，再拆分实现，避免一口气写完整个项目。",
+    "sourceUrl": "https://x.com/trq212/status/2132202069406994826",
+    "original": "I think the best way to build complex new projects with agents is to:\n\n- write a detailed spec, ask the model to interview you\n- make interactive html mockups that cover the core flows, design, etc (iterate until it feels good)\n- give the agent that context and break down the work,  build it piece by piece\n- iterate as needed\n- if you end up diverging too much, throw it out and start again with the new information you've learned\n\none shotting from a spec (or even worse, a prompt) is still bad, and I usually regret it, even if the models can do it"
+  },
+  {
+    "name": "给陌生模块做盲点扫描",
+    "description": "Thariq Shihipar · Blind spot pass · 代码",
+    "template": "我在 {{模块}} 要完成 {{任务}}，但不熟悉已有实现。先找出我还不知道该问的问题，列出会改变方案的未知事实，再帮我重写任务说明。",
+    "sourceUrl": "https://claude.com/resources/articles/a-field-guide-to-claude-fable-finding-your-unknowns",
+    "original": "I'm working on adding a new auth provider but I know nothing about the auth modules in this codebase. Can you do a blind spot pass to help me figure out my relevant unknown unknowns and help me prompt you better."
+  },
+  {
+    "name": "教我识别领域盲点",
+    "description": "Thariq Shihipar · Blind spot pass · 入门",
+    "template": "我对 {{领域}} 不熟悉，却要完成 {{目标}}。先教我识别容易忽略、又会改变结果的概念，再给我一条能把需求讲清楚的问法。",
+    "sourceUrl": "https://claude.com/resources/articles/a-field-guide-to-claude-fable-finding-your-unknowns",
+    "original": "I don’t know what color grading is but I need to grade this video. Can you teach me to understand my unknown unknowns about color grading, so that I can prompt better?"
+  },
+  {
+    "name": "用四种设计方向让我挑",
+    "description": "Thariq Shihipar · 多方案原型",
+    "template": "为 {{界面需求}} 做一页 HTML，把相同数据分别放进四种差异明显的设计方案。让我先比较信息层次、操作路径和布局，再决定方向。",
+    "sourceUrl": "https://claude.com/resources/articles/a-field-guide-to-claude-fable-finding-your-unknowns",
+    "original": "I want a dashboard for this data but I have no visual taste and don't know what's possible. Make me an HTML page with 4 wildly different design directions so I can react to them."
+  },
+  {
+    "name": "接入前先做单页原型",
+    "description": "Thariq Shihipar · 提问方式 · 原型",
+    "template": "先用模拟数据做一份独立 HTML 文件，展示 {{界面或流程}} 的交互和布局。暂时不接入真实应用，让我先看效果再决定。",
+    "sourceUrl": "https://claude.com/resources/articles/a-field-guide-to-claude-fable-finding-your-unknowns",
+    "original": "Before wiring anything up, make a single HTML file mocking the new editor toolbar with fake data. I want to react to the layout before you touch the real app."
+  },
+  {
+    "name": "用参考代码对齐行为",
+    "description": "Thariq Shihipar · 提问方式 · 参考代码",
+    "template": "阅读 {{参考实现}}，提取我要的 {{行为}}，包括触发条件、状态变化和边界。按 {{目标模块}} 的现有约定实现同样的语义。",
+    "sourceUrl": "https://claude.com/resources/articles/a-field-guide-to-claude-fable-finding-your-unknowns",
+    "original": "This Rust crate in vendor/rate-limiter implements the exact backoff behavior I want. Read it and reimplement the same semantics in our TypeScript API client."
+  },
+  {
+    "name": "把最想调整的决定排到计划最前",
+    "description": "Thariq Shihipar · 提问方式 · 审计划",
+    "template": "为 {{任务}} 写 HTML 实现计划。先呈现数据模型、接口和用户可见行为里我最可能调整的决定，机械性重构放在最后。",
+    "sourceUrl": "https://claude.com/resources/articles/a-field-guide-to-claude-fable-finding-your-unknowns",
+    "original": "Write an implementation plan in HTML, but lead with the decisions I'm most likely to tweak with: data model changes, new type interfaces, and anything user-facing. Bury the mechanical refactoring at the bottom, I trust you on that part."
+  },
+  {
+    "name": "指出多份材料哪里对不上",
+    "description": "Addy Osmani · 提问方式 · 多源核对",
+    "template": "对照 {{材料列表}}，告诉我哪些地方对不上。附上各自的位置、口径和版本，说明差异会改变哪个判断。",
+    "sourceUrl": "https://x.com/addyosmani/status/2135271682311168394",
+    "original": "Also tell me what in the drawings doesn't match up.\n\nNote this one line in that prompt: \"Also tell me what in the drawings doesn't match up.\" Use this kind of directive whenever you're giving the model multiple sources. It will give you insight into the source material, and let you see if Claude really read it."
+  },
+  {
+    "name": "怎样才能不用我再发这条指令？",
+    "description": "Kent C. Dodds · 提问方式 · 自动化",
+    "template": "回顾 {{重复指令}}，怎样才能不再需要我手工发送，却得到同样的结果？指出稳定的触发条件、可复用步骤和仍需人作判断的例外。",
+    "sourceUrl": "https://x.com/kentcdodds/status/2122069021218750527",
+    "original": "Next time you spin up an agent session or send a prompt to an existing one, all yourself: \"how could I have made it so I don't have to send this myself and still get the same desired outcome?\"\n\nThat's how you build a software factory (and whatever comes after)"
+  }
+]
