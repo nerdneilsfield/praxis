@@ -8,6 +8,13 @@
 2. 检查运行中的回合、审批、持久作业和终端。退出浏览器不会停止已托管的回合，但停止 Daemon 会影响它管理的进程。等相关工作结束后再安排服务切换。
 3. 记下现用配置文件和状态目录。如果有自定义 `--config` 或 `--state-dir`，升级后继续使用同一路径。在第一次用新版打开状态库前，备份配置和状态数据。复制整个目录前先停止写入，妥善保护其中的凭证和设备密钥。
 
+## 从 0.8.6 升级到 0.8.7
+
+1. 备份 `config.toml`、`models.json`、完整 Daemon 状态目录和 Bridge 状态文件。自部署 Relay 时保留站点配置、注册令牌及路由数据库所在的数据卷。
+2. 等待工作结束后先升级 Daemon，再升级 CLI、Desktop、Web 和 [Bridge 0.8.7](https://github.com/nerdneilsfield/praxis-feishu/releases/tag/v0.8.7)。RPC v2、数据库 v38、Bridge 状态 v5 和 Relay 协议 v2 保持不变。正常升级无需 `--force`。
+3. 要在控制流短暂中断时保留已连接的数据流，请同时升级 Relay 服务端和主机连接器，并让反向代理透传 `X-Praxis-Connector`。现有地址和站点可继续使用。
+4. [Tailscale 私网 Web](relay.md#用系统-tailscale-直接访问-praxis-web)、WireGuard 和 Cloudflare 隧道都按需开启。启用后请备份并保护设备密钥、WireGuard 配置及隧道令牌文件。私网免登录会向所有可达该端口的设备授予 Owner 权限。
+
 ## 从 0.8.5 升级到 0.8.6
 
 1. 备份 `config.toml`、`models.json`、完整 Daemon 状态目录和 Bridge 状态文件。自部署 Relay 时保留注册令牌、主机站点配置和 `routes.sqlite3` 所在的数据卷。保留原浏览器配置文件，工具收藏与最近记录按客户端和连接保存。

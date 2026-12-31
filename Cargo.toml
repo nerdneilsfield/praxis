@@ -3,7 +3,7 @@ members = ["relay", "crates/praxis-*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.8.6"
+version = "0.8.7"
 
 [package]
 name = "praxis"
