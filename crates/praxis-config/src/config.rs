@@ -2133,6 +2133,8 @@ pub struct Hook {
 /// A bridge the daemon starts with itself and stops with itself.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Bridge {
+    #[serde(skip)]
+    pub clear_env: bool,
     pub name: String,
     pub command: String,
     #[serde(default)]
@@ -2216,6 +2218,18 @@ pub struct Daemon {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Relay {
     pub app_url: Option<String>,
+    #[serde(default)]
+    pub proxy: BTreeMap<String, String>,
+    #[serde(default)]
+    pub clients: BTreeMap<String, RelayClient>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum RelayClient {
+    Wireguard { config: String },
+    Tailscale { port: std::num::NonZeroU16 },
+    Cloudflared { token_file: String },
 }
 
 impl Daemon {

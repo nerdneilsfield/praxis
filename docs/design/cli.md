@@ -47,12 +47,12 @@ praxis ports forward | list | close
 praxis mcp [--json] | serve --session <SESSION_ID>
 praxis trust status | allow | deny              信任记录在 state/trust.toml（仅允许或拒绝，不再对项目配置做摘要校验）
 praxis config show [--sources] [--json]
-praxis daemon start | stop | restart | status [--json] | run | proxy | schema
+praxis daemon start | stop [--force] | restart [--force] | status [--json] | run | proxy | schema
 praxis logs [-n|--lines N] [-f|--follow] [--level LEVEL] [-g|--grep TEXT]... [-v|--exclude TEXT]... [-t|--target MODULE] [--since TIME] [--until TIME] [--bridge NAME | --stderr] [--path]   （别名 `log`）
 praxis schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] <PROMPT | -> | list [--session ID] [--json] | rm <ID>
 praxis doctor [--json]
 praxis init [--global] [--update]           创建项目/全局配置；--update 增量合并新增默认配置项而不覆盖已有编辑
-praxis relay [--site SITE] enable --relay-url URL [--down-url URL] [--public-url URL] [--public-down-url URL] [--app-url URL] [--name NAME]
+praxis relay [--site SITE] enable --relay-url URL [--proxy URL_OR_DIRECT] [--down-url URL] [--public-url URL] [--public-down-url URL] [--app-url URL] [--name NAME]
 praxis relay [--site SITE] connect | pair [--app-url URL] | status | devices | revoke | disable
 praxis web [--bind <ADDR>] [--token TOKEN] [--no-auth] [--unsafe-no-auth] [--open] [--trust-proxy] [--trust-proxies LIST]... [--trust-clients|--trust-client LIST]... [--allowed-origin ORIGIN]... [--dev-origin ORIGIN] [--allow-daemon-stop] [--no-qr]
 praxis acp

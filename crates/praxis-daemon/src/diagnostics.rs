@@ -164,7 +164,7 @@ fn trust_check(trust: &Result<ProjectTrust>, report: &mut Report) {
 }
 
 fn environment_checks(state: Result<std::path::PathBuf>, shell: &str, report: &mut Report) {
-    match state.and_then(|state| crate::daemon::manage(&state, "status", None)) {
+    match state.and_then(|state| crate::daemon::manage(&state, "status", None, false)) {
         Ok(daemon) => report.add("daemon", Status::Ok, daemon),
         Err(error) => report.add("daemon", Status::Fail, error.to_string()),
     }

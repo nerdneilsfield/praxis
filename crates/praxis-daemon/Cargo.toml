@@ -75,7 +75,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 jsonrpsee = { version = "0.26", features = ["async-client", "jsonrpsee-types"] }
 libc = { version = "0.2.192", optional = true }
 rand = { version = "0.10", optional = true }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream", "socks", "http2"], optional = true }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"], optional = true }
 rustix = { version = "1.1.7", features = ["net"], optional = true }
 schemars = "1"

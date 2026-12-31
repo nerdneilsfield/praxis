@@ -58,6 +58,9 @@ enum Action {
         /// Optional connector download address. Shared by browsers unless --public-url is set.
         #[arg(long, env = "PRAXIS_RELAY_DOWN_URL", hide_env_values = true, value_parser = endpoint)]
         down_url: Option<String>,
+        /// Connector-only HTTP(S) or SOCKS5(H) proxy URL, or direct
+        #[arg(long, env = "PRAXIS_RELAY_PROXY", hide_env_values = true)]
+        proxy: Option<String>,
         /// Override [relay].app_url for this registration (HTTPS or loopback HTTP)
         #[arg(long, env = "PRAXIS_RELAY_APP_URL", hide_env_values = true, value_parser = app_origin)]
         app_url: Option<String>,
@@ -112,6 +115,8 @@ fn app_origin(raw: &str) -> std::result::Result<String, String> {
 
 #[derive(Serialize, Deserialize)]
 struct Settings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<String>,
     relay: String,
     down: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -247,7 +252,58 @@ fn registrations(state: &Path) -> Registrations {
     found
 }
 
+// Keep tunnel credentials and client processes local to the daemon. Use the
+// existing bridge supervisor for shutdown, crash backoff, status and logs.
+fn configure_clients(state: &Path, daemon: &mut Daemon) -> Result<()> {
+    use config::RelayClient;
+    for (id, client) in &daemon.relay.clients {
+        let name = format!("relay-client-{}", site_name(id)?);
+        if daemon.bridge.iter().any(|bridge| bridge.name == name) {
+            return Err(format!("duplicate relay client bridge {name}").into());
+        }
+        let (command, args) = match client {
+            RelayClient::Wireguard { config } => ("wireproxy", vec!["-c".into(), config.clone()]),
+            RelayClient::Tailscale { port } => {
+                let dir = state.join(&name);
+                fs::create_dir_all(&dir)?;
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+                let socket = dir.join("tailscaled.sock");
+                check_socket(&socket)?;
+                (
+                    "tailscaled",
+                    vec![
+                        "--tun=userspace-networking".into(),
+                        format!("--statedir={}", dir.display()),
+                        format!("--socket={}", socket.display()),
+                        format!("--socks5-server=127.0.0.1:{port}"),
+                    ],
+                )
+            }
+            RelayClient::Cloudflared { token_file } => (
+                "cloudflared",
+                vec![
+                    "tunnel".into(),
+                    "--no-autoupdate".into(),
+                    "run".into(),
+                    "--token-file".into(),
+                    token_file.clone(),
+                ],
+            ),
+        };
+        daemon.bridge.push(Bridge {
+            clear_env: true,
+            name,
+            command: command.into(),
+            args,
+            env: BTreeMap::new(),
+            login_shell: Some(false),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn configure(state: &Path, daemon: &mut Daemon) -> Result<BTreeMap<String, PathBuf>> {
+    configure_clients(state, daemon)?;
     let mut configs = BTreeMap::new();
     let found = registrations(state);
     for error in found.errors {
@@ -260,7 +316,7 @@ pub(crate) fn configure(state: &Path, daemon: &mut Daemon) -> Result<BTreeMap<St
         }
         let mut name = String::from("praxis-relay");
         // Pin every managed site, including default, even if the daemon inherited PRAXIS_RELAY_SITE.
-        let args = vec![
+        let mut args = vec![
             "--state-dir".into(),
             state.to_string_lossy().into_owned(),
             "relay".into(),
@@ -268,6 +324,9 @@ pub(crate) fn configure(state: &Path, daemon: &mut Daemon) -> Result<BTreeMap<St
             site.clone(),
             "connect".into(),
         ];
+        if let Some(config) = &daemon.config {
+            args.extend(["--config".into(), config.to_string_lossy().into_owned()]);
+        }
         if site != "default" {
             name.push_str(&format!("-{site}"));
         }
@@ -276,6 +335,7 @@ pub(crate) fn configure(state: &Path, daemon: &mut Daemon) -> Result<BTreeMap<St
         }
         configs.insert(name.clone(), dir.join("config.json"));
         daemon.bridge.push(Bridge {
+            clear_env: false,
             name,
             command: std::env::current_exe()?.to_string_lossy().into_owned(),
             args,
@@ -317,12 +377,35 @@ fn remove_config(dir: &Path) -> Result<()> {
     fs::remove_file(dir.join("config.json"))?;
     store_devices(dir, &Devices::new())
 }
-fn http() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+fn http(proxy: Option<&str>) -> Result<reqwest::Client> {
+    let mut client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .http2_adaptive_window(true)
         .connect_timeout(Duration::from_secs(12))
-        .read_timeout(Duration::from_secs(70))
-        .build()?)
+        .read_timeout(Duration::from_secs(70));
+    match proxy {
+        None => (),
+        Some("direct") => client = client.no_proxy(),
+        Some(raw) => {
+            let url = Url::parse(raw)?;
+            if !matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+                || url.host().is_none()
+                || !matches!(url.path(), "" | "/")
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(
+                    "expected direct or an HTTP(S)/SOCKS5(H) proxy without credentials or path"
+                        .into(),
+                );
+            }
+            client = client.proxy(reqwest::Proxy::all(url)?);
+        }
+    }
+    Ok(client.build()?)
 }
 
 pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> {
@@ -337,6 +420,7 @@ pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> 
     let socket = control_socket(&dir);
     if let Action::Enable {
         relay_url,
+        proxy,
         public_url,
         public_down_url,
         down_url,
@@ -370,7 +454,9 @@ pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> 
         {
             eprintln!("Warning: HTTP relay endpoints expose connection tickets to the network.");
         }
-        let mut request = http()?.post(format!("{relay_url}/v1/register"));
+        let configured = Daemon::load(config)?.relay.proxy;
+        let mut request = http(proxy.as_ref().or(configured.get(&site)).map(String::as_str))?
+            .post(format!("{relay_url}/v1/register"));
         if let Ok(token) = std::env::var("PRAXIS_RELAY_REGISTRATION_TOKEN") {
             request = request.bearer_auth(token);
         }
@@ -386,6 +472,7 @@ pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> 
         let mut public = keys.public;
         public.extend_from_slice(&Sha256::digest(signing.public_key().as_ref()));
         let settings = Settings {
+            proxy,
             public_url,
             public_down_url,
             down: down_url.unwrap_or_else(|| relay_url.clone()),
@@ -421,7 +508,11 @@ pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> 
                 fs::remove_file(&socket)?;
             }
             let listener = UnixListener::bind(&socket)?;
+            let configured = Daemon::load(config)?.relay.proxy;
+            let proxy = settings.proxy.as_ref().or(configured.get(&site));
             let host = Arc::new(Host {
+                instance: uuid::Uuid::new_v4().simple().to_string(),
+                http: http(proxy.map(String::as_str))?,
                 signing: PqdsaKeyPair::from_seed(
                     &ML_DSA_65_SIGNING,
                     &B64.decode(&settings.signing_seed)?,
@@ -431,9 +522,11 @@ pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> 
                 state: state.to_owned(),
                 #[cfg(feature = "web")]
                 web_config: config.map(Path::to_owned),
-                http: http()?,
                 access: Mutex::new(Access {
                     online: false,
+                    connect_ms: 0,
+                    reconnects: 0,
+                    failure: Some("connecting".to_owned()),
                     invite: None,
                     devices: load_devices(&dir)?,
                 }),
@@ -578,6 +671,7 @@ fn revoke(dir: &Path, devices: &mut Devices, id: &str) -> Result<bool> {
 }
 
 struct Host {
+    instance: String,
     dir: PathBuf,
     state: PathBuf,
     #[cfg(feature = "web")]
@@ -588,6 +682,9 @@ struct Host {
     access: Mutex<Access>,
 }
 struct Access {
+    connect_ms: u128,
+    reconnects: u64,
+    failure: Option<String>,
     online: bool,
     devices: Devices,
     invite: Option<Invitation>,
@@ -639,11 +736,16 @@ impl Host {
             } else if cmd == "status" {
                 let access = self.access.lock().unwrap();
                 format!(
-                    "{} · {} · {} · {} devices",
+                    "{} · {} · {} · {} devices · {} · {} reconnects",
                     self.settings.name,
                     if access.online { "online" } else { "offline" },
                     self.settings.browser_endpoints().0,
-                    access.devices.len()
+                    access.devices.len(),
+                    access
+                        .failure
+                        .clone()
+                        .unwrap_or_else(|| format!("control {} ms", access.connect_ms)),
+                    access.reconnects,
                 )
             } else if let Some(id) = cmd["revoke"].as_str() {
                 match revoke(&self.dir, &mut self.access.lock().unwrap().devices, id) {

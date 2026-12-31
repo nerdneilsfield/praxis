@@ -274,10 +274,14 @@ export async function connect(
     }
     signal.throwIfAborted();
     connected = true;
+    // Large messages can take minutes on slow links. Only time out a stalled record.
+    const nextRecord = () => {
+      deadline(90_000);
+      return readRecord();
+    };
     async function receive() {
       for (;;) {
-        deadline(90_000);
-        const message = await readMessage(keys.receive, readRecord);
+        const message = await readMessage(keys.receive, nextRecord);
         signal.throwIfAborted();
         if (message) onMessage(message);
       }

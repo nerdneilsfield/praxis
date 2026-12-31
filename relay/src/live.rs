@@ -46,6 +46,8 @@ pub struct Live {
 }
 
 struct Control {
+    instance: Option<String>,
+    disconnected: Option<Instant>,
     notices: mpsc::Sender<Bytes>,
     stream: Lease,
     pairs: Vec<[String; 2]>,
@@ -65,8 +67,8 @@ pub struct Upload {
     next: u64,
 }
 
-// A control owns its connections. Both downloads of a connection share one
-// child token, so dropping either body also stops the other and any blocked POST.
+// Downloads share a token independent of the replaceable control stream.
+// Dropping either download stops the other and any blocked POST.
 struct Lease {
     closed: CancellationToken,
     deadline: Arc<Mutex<Instant>>,
@@ -110,10 +112,21 @@ impl Lease {
 }
 
 impl Control {
+    fn close_pairs(&mut self, tickets: &mut HashMap<String, Endpoint>) {
+        for [a, b] in self.pairs.drain(..) {
+            tickets.remove(&a).unwrap().stream.closed.cancel();
+            tickets.remove(&b);
+        }
+    }
+
     fn prune(&mut self, tickets: &mut HashMap<String, Endpoint>) {
+        let offline = self.stream.closed.is_cancelled();
         self.pairs.retain(|[a, b]| {
-            if tickets[a].stream.expired() || tickets[b].stream.expired() {
-                tickets.remove(a);
+            if tickets[a].stream.expired()
+                || tickets[b].stream.expired()
+                || (offline && (tickets[a].incoming.is_some() || tickets[b].incoming.is_some()))
+            {
+                tickets.remove(a).unwrap().stream.closed.cancel();
                 tickets.remove(b);
                 return false;
             }
@@ -137,27 +150,45 @@ impl Live {
         self.routes.retain(|_, control| {
             let expired = control.stream.expired();
             control.prune(&mut self.tickets);
-            !expired
+            if !expired {
+                return true;
+            }
+            let since = control.disconnected.get_or_insert_with(Instant::now);
+            if control.instance.is_none() || since.elapsed() >= CLAIM_TIMEOUT {
+                control.close_pairs(&mut self.tickets);
+            }
+            !control.pairs.is_empty()
         });
     }
 
-    pub fn control(&mut self, route: String) -> Body {
-        if let Some(mut old) = self.routes.remove(&route) {
-            old.stream.closed.cancel();
-            old.prune(&mut self.tickets);
-        }
+    pub fn control(&mut self, route: String, instance: Option<String>) -> Body {
         let (notices, rx) = mpsc::channel(CONNECTIONS);
         let stream = Lease::new(CancellationToken::new());
         let body = stream.body(rx, true);
-        self.routes.insert(
-            route,
-            Control {
-                notices,
-                stream,
-                pairs: Vec::new(),
-                next_open: Instant::now(),
-            },
-        );
+        let mut control = Control {
+            instance,
+            notices,
+            stream,
+            pairs: Vec::new(),
+            next_open: Instant::now(),
+            disconnected: None,
+        };
+        if let Some(mut old) = self.routes.remove(&route) {
+            old.stream.closed.cancel();
+            if control.instance.is_some()
+                && old.instance == control.instance
+                && old
+                    .disconnected
+                    .is_none_or(|since| since.elapsed() < CLAIM_TIMEOUT)
+            {
+                old.prune(&mut self.tickets);
+                control.pairs = old.pairs;
+                control.next_open = old.next_open;
+            } else {
+                old.close_pairs(&mut self.tickets);
+            }
+        }
+        self.routes.insert(route, control);
         body
     }
 
@@ -200,7 +231,11 @@ impl Live {
             .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
 
         control.next_open = control.next_open.max(now) + Duration::from_secs(1);
-        let closed = control.stream.closed.child_token();
+        let closed = if control.instance.is_some() {
+            CancellationToken::new()
+        } else {
+            control.stream.closed.child_token()
+        };
         let (to_browser, browser_rx) = mpsc::channel(QUEUE);
         let (to_connector, connector_rx) = mpsc::channel(QUEUE);
         for (ticket, side, incoming, peer) in [
@@ -291,7 +326,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn full_queue_times_out_both_tickets_without_closing_control() {
         let mut live = Live::new(128);
-        let _control = live.control("route".into());
+        let _control = live.control("route".into(), None);
         let offer = live.open("route").unwrap();
         let mut download = live.down(&offer.ticket, None).unwrap().into_data_stream();
         let upload = live.upload(&offer.ticket, None).unwrap();
@@ -312,9 +347,48 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn only_the_same_connector_can_keep_claimed_channels_across_control_loss() {
+        let mut live = Live::new(8);
+        let control = live.control("route".into(), Some("host".into()));
+        let browser = live.open("route").unwrap();
+        let connector = live.routes["route"].pairs[0][1].clone();
+        let mut down = live.down(&browser.ticket, None).unwrap().into_data_stream();
+        let _peer = live.down(&connector, None).unwrap();
+        let upload = live.upload(&connector, None).unwrap();
+        drop(control);
+        live.reap();
+        assert!(live.open("route").is_err());
+        for seq in 0..2 {
+            upload
+                .lock()
+                .await
+                .send(seq, Request::new(Body::from("ok")))
+                .await
+                .unwrap();
+            assert_eq!(down.next().await.unwrap().unwrap().as_ref(), b"ok");
+            let control = live.control("route".into(), Some("host".into()));
+            drop(control);
+        }
+        let _new = live.control("route".into(), Some("other".into()));
+        assert!(down.next().await.is_none());
+        assert!(live.tickets.is_empty());
+        let offer = live.open("route").unwrap();
+        let _rx = live.down(&offer.ticket, None).unwrap();
+        let peer = live.routes["route"].pairs[0][1].clone();
+        let _tx = live.down(&peer, None).unwrap();
+        drop(_new);
+        live.reap();
+        assert!(live.upload(&offer.ticket, None).is_ok());
+        tokio::time::advance(CLAIM_TIMEOUT).await;
+        live.reap();
+        assert!(live.upload(&offer.ticket, None).is_err());
+        assert!(live.routes.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn pending_limit_expires_and_old_control_cannot_close_new_lease() {
         let mut live = Live::new(128);
-        let mut old = live.control("route".into()).into_data_stream();
+        let mut old = live.control("route".into(), None).into_data_stream();
         assert_eq!(old.next().await.unwrap().unwrap().as_ref(), b"\n");
         for _ in 0..PENDING {
             live.open("route").unwrap();
@@ -327,7 +401,7 @@ mod tests {
         live.reap();
         let offer = live.open("route").unwrap();
         let mut download = live.down(&offer.ticket, None).unwrap().into_data_stream();
-        let new = live.control("route".into());
+        let new = live.control("route".into(), None);
         assert!(download.next().await.is_none());
         assert!(live.upload(&offer.ticket, None).is_err());
         drop(old);

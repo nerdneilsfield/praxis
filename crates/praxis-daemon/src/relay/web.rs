@@ -167,7 +167,8 @@ async fn forward(
         .await?;
     let mut stream = body.into_data_stream();
     while let Some(bytes) = stream.next().await {
-        for chunk in bytes?.chunks(192 * 1024) {
+        // Four 60,000-byte records fit in one upload, including JSON and base64.
+        for chunk in bytes?.chunks(175 * 1024) {
             replies
                 .send(json!({"http":id,"chunk":STANDARD.encode(chunk)}).to_string())
                 .await?;

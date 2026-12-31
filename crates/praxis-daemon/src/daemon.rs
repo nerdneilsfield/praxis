@@ -904,11 +904,18 @@ pub fn socket_path(state: &Path) -> PathBuf {
 /// Manage the daemon selected by this state directory and executable. The
 /// daemon reads the bridges, the remote origins and the decision timeouts of
 /// the configuration the caller names when it starts.
-pub fn manage(state: &Path, action: &str, config: Option<&Path>) -> Result<String> {
+pub fn manage(state: &Path, action: &str, config: Option<&Path>, force: bool) -> Result<String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
+        let stop = async {
+            if force {
+                force_stop(state).await
+            } else {
+                Ok(crate::rpc::client::stop_local(state).await?)
+            }
+        };
         match action {
             "start" => {
                 let (label, status, replaced) =
@@ -921,9 +928,8 @@ pub fn manage(state: &Path, action: &str, config: Option<&Path>) -> Result<Strin
                     replaced.as_ref().map(|old| ("replaced", Some(old))),
                 ))
             }
-            "stop" => match crate::rpc::client::stop_local(state).await? {
+            "stop" => match stop.await? {
                 crate::rpc::client::StopLocal::Stopped(old) => {
-                    wait_until_stopped(state)?;
                     let mut lines = vec!["daemon stopped".to_owned()];
                     if let Some(old) = old {
                         lines.push(format!(
@@ -940,10 +946,7 @@ pub fn manage(state: &Path, action: &str, config: Option<&Path>) -> Result<Strin
                 )),
             },
             "restart" => {
-                let stopped = crate::rpc::client::stop_local(state).await?;
-                if matches!(stopped, crate::rpc::client::StopLocal::Stopped(_)) {
-                    wait_until_stopped(state)?;
-                }
+                let stopped = stop.await?;
                 let status = crate::rpc::client::start_fresh_local(state, config).await?;
                 let previous = match &stopped {
                     crate::rpc::client::StopLocal::Stopped(Some(old)) => {
@@ -1066,15 +1069,85 @@ pub(crate) fn spawn_background(state: &Path, config: Option<&Path>) -> Result<Ch
     Ok(command.spawn()?)
 }
 
-pub(crate) fn wait_until_stopped(state: &Path) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(12);
-    while socket_path(state).exists() {
-        if Instant::now() >= deadline {
-            return Err("daemon did not stop".into());
+/// Use the OS peer of this state directory's socket even when RPC is wedged.
+async fn force_stop(state: &Path) -> Result<crate::rpc::client::StopLocal> {
+    use crate::rpc::client::StopLocal;
+    use std::os::unix::fs::MetadataExt;
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
+
+    let path = socket_path(state);
+    let socket = match tokio::net::UnixStream::connect(&path).await {
+        Ok(socket) => socket,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(StopLocal::NotRunning);
         }
-        thread::sleep(Duration::from_millis(20));
+        Err(e) => return Err(e.into()),
+    };
+    let meta = fs::symlink_metadata(&path)?;
+    let peer = socket.peer_cred()?;
+    let pid = peer
+        .pid()
+        .filter(|&p| p > 1)
+        .ok_or("daemon PID unavailable")?;
+    if !meta.file_type().is_socket() || peer.uid() != unsafe { libc::geteuid() } {
+        return Err("expected a local daemon socket owned by the current user".into());
     }
-    Ok(())
+    let pid = Pid::from_u32(pid as u32);
+    let mut system = System::new()?;
+    let refresh = ProcessRefreshKind::nothing()
+        .without_tasks()
+        .with_cmd(UpdateKind::Always);
+    let pids = [pid];
+    let target = ProcessesToUpdate::Some(&pids);
+    system.refresh_processes_specifics(target, true, refresh);
+    let process = system.process(pid).ok_or("daemon process unavailable")?;
+    if !process.name().to_string_lossy().starts_with("praxis")
+        || !process
+            .cmd()
+            .windows(2)
+            .any(|w| w[0] == "daemon" && w[1] == "run")
+    {
+        return Err("socket peer is not a Praxis daemon".into());
+    }
+    let started = process.start_time();
+    if process.kill_with(Signal::Term) != Some(true) {
+        return Err("could not signal daemon".into());
+    }
+    drop(socket);
+    if wait_until_stopped_async(state).await.is_err() {
+        // A wedged process may leave the socket behind. Never target a replacement.
+        system.refresh_processes_specifics(target, true, refresh);
+        if let Some(process) = system.process(pid).filter(|p| p.start_time() == started) {
+            eprintln!("daemon {pid} did not stop after 12s, sending SIGKILL");
+            if !process.kill() {
+                return Err("could not kill daemon".into());
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                system.refresh_processes_specifics(
+                    target,
+                    true,
+                    ProcessRefreshKind::nothing().without_tasks(),
+                );
+                if system.process(pid).is_none_or(|p| {
+                    p.start_time() != started || p.status() == sysinfo::ProcessStatus::Zombie
+                }) {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err("daemon process is still running".into());
+                }
+            }
+        }
+        remove_owned_socket(&path, Some((meta.dev(), meta.ino())));
+    }
+    Ok(StopLocal::Stopped(None))
 }
 
 pub(crate) async fn wait_until_stopped_async(state: &Path) -> Result<()> {
@@ -3490,6 +3563,14 @@ fn supervise(
                 wrapper.stdin(Stdio::piped());
                 wrapper
             };
+            if bridge.clear_env {
+                command.env_clear();
+                for key in ["PATH", "HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+                    if let Some(value) = std::env::var_os(key) {
+                        command.env(key, value);
+                    }
+                }
+            }
             command
                 .envs(&bridge.env)
                 .args(&bridge.args)

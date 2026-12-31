@@ -7,6 +7,7 @@ const PAD_BLOCK = 128;
 const MAX_MESSAGE = 16 * 1024 * 1024;
 const RECORD_OVERHEAD = 2 + 1 + 16; // length, continuation and authentication tag
 const MAX_QUEUE = MAX_MESSAGE + Math.ceil(MAX_MESSAGE / CHUNK) * RECORD_OVERHEAD;
+const MIN_BATCH = 64 * 1024;
 const MAX_BATCH = 256 * 1024;
 const encoder = new TextEncoder();
 
@@ -21,6 +22,11 @@ export function frame(bytes: Uint8Array) {
 export function recordReader(reader: ReadableStreamDefaultReader<Uint8Array>) {
   let rest: Uint8Array = EMPTY;
   async function read(size: number) {
+    if (rest.length >= size) {
+      const bytes = rest.subarray(0, size);
+      rest = rest.subarray(size);
+      return bytes;
+    }
     const bytes = new Uint8Array(size);
     let offset = 0;
     while (offset < size) {
@@ -38,7 +44,7 @@ export function recordReader(reader: ReadableStreamDefaultReader<Uint8Array>) {
   }
   return async () => {
     const header = await read(2);
-    return read(new DataView(header.buffer).getUint16(0));
+    return read((header[0] << 8) | header[1]);
   };
 }
 
@@ -72,9 +78,10 @@ export function messageWriter(
   close: (error: Error) => void,
   signal: AbortSignal,
 ) {
-  const queue: Uint8Array[] = [];
+  const queue: Uint8Array<ArrayBuffer>[] = [];
   let queued = 0;
   let writing = false;
+  let batchLimit = MIN_BATCH;
 
   async function flush() {
     // Collect synchronous RPC bursts into one POST without a timer.
@@ -83,17 +90,26 @@ export function messageWriter(
       signal.throwIfAborted();
       let size = 0;
       let count = 0;
-      while (count < queue.length && size + queue[count].length <= MAX_BATCH) {
+      while (count < queue.length && size + queue[count].length <= batchLimit) {
         size += queue[count++].length;
       }
-      const batch = new Uint8Array(size);
-      let offset = 0;
-      for (const record of queue.splice(0, count)) {
-        batch.set(record, offset);
-        offset += record.length;
+      const records = queue.splice(0, count);
+      const batch = count === 1 ? records[0] : new Uint8Array(size);
+      if (count > 1) {
+        let offset = 0;
+        for (const record of records) {
+          batch.set(record, offset);
+          offset += record.length;
+        }
       }
       queued -= size;
+      const start = performance.now();
       await post(batch);
+      // Same four-second target as the connector. Tiny writes mostly measure RTT.
+      if (size >= CHUNK) {
+        const ms = Math.max(1, performance.now() - start);
+        batchLimit = Math.min(MAX_BATCH, Math.max(MIN_BATCH, Math.floor(size * 4_000 / ms)));
+      }
     }
     writing = false;
   }

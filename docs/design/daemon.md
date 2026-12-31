@@ -73,7 +73,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 `daemon start` 启动或复用后台，`daemon run` 在前台运行服务，`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发，`sessions` 命令则通过 Daemon `sessions/list` 合并历史库与实时状态。`daemon status`（以及 TUI `/status`）展示 Daemon 的详细状态：PID、版本与构建匹配；启动时刻、运行时长、累计回合忙碌时间（已结束回合累计加进行中回合已运行时长）与最近活动时刻（最近一次回合开始或结束的实际时间）；本进程与它拥有的子进程（解释器、后台进程、bridge、MCP）各自的常驻内存、虚拟内存与累计 CPU 时间；已加载会话所属的工作区数、受信任项目数、已加载与运行中会话数、处于 `/auto` 的会话数、等待用户决定或提问的会话数、待触发定时任务数与已订阅客户端数；全部会话在 1h、2h、5h、24h、7d、31d 与 all 各时间窗口的请求数、输入 / 缓存读取 / 缓存写入 / 输出 Token 与费用；以及 `bridges` 运行状态（名称、PID、状态与 `bridge-<name>.log` 字节数）与 `logs`（`DaemonLogStats`：日志路径、`file_level`/`stderr_level`/`stdout_level`、`rotation`、`max_files`、归档文件数与总字节数、最新文件与 `daemon_stderr_bytes`，以及各级别累计计数）。忙碌时间不落盘，仅统计本次 Daemon 启动后的回合；费用在某窗口内任一请求缺少价格时为 `null`；`--json` 输出同一结构（本机 Daemon 未运行时为 `null`），远程来源经 `daemon/status` 取得受限视图。此外，`auth/status` 一并返回 `quotas`，暴露 `crates/praxis-provider/src/quota.rs` 在内存中被动缓存的各 provider/account 限流窗口与冷却截止时间（由响应头及冷却事件实时更新，供前端展示）。
 
-构建标识在编译期由源码信息生成，本机升级后若检测到旧 Daemon 空闲且 `build_match` 为 `false`，客户端会自动替换重启后台；跨机器经 SSH 连接时只要源码构建一致即匹配，远程版本不一致则只输出警告而不擅自重启远端服务。存在活动回合或撤销时，`daemon stop` 与 `daemon restart` 返回 `busy`。
+构建标识在编译期由源码信息生成，本机升级后若检测到旧 Daemon 空闲且 `build_match` 为 `false`，客户端会自动替换重启后台；跨机器经 SSH 连接时只要源码构建一致即匹配，远程版本不一致则只输出警告而不擅自重启远端服务。存在活动回合或撤销时，普通 `daemon stop` 与 `daemon restart` 返回 `busy`。本机 `--force` 从当前状态目录的 Unix socket 获取对端 UID 与 PID，核对进程身份后发 `SIGTERM`，等待 12 秒仍未停止时再核对进程启动时间并强杀。远程 RPC 保留空闲检查。
 
 同一会话始终由单一写入者提交事件，读取用量、上下文或最后答复则走独立只读连接，不需要等写锁。MCP 连接在 Daemon 内复用共享的 Tokio 运行时，连接与解释器资源严格按所属作用域管理并在结束时回收。
 

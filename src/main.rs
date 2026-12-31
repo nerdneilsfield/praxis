@@ -695,11 +695,19 @@ enum DaemonAction {
     /// Start in the background
     #[cfg(feature = "local")]
     Start,
-    /// Stop an idle service
-    Stop,
-    /// Replace an idle service
+    /// Stop the daemon (idle only unless forced)
+    Stop {
+        /// Interrupt active work and terminate an unresponsive local daemon
+        #[arg(long)]
+        force: bool,
+    },
+    /// Restart the daemon (idle only unless forced)
     #[cfg(feature = "local")]
-    Restart,
+    Restart {
+        /// Interrupt active work and terminate an unresponsive local daemon
+        #[arg(long)]
+        force: bool,
+    },
     /// Show process, activity, sessions and usage over time windows
     Status {
         #[arg(long)]
@@ -2455,7 +2463,10 @@ fn cli() -> Result<ExitCode> {
         Action::Daemon(op) => {
             if target.is_remote() {
                 match op {
-                    DaemonAction::Stop => {
+                    DaemonAction::Stop { force } => {
+                        if force {
+                            usage_error("daemon stop --force is local only");
+                        }
                         runtime()?.block_on(async {
                             let client = connect_required_rpc(&target, false).await?;
                             client.daemon_stop().await.map_err(rpc_error)
@@ -2465,7 +2476,7 @@ fn cli() -> Result<ExitCode> {
                     #[cfg(feature = "local")]
                     DaemonAction::Status { .. }
                     | DaemonAction::Start
-                    | DaemonAction::Restart
+                    | DaemonAction::Restart { .. }
                     | DaemonAction::Run
                     | DaemonAction::Proxy
                     | DaemonAction::Schema => {
@@ -2480,21 +2491,21 @@ fn cli() -> Result<ExitCode> {
                 #[cfg(feature = "local")]
                 {
                     let state = praxis::config::resolve_state_dir(opts.state_dir.as_deref())?;
-                    let op = match op {
+                    let (op, force) = match op {
                         DaemonAction::Run => {
                             return daemon::serve(&state, global.config.as_deref())
                                 .map(|()| ExitCode::SUCCESS);
                         }
-                        DaemonAction::Start => "start",
-                        DaemonAction::Stop => "stop",
-                        DaemonAction::Restart => "restart",
+                        DaemonAction::Start => ("start", false),
+                        DaemonAction::Stop { force } => ("stop", force),
+                        DaemonAction::Restart { force } => ("restart", force),
                         DaemonAction::Status { .. }
                         | DaemonAction::Proxy
                         | DaemonAction::Schema => {
                             unreachable!()
                         }
                     };
-                    let msg = daemon::manage(&state, op, global.config.as_deref())?;
+                    let msg = daemon::manage(&state, op, global.config.as_deref(), force)?;
                     out(cli_style::style_daemon_manage(
                         &msg,
                         cli_style::Style::stdout(),

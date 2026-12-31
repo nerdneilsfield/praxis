@@ -212,6 +212,8 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `[decisions.auto].timeout` | 未设置 | 模型请求开启自主模式（`praxis.auto.start`）等待用户批准的时长 |
 | `[decisions.auto].on_timeout` | `"deny"` | 自主模式开启请求超时后的自动结论，取 `"accept"` 或 `"deny"`；默认 `"deny"`，无人应答不会开始消耗预算 |
 | `[decisions.question].timeout` | 未设置 | `praxis.ask_user` 等待用户回答的超时时长；未设置时一直等到用户回答或回合取消。超时一律按拒绝结案（`accepted=false`），这一节没有 `on_timeout` |
+| `[relay.proxy]` | 无 | 按注册站点名设置 HTTP(S)、SOCKS5(H) 或 `direct`，见[代理优先级](relay.md#按站点设置出站代理) |
+| `[relay.clients.<名称>]` | 无 | 由 Daemon 托管 WireGuard、Tailscale 或 Cloudflare Tunnel 客户端，见[配置示例](relay.md#托管网络客户端) |
 | `[relay].app_url` | 无 | `praxis relay pair` 与工作台「配对与设备」的默认可信 Hosted Web 站点来源（HTTPS 或回环 HTTP），见 [配对、Relay 与多主机部署](relay.md) |
 | `[[remote]].channel` | 必填 | 允许的远程渠道标识（如 `"feishu"`、`"telegram"`） |
 | `[[remote]].user` | 必填 | 该渠道允许接入的用户标识 |

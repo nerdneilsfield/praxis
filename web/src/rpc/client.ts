@@ -46,6 +46,8 @@ const CONNECT_TIMEOUT_MS = 10_000;
 const AUTH_PROBE_TIMEOUT_MS = 3_500;
 const LIVENESS_PROBE_TIMEOUT_MS = 4_000;
 const STALE_CONNECTING_MS = 5_000;
+// Relay enforces separate 30s budgets for opening the channel and proving ownership.
+const RELAY_CONNECT_TIMEOUT_MS = 60_000 + CONNECT_TIMEOUT_MS;
 
 export type RpcSocket = Pick<WebSocket, "readyState" | "close" | "send"> & {
   onopen: (() => void) | null;
@@ -249,7 +251,7 @@ export class WsRpcClient {
       if (
         this.ws &&
         this.ws.readyState === WebSocket.CONNECTING &&
-        Date.now() - this.wsCreatedAt > STALE_CONNECTING_MS
+        Date.now() - this.wsCreatedAt > (this.socketFactory ? RELAY_CONNECT_TIMEOUT_MS : STALE_CONNECTING_MS)
       ) {
         this.abortAuthProbe();
         this.teardownSocket(new Error("WebSocket CONNECTING stalled on resume"));
@@ -277,7 +279,7 @@ export class WsRpcClient {
     }
     this.probeInFlight = true;
     try {
-      await this.rawCall("daemon/status", {}, LIVENESS_PROBE_TIMEOUT_MS);
+      await this.rawCall("daemon/status", {}, this.socketFactory ? CONNECT_TIMEOUT_MS : LIVENESS_PROBE_TIMEOUT_MS);
     } catch (err) {
       if (this.shouldRun && this.ws === ws) {
         this.teardownSocket(err instanceof Error ? err : new Error(String(err)));
@@ -365,7 +367,7 @@ export class WsRpcClient {
         } else {
           finishReject(err);
         }
-      }, CONNECT_TIMEOUT_MS);
+      }, this.socketFactory ? RELAY_CONNECT_TIMEOUT_MS : CONNECT_TIMEOUT_MS);
 
       ws.onopen = async () => {
         if (this.ws !== ws) return;

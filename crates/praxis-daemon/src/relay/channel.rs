@@ -25,7 +25,8 @@ use tokio_util::io::StreamReader;
 
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 const CHUNK: usize = 60_000;
-const BATCH: usize = 256 * 1024;
+const MIN_BATCH: usize = 64 * 1024;
+const MAX_BATCH: usize = 256 * 1024;
 // Final records smaller than 2 KiB can hide their exact length within 128-byte buckets.
 const PAD_LIMIT: usize = 2048;
 const PAD_BLOCK: usize = 128;
@@ -53,9 +54,11 @@ async fn download(host: &Host, path: &str, ticket: &str) -> Result<impl AsyncRea
     } else {
         &host.settings.down
     };
-    let response = host
-        .http
-        .get(format!("{base}/v1/{path}"))
+    let mut request = host.http.get(format!("{base}/v1/{path}"));
+    if path == "control" {
+        request = request.header("x-praxis-connector", &host.instance);
+    }
+    let response = request
         .bearer_auth(ticket)
         .send()
         .await?
@@ -70,35 +73,69 @@ async fn download(host: &Host, path: &str, ticket: &str) -> Result<impl AsyncRea
 
 pub(super) async fn control(host: Arc<Host>) -> Result<()> {
     let mut delay = 1000_u64;
+    let mut clients = FuturesUnordered::new();
+    let mut wait = Duration::ZERO;
     loop {
-        if let Ok(stream) = download(&host, "control", &host.settings.secret).await {
-            host.access.lock().unwrap().online = true;
-            let mut notices = BufReader::new(stream).take(512);
-            let mut line = Vec::with_capacity(192);
-            let mut clients = FuturesUnordered::new();
-            loop {
-                tokio::select! {
-                    notice=notices.read_until(b'\n', &mut line)=>{
-                        if notice.is_err() || line.last() != Some(&b'\n') {break;}
-                        notices.set_limit(512);
-                        delay=1000;
-                        if line.len() == 1 {line.clear();continue;}
-                        let Ok(offer)=serde_json::from_slice::<Notice>(&line) else{break};
-                        line.clear();
-                        if clients.len()<8 {clients.push(session(&host,offer));}
-                    }
-                    Some(result)=clients.next(),if !clients.is_empty()=>{
-                        if result.is_err(){tracing::debug!("relay session closed");}
+        // Keep polling established owner channels during backoff and the next GET.
+        let pause = wait;
+        let reconnect = async {
+            tokio::time::sleep(pause).await;
+            let start = Instant::now();
+            let result = download(&host, "control", &host.settings.secret).await;
+            (result, start.elapsed())
+        };
+        tokio::pin!(reconnect);
+        let (result, elapsed) = loop {
+            tokio::select! {
+                result = &mut reconnect => break result,
+                Some(_) = clients.next(), if !clients.is_empty() => {}
+            }
+        };
+        let error = match result {
+            Ok(stream) => {
+                {
+                    let mut access = host.access.lock().unwrap();
+                    access.online = true;
+                    access.connect_ms = elapsed.as_millis();
+                    access.failure = None;
+                }
+                let mut notices = BufReader::new(stream).take(512);
+                let mut line = Vec::with_capacity(192);
+                loop {
+                    tokio::select! {
+                        notice = notices.read_until(b'\n', &mut line) => {
+                            if notice.is_err() || line.last() != Some(&b'\n') {
+                                break "control stream closed".to_owned();
+                            }
+                            notices.set_limit(512);
+                            delay = 1000;
+                            if line.len() > 1 {
+                                let Ok(offer) = serde_json::from_slice::<Notice>(&line) else {
+                                    break "invalid control notice".to_owned();
+                                };
+                                if clients.len() < 8 { clients.push(session(&host, offer)); }
+                            }
+                            line.clear();
+                        }
+                        Some(result) = clients.next(), if !clients.is_empty() => {
+                            if result.is_err() { tracing::debug!("relay session closed"); }
+                        }
                     }
                 }
             }
-            let mut access = host.access.lock().unwrap();
-            access.online = false;
-            access.invite = None;
-        }
-        // Spread reconnects after a relay outage without exceeding the 30s cap.
-        let wait = rand::random_range(delay / 2..=delay);
-        tokio::time::sleep(Duration::from_millis(wait)).await;
+            Err(error) => match error.downcast_ref::<reqwest::Error>() {
+                Some(e) if e.is_timeout() => "control timeout".to_owned(),
+                Some(e) if e.is_connect() => "control connection failed".to_owned(),
+                Some(e) if e.is_status() => format!("control HTTP {}", e.status().unwrap()),
+                _ => "control request failed".to_owned(),
+            },
+        };
+        let mut access = host.access.lock().unwrap();
+        access.online = false;
+        access.invite = None;
+        access.failure = Some(error);
+        access.reconnects += 1;
+        wait = Duration::from_millis(rand::random_range(delay / 2..=delay));
         delay = (delay * 2).min(30_000);
     }
 }
@@ -107,10 +144,13 @@ struct Upload<'a> {
     host: &'a Host,
     ticket: String,
     sequence: u64,
+    batch_limit: usize,
     padding: bool,
 }
 impl Upload<'_> {
     async fn post(&mut self, bytes: Vec<u8>) -> Result<()> {
+        let size = bytes.len();
+        let start = Instant::now();
         let status = self
             .host
             .http
@@ -125,6 +165,11 @@ impl Upload<'_> {
             .status();
         if status != 204 {
             return Err("relay upload rejected".into());
+        }
+        // Target about four seconds of upload, ignoring small RPCs and heartbeats.
+        if size >= CHUNK {
+            let ms = start.elapsed().as_millis().max(1) as usize;
+            self.batch_limit = (size * 4_000 / ms).clamp(MIN_BATCH, MAX_BATCH);
         }
         self.sequence += 1;
         Ok(())
@@ -156,7 +201,7 @@ impl Upload<'_> {
                 clear
             };
             let size = clear.len() + 16;
-            if batch.len() + 2 + size > BATCH {
+            if batch.len() + 2 + size > self.batch_limit {
                 self.post(std::mem::take(batch)).await?;
             }
             batch.extend_from_slice(&(size as u16).to_be_bytes());
@@ -386,6 +431,7 @@ async fn session(host: &Host, offer: Notice) -> Result<()> {
         host,
         ticket: offer.ticket,
         sequence: 0,
+        batch_limit: MIN_BATCH,
         padding: false,
     };
     let (keys, proof, id) = timeout(
@@ -431,7 +477,7 @@ async fn session(host: &Host, offer: Notice) -> Result<()> {
             }
         };
         let output = async {
-            let mut lines = BufReader::new(rx).lines();
+            let mut lines = BufReader::with_capacity(64 * 1024, rx).lines();
             loop {
                 let line = tokio::select! {
                     result=lines.next_line()=>result?.ok_or("daemon disconnected")?,
@@ -440,10 +486,16 @@ async fn session(host: &Host, offer: Notice) -> Result<()> {
                 };
                 let mut batch = Vec::new();
                 up.append(&keys, &mut batch, line.as_bytes()).await?;
-                // Coalesce buffered events without delaying a single response.
-                while batch.len() < BATCH {
-                    let Some(Ok(Some(next))) = lines.next_line().now_or_never() else {
-                        break;
+                // After a POST, let the other source compete again.
+                let sequence = up.sequence;
+                while up.sequence == sequence && batch.len() < up.batch_limit {
+                    let next = match lines.next_line().now_or_never() {
+                        Some(Ok(Some(line))) => line,
+                        Some(_) => break,
+                        None => match replies.try_recv() {
+                            Ok(response) => response,
+                            Err(_) => break,
+                        },
                     };
                     up.append(&keys, &mut batch, next.as_bytes()).await?;
                 }

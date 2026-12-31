@@ -142,7 +142,7 @@ praxis logs -n 100 --level warn
 
 **症状 1**：`praxis daemon stop` 或 `praxis daemon restart` 返回 `busy`。
 - **原因**：仍有活动回合或待确认的文件撤销在运行。
-- **解决方法**：运行 `praxis daemon status` 查看活动会话，等待回合完成或先执行 `praxis session <ID> cancel` 后再停止。
+- **解决方法**：运行 `praxis daemon status` 查看活动会话，等待回合完成或先执行 `praxis session <ID> cancel` 后再停止。若服务无响应或确认可中断全部工作，参见[强制停止与重启](cli-and-tui.md#停止或重启本机-daemon)。
 
 **症状 2**：源码构建在低内存 Linux 开发机上被系统杀掉，或单测挂起。
 - **处理**：Linux 下统一使用 `scripts/cargo-slot.sh`（单槽位、6 GB 内存上限、加 `-j2`）而非裸 `cargo`；macOS 使用 `scripts/cargo-slot-macos.sh`。在新 worktree 只编译 `--lib` 跑单测前，先构建出 `target/debug/praxis`（详见[开发指南](development.md#测试静态检查与资源受限构建脚本)）。

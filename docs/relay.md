@@ -134,6 +134,7 @@ praxis-relay serve
 | 环境变量 | 参数 | 适用范围 |
 | --- | --- | --- |
 | `PRAXIS_RELAY_SITE` | `--site` | 选择本机注册站点，默认 `default`。`revoke` 仍跨站点撤销 |
+| `PRAXIS_RELAY_PROXY` | `--proxy` | `enable` 为本站点固定出站代理或 `direct`，见[按站点设置出站代理](#按站点设置出站代理) |
 | `PRAXIS_RELAY_URL` | `--relay-url` | `enable` 必填。主机注册、控制和上传地址 |
 | `PRAXIS_RELAY_DOWN_URL` | `--down-url` | `enable` 可选。主机下载地址 |
 | `PRAXIS_RELAY_PUBLIC_URL` | `--public-url` | `enable` 可选。邀请中的浏览器入口，使用前缀时须包含该前缀 |
@@ -154,6 +155,49 @@ praxis relay enable
 ```
 
 下次 Daemon 启动后，用 `praxis relay status --site office` 查看状态，用 `praxis relay pair --site office` 配对。`PRAXIS_RELAY_CONFIG` 仅控制独立 Relay 服务器，主机端仍使用 `PRAXIS_CONFIG` 和 `PRAXIS_STATE_DIR`。
+
+## 按站点设置出站代理
+
+主机可以为每个 Relay 站点单独指定代理。它只作用于该站点的注册、控制流、上传和下载。浏览器仍连接邀请中的公开地址。模型请求、MCP、Git 和其他站点的网络设置保持原样。
+
+已有站点可在全局 `config.toml` 中按注册名配置，空闲时执行 `praxis daemon restart` 生效。下面的 `office`、`lab` 和 `default` 是三个不同站点。
+
+```toml
+[relay.proxy]
+office = "socks5h://127.0.0.1:11080"
+lab = "http://127.0.0.1:8080"
+default = "direct"
+```
+
+新站点也可以在注册时固定代理，例如 `praxis relay enable --site office --relay-url https://relay.internal.example --public-url https://relay.example --proxy socks5h://127.0.0.1:11080`。此时代理必须已经可用。浏览器无法访问内网地址时，请同时指定它能访问的 `--public-url`。
+
+`enable` 优先采用 `--proxy`，其次为 `PRAXIS_RELAY_PROXY`。这两种方式会把代理固定在注册记录中，后续连接优先使用该值。需要日后切换代理时，建议只在 `[relay.proxy]` 中配置，该表在注册和每次连接器启动时读取。两处都省略时沿用 HTTP 客户端默认行为。`direct` 显式禁用代理。支持 `http`、`https`、`socks5`（本机解析）和 `socks5h`（代理解析），地址不得包含凭证、路径、查询或片段。指定的代理不可用时，连接器保持离线并退避重连。
+
+## 托管网络客户端
+
+在主机全局 `config.toml` 中只添加需要的客户端。Daemon 从自己的 `PATH` 启动对应程序，请先安装它们。程序和登录凭证由你管理，Praxis 不自动下载、登录或修改系统路由。每个配置名遵循 Relay 站点命名规则。客户端随 Daemon 启停，可供多个站点共用。
+
+```toml
+[relay.clients.wg]
+kind = "wireguard"
+config = "/etc/praxis/wireproxy.conf"
+
+[relay.clients.tail]
+kind = "tailscale"
+port = 11081
+
+[relay.clients.edge]
+kind = "cloudflared"
+token_file = "/etc/praxis/tunnel.token"
+```
+
+- **WireGuard** 通过 `wireproxy` 提供用户态代理。使用受信任的配置文件，在已有 `[Interface]` 和 `[Peer]` 配置后添加 `[Socks5]` 节与 `BindAddress = 127.0.0.1:11080`，将站点代理指向 `socks5h://127.0.0.1:11080`。仅安装 `wg` 或 `wg-quick` 无法启动该客户端。
+- **Tailscale** 使用 `tailscaled` 的用户态网络，SOCKS5 只监听 `127.0.0.1`。首次启动后用 `tailscale --socket="$HOME/.local/state/praxis/relay-client-tail/tailscaled.sock" up` 登录，再将站点代理指向 `socks5h://127.0.0.1:11081`。自定义状态目录或客户端名时相应替换路径。登录状态保存在该套接字所在目录。
+- **Cloudflare Tunnel** 使用 `cloudflared tunnel --no-autoupdate run --token-file <文件>`。在 Cloudflare 配置已创建的隧道，将公开域名指向该机器可访问的 Relay 浏览器入口，例如 `http://127.0.0.1:43881`，并在注册时设置相应的 `--public-url`。隧道提供入站访问，无需把它写入 `[relay.proxy]`。切勿把主机注册与控制端口暴露到公网。
+
+私钥和令牌文件应仅允许运行 Daemon 的账户读取。回环代理可被本机其他进程访问，请留意多用户主机的权限。Daemon 启动后运行 `praxis daemon status` 查看 `relay-client-wg`、`relay-client-tail` 或 `relay-client-edge` 进程，使用 `praxis logs --bridge relay-client-tail` 查看对应日志。进程运行只表示客户端已启动。请用 `praxis relay status --site office` 检查注册站点的控制连接、最近建连耗时或错误、重连次数。建连耗时包含建立 HTTP 请求到收到响应头的时间。
+
+`praxis relay disable` 只移除选定站点。停止共享客户端时，先调整使用它的站点代理，再移除对应 `[relay.clients.<名称>]` 配置，空闲时重启 Daemon。
 
 ## 用 Docker Compose 部署 Relay 与 Hosted Web
 
@@ -336,7 +380,11 @@ praxis relay enable --site office \
 - 关闭对上传请求的自动重试，不要记录完整请求路径、请求体、响应体或 `Authorization` 头，并对注册与建连接口按来源限流。
 - `/v1/up` 接收按序密文，`/v1/down` 返回对端字节流。`/v1/control` 始终走连接器主地址。所有请求必须落到同一个 `praxis-relay` 进程（连接票据与队列仅存于内存）。
 
-控制流空闲时每隔 15–25 秒发送保活，连接器和浏览器在各自连续 25–35 秒无发送时保活。主机控制流断开后会在 0.5–1 秒内首次重连，随后按指数退避并随机错峰，间隔上限 30 秒。浏览器将同一轮同步发送的小消息合并到同一批次，每批最多 256 KiB。上传确认丢失时关闭连接，不重放已提交的批次。
+控制流空闲时每隔 15–25 秒发送保活，连接器和浏览器在各自连续 25–35 秒无发送时保活。主机控制流断开后会在 0.5–1 秒内首次重连，随后按指数退避并随机错峰，间隔上限 30 秒。
+
+控制流与数据流分开处理。主机反向代理应透传 `/v1/control` 的 `X-Praxis-Connector` 请求头。Relay 验证主机凭证后用它识别本次连接器进程。控制流断开时暂停接受新连接，双方都已领取下载流且仍能传输的连接可继续工作约 30 秒。同一进程及时恢复控制流后可继续使用这些连接。更换连接器、超过保留时间或任一下载流中断都会关闭对应连接。没有进程标识时，控制流断开立即关闭数据连接。Relay 进程重启仍需重新建连。
+
+浏览器合并同步发送的小消息，主机合并已就绪的 RPC 与 HTTP 回复。每个方向独立从 64 KiB 的批次上限开始，根据较大批次的发送与确认耗时调整上限，最高 256 KiB。每次只发送一个批次，上传确认丢失时关闭连接，不重放已提交的批次。浏览器在已连接后按加密记录计算 90 秒接收超时，单条大消息可以跨越多个计时周期。单次上传仍有 30 秒限制。
 
 新版浏览器在加密的设备证明中声明支持填充，主机在加密的授权结果中确认。授权后，双方将小于 2 KiB 的单条消息连同标志和填充长度补齐到 128 字节的整数倍，再加密。空心跳与 1–126 字节的消息对应相同的 146 字节记录。每条短消息多占 1–128 字节，较大消息保持原分片方式。未协商填充的 v2 连接使用原格式。填充不隐藏握手、消息时间、流量总量或目标域名。
 

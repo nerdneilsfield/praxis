@@ -329,7 +329,12 @@ fn streaming(body: Body, content_type: &'static str) -> Response {
 async fn control(State(relay): State<Relay>, headers: HeaderMap) -> Result<Response, StatusCode> {
     let hash = Sha256::digest(bearer(&headers)?.as_bytes()).into();
     let route = registry::query(relay.registry, move |db| db.lookup(hash)).await?;
-    let body = relay.live.lock().unwrap().control(route);
+    let instance = headers
+        .get("x-praxis-connector")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned);
+    let body = relay.live.lock().unwrap().control(route, instance);
     Ok(streaming(body, "application/x-ndjson"))
 }
 

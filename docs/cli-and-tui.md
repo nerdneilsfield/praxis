@@ -10,6 +10,12 @@
 
 会话与活动回合由 Daemon 持有，因此关闭 TUI 只断开当前界面的事件订阅，不会中止运行中的回合。所有交互 TUI（全屏、inline 与 `praxis chat`，无论空闲还是忙碌）在正常退出并恢复终端后，只要存在有效 `session_id`，就会在 `stderr` 打印醒目的“继续会话”与独立一行经 POSIX 单引号转义、可直接粘贴执行的续聊命令；没有有效会话时不打印无效命令，退出时若仍有回合在运行，`turn continues in background` 仅打印一次。命令入口按当前程序使用 `praxis`、`praxis chat` 或远端精简版 `praxis-remote`，保留 `--workspace`、`--remote` 以及显式传入的 `--config`、`--state-dir`、`--model`，绝不包含 `--base-url` 或密钥。Daemon 从启动时的进程环境中读取模型 API 密钥环境变量；设置新环境变量后，应在对应终端内首次拉起 Daemon，或执行 `praxis daemon restart` 使新变量生效。
 
+### 停止或重启本机 Daemon
+
+`praxis daemon stop` 和 `praxis daemon restart` 遇到活动回合或文件撤销会返回 `busy`。确认可以中断这些工作时，使用 `praxis daemon stop --force` 关闭服务，或使用 `praxis daemon restart --force` 关闭后再启动。两条命令都只操作本机当前状态目录的 Daemon，支持 `--state-dir`，不支持 `--remote`。
+
+强制操作会中断活动回合、后台作业、终端和端口转发。CLI 先发 `SIGTERM` 让 Daemon 执行清理，12 秒后仍未停止才向原进程发 `SIGKILL`。强杀可能留下未完成的文件修改，重启后请检查工作区和任务状态。
+
 ### 经 SSH 连接远端 Daemon
 
 通过全局选项 `--remote <HOST>` 或环境变量 `PRAXIS_REMOTE` 可连接远端机器上的 Daemon。例如 `praxis --remote dev --session blueberry-vole` 按远端会话昵称续接，无需指定 `--workspace`。用 `praxis --remote dev --list-sessions` 查看昵称。若启动 TUI 时同时省略 `--workspace`、`--session` 与 `--last`，会弹出交互式远端选择器列出远端工作区与会话（也可直接输入 `/` 或 `~` 开头的远端路径）；传入 `--last` 且未指定 `--workspace` 时自动续接远端最近一次活动的顶层会话；`praxis-remote --remote <HOST> web`（或 `praxis --remote <HOST> web`）同样可在不传 `--workspace` 时启动。客户端运行 `ssh -T <HOST> praxis daemon proxy`，在其标准输入输出上转发 JSON-RPC 请求。
@@ -133,7 +139,7 @@
 | `praxis trust status\|allow\|deny` | 查询、授权或撤销当前项目的信任状态 |
 | `praxis trust all [on\|off]` | 查看或设置[主机默认信任](workspace.md#项目信任)，覆盖未来新增的项目，单项决定优先 |
 | `praxis config show [--sources] [--json]` | 打印合并后的配置（不含密钥）及来源标注 |
-| `praxis daemon start\|stop\|restart\|status [--json]\|run\|proxy\|schema` | 启动、停止、重启、运行前台服务、启动 stdio 代理或输出 JSON Schema；`status` 展示 Daemon 的进程资源、活动时长、工作区与会话计数、Bridge 运行状态、日志配置与统计及各时间窗口用量，`--json` 输出结构化结果 |
+| `praxis daemon start\|stop [--force]\|restart [--force]\|status [--json]\|run\|proxy\|schema` | 启动、停止、重启、运行前台服务、启动 stdio 代理或输出 JSON Schema；`status` 展示 Daemon 的进程资源、活动时长、工作区与会话计数、Bridge 运行状态、日志配置与统计及各时间窗口用量，`--json` 输出结构化结果 |
 | `praxis logs`（别名 `log`）`[-n <LINES>] [-f] [--level <LEVEL>] [-g <TEXT>]... [-v <TEXT>]... [-t <MODULE>] [--since <TIME>] [--until <TIME>] [--bridge <NAME> \| --stderr] [--path]` | 查看最近日志（默认末尾 100 行，跨轮转文件拼接）；`-f` 持续跟踪本地日志追加与轮转切换（不支持 `--remote`），`--level` 按最低级别筛选，`-g`/`--grep` 保留匹配条目（不区分大小写，可重复且需全部匹配），`-v`/`--exclude` 排除匹配条目（可重复），`-t`/`--target` 按模块子串过滤，`--since` / `--until` 按时间过滤（支持 `10m`、`2h`、RFC 3339、`YYYY-MM-DD HH:MM:SS`、`HH:MM`），`--bridge` / `--stderr` 查看指定 bridge 日志或 `daemon.stderr`，`--path` 打印当前解析到的日志路径（与 `-f`、`--level`、`-g`/`--grep`、`-v`/`--exclude`、`-t`/`--target`、`--since`、`--until` 互斥）；配合 `--remote` 可通过 RPC 查看远端日志 |
 | `praxis schedule add\|list\|rm` | 新增（`--at` / `--every` / `--cron`，可选 `--session`）、列出（可选 `--session` / `--json`）或删除定时任务 |
 | `praxis doctor [--json]` | 检查工作区、配置、项目信任、Daemon 与依赖工具，存在 `FAIL` 时退出码为 `1` |
