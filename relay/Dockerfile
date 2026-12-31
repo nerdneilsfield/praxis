@@ -1,5 +1,6 @@
 FROM rust:1.100-slim-trixie AS build
 WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
 # Cargo resolves all workspace members against the root lockfile.
 COPY Cargo.toml Cargo.lock ./
 COPY src/lib.rs src/main.rs ./src/

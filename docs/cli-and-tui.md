@@ -75,7 +75,7 @@
 | `praxis import <SOURCE> [--workspace <DIR>] [--yes] [--json]` | 将便携式会话归档包导入为新会话（默认先预览并交互确认，`--yes` 跳过确认） |
 | `praxis bots` | 打开或创建全局 Bot 或当前工作区 Bot，见 [Bots 使用指南](bots.md) |
 | `praxis external list\|open\|import\|resume <codex\|agy> ...` | 列出、分页阅读、导入副本或在 TUI 续接本机外部 Codex / Antigravity 会话 |
-| `praxis relay [--site <SITE>] enable\|connect\|pair\|status\|devices\|revoke\|disable` | 注册加密 Relay 站点、签发 Owner 配对邀请、管理已配对设备与跨站点撤销，见 [配对、Relay 与多主机部署](relay.md) |
+| `praxis relay [--site <SITE>] tailscale\|wireguard\|enable\|connect\|pair\|status\|devices\|revoke\|disable` | 注册加密 Relay 站点、签发 Owner 配对邀请、管理已配对设备与跨站点撤销，见 [配对、Relay 与多主机部署](relay.md) |
 | `praxis groups` | 列出所有会话组及其创建者和成员数量 |
 | `praxis group <NAME> create` | 创建指定名称的组 |
 | `praxis group <NAME> show` | 列出组成员 ID、名称及运行状态 |
@@ -146,7 +146,7 @@
 | `praxis init [--global] [--update]` | 创建当前项目还没有的 `.praxis/project.toml` 与根目录 `AGENTS.md`；`--global` 改为创建全局 `config.toml`、`AGENTS.md` 与空的 `skills/`，并在首次生成 `config.toml` 时自动探测本机已安装的外部 ACP Agent（覆盖 `opencode`、`kimi`、`command-code`、`agy`、`codex`、`claude`、`copilot`、`gemini`、`goose`、`qwen`、`factory-droid`、`cursor`、`traecli`、`kilo`、`minimax-code`、`auggie`、`cline`、`kiro`、`qoder`、`junie`、`codebuddy-code`、`devin`、`grok`、`hermes`、`vtcode`、`stakpak`、`amp`、`pi` 等）写入 `[agents.profiles.*]`。加入 `--update` 时将新增默认配置段与键值无损合并到已有配置文件中（同时补充新探测到的 ACP profile），保留已有注释与编辑 |
 | `praxis open <PATH[:LINE]> [--preview]` | 不创建会话、无需模型配置，直接在 TUI 文件工作台打开工作区文件；`--preview` 以浮层快看打开（按 `Enter` 固定为标签页）。配合 `--remote` 时需指定 `--workspace` |
 | `praxis acp` | 通过 stdio 启动 Agent Client Protocol 服务端。`session/new` 与 `session/load` 返回 `model`、`mode`、`effort`、`fast` 与 `permissions` 配置项，编辑器用 `session/set_config_option` 修改，等同 TUI 的 `/model`、`/plan`、`/effort`、`/fast` 与 `/permissions`；计划获批使会话切回 build 或权限变更时，服务端发出配置项更新通知 |
-| `praxis web [--bind <ADDR>] [--open]` | 启动嵌入式 Web UI 网关（`praxis-remote --remote <HOST> web` 同样支持）；支持 `--token`（`PRAXIS_WEB_TOKEN`）、`--no-auth`（`PRAXIS_WEB_NO_AUTH`）、`--unsafe-no-auth`（`PRAXIS_WEB_UNSAFE_NO_AUTH`）、`--trust-proxy`（`PRAXIS_WEB_TRUST_PROXY`）、`--trust-proxies <LIST>`（`PRAXIS_WEB_TRUST_PROXIES`，支持 IP/CIDR/域名）、`--trust-clients <LIST>`（别名 `--trust-client`，`PRAXIS_WEB_TRUST_CLIENTS`，局域网免密白名单）、`--allowed-origin <ORIGIN>`（可重复）、`--dev-origin <ORIGIN>`、`--allow-daemon-stop` 与 `--no-qr`。详见 [Web 工作台文档](design/web.md) |
+| `praxis web [--cloudflare] [--cloudflare-token-file FILE] [--bind <ADDR>] [--open]` | 启动嵌入式 Web UI 网关（`praxis-remote --remote <HOST> web` 同样支持）；支持 `--token`（`PRAXIS_WEB_TOKEN`）、`--no-auth`（`PRAXIS_WEB_NO_AUTH`）、`--unsafe-no-auth`（`PRAXIS_WEB_UNSAFE_NO_AUTH`）、`--trust-proxy`（`PRAXIS_WEB_TRUST_PROXY`）、`--trust-proxies <LIST>`（`PRAXIS_WEB_TRUST_PROXIES`，支持 IP/CIDR/域名）、`--trust-clients <LIST>`（别名 `--trust-client`，`PRAXIS_WEB_TRUST_CLIENTS`，局域网免密白名单）、`--allowed-origin <ORIGIN>`（可重复）、`--dev-origin <ORIGIN>`、`--allow-daemon-stop` 与 `--no-qr`。详见 [Web 工作台文档](design/web.md) |
 | `praxis host <COMMAND>` | 在运行中的模型代码内访问宿主（`output`、`history`、`process`、`jobs`、`skills`、`mcp`、`agent`、`session`、`handoff`、`schedule`、`web`、`sleep`、`memory`、`ports`）；在回合外调用会报错 |
 
 ### 退出码

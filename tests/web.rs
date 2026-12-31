@@ -59,6 +59,8 @@ fn spawn_daemon(state: &Path, config: &Path) -> Result<DaemonGuard> {
 fn default_web_args(bind: SocketAddr) -> WebArgs {
     WebArgs {
         bind,
+        cloudflare: false,
+        cloudflare_token_file: None,
         token: None,
         no_auth: false,
         unsafe_no_auth: false,

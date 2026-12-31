@@ -3563,14 +3563,6 @@ fn supervise(
                 wrapper.stdin(Stdio::piped());
                 wrapper
             };
-            if bridge.clear_env {
-                command.env_clear();
-                for key in ["PATH", "HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
-                    if let Some(value) = std::env::var_os(key) {
-                        command.env(key, value);
-                    }
-                }
-            }
             command
                 .envs(&bridge.env)
                 .args(&bridge.args)

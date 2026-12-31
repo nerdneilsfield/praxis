@@ -6,8 +6,9 @@ publish = false
 
 [features]
 default = ["local", "web"]
-web = ["dep:praxis-web", "dep:axum", "dep:tower", "dep:webbrowser"]
+web = ["dep:praxis-web", "dep:axum", "dep:tower", "dep:webbrowser", "dep:libcfd", "dep:tokio-util", "dep:reqwest", "dep:rustls"]
 local = [
+    "dep:praxis-network",
     "dep:lmfpd",
     "dep:praxis-documents",
     "dep:praxis-acp-backend",
@@ -57,6 +58,7 @@ praxis-core = { path = "../praxis-core", optional = true }
 praxis-execution = { path = "../praxis-execution", optional = true }
 praxis-provider = { path = "../praxis-provider", optional = true }
 praxis-runtime = { path = "../praxis-runtime", optional = true }
+praxis-network = { path = "../praxis-network", optional = true }
 praxis-workspace = { path = "../praxis-workspace", optional = true }
 praxis-web = { path = "../praxis-web", optional = true }
 agent-client-protocol = { version = "5.10.0", features = ["stdio"] }
@@ -88,7 +90,9 @@ snow = { version = "0.10", default-features = false, features = ["std", "use-get
 sysinfo = { version = "0.40", default-features = false, features = ["system"], optional = true }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "fs", "process", "signal"] }
-tokio-util = { version = "0.7", features = ["io", "rt"], optional = true }
+libcfd = { version = "0.4.1", features = ["axum-origin"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"], optional = true }
+tokio-util = { version = "0.7", features = ["io", "rt", "compat"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 tracing = "0.1"
 unicode-width = "0.2"

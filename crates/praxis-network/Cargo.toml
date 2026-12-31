@@ -1,0 +1,15 @@
+[package]
+name = "praxis-network"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+rusty_wires_engine = "0.2.3"
+clap = { version = "4.6", features = ["derive", "env"] }
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+tailscale = { version = "0.8.1", features = ["axum"] }
+tokio = { version = "1", features = ["net", "rt", "time", "macros", "io-util", "signal"] }
+ts_netstack_smoltcp = { version = "0.8.1", features = ["tokio"] }
+rusty_wires_conf = "0.2.3"

@@ -1722,6 +1722,7 @@ struct Global {
     decisions: Decisions,
     remote: Vec<Remote>,
     bridge: Vec<Bridge>,
+    process: Vec<Bridge>,
     agents: Agents,
     tui: Tui,
     log: Log,
@@ -2133,8 +2134,6 @@ pub struct Hook {
 /// A bridge the daemon starts with itself and stops with itself.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Bridge {
-    #[serde(skip)]
-    pub clear_env: bool,
     pub name: String,
     pub command: String,
     #[serde(default)]
@@ -2220,16 +2219,6 @@ pub struct Relay {
     pub app_url: Option<String>,
     #[serde(default)]
     pub proxy: BTreeMap<String, String>,
-    #[serde(default)]
-    pub clients: BTreeMap<String, RelayClient>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
-pub enum RelayClient {
-    Wireguard { config: String },
-    Tailscale { port: std::num::NonZeroU16 },
-    Cloudflared { token_file: String },
 }
 
 impl Daemon {
@@ -3079,6 +3068,7 @@ const GLOBAL_TOP_LEVEL_KEYS: &[&str] = &[
     "remote",
     "relay",
     "bridge",
+    "process",
     "agents",
     "tui",
     "log",
@@ -3130,7 +3120,9 @@ fn read_typed_checked<T: serde::de::DeserializeOwned + Default>(
 }
 
 fn read_global(path: &Path, optional: bool) -> Result<Global> {
-    read_typed_checked(path, optional, GLOBAL_TOP_LEVEL_KEYS, true)
+    let mut global: Global = read_typed_checked(path, optional, GLOBAL_TOP_LEVEL_KEYS, true)?;
+    global.bridge.append(&mut global.process);
+    Ok(global)
 }
 
 #[cfg(feature = "local")]

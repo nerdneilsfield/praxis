@@ -15,6 +15,22 @@
 
 **保护登录链接和二维码。** 直连链接在有效期内可再次换取 Cookie。不要把终端截图、二维码或带有 `pair` 参数的 URL 发到公共频道。若另一台设备扫到的是回环地址，它只会访问自己。请使用该设备能访问的可信网关地址，或按下文配置 Relay。
 
+## 直接发布 Praxis Web 到 Cloudflare
+
+访问者只需浏览器。主机运行 `praxis web`，无需 Relay 服务、Relay 连接器或单独安装 `cloudflared`。只有显式启用隧道时才会对公网开放。
+
+```sh
+# 临时 trycloudflare.com 地址，启动后在终端查看
+praxis web --cloudflare
+
+# 固定域名，使用已在 Cloudflare 分配公开域名的专用命名隧道
+praxis web --cloudflare-token-file /etc/praxis/web.token
+```
+
+命名隧道也可用 `PRAXIS_WEB_CLOUDFLARE_TOKEN_FILE` 指定连接令牌文件。Cloudflare 负责域名与边缘 HTTPS，Praxis 在进程内接收 HTTP 与 WebSocket 请求。请让域名强制使用 HTTPS，并关闭对工作台 API 的缓存。停止 Web 进程即可关闭本次连接。
+
+访问者打开公网 HTTPS 地址，用 `PRAXIS_WEB_TOKEN` 对应的密码或启动时生成的登录凭证登录。不要把隧道令牌给访问者。开启公网隧道时禁用免登录与受信任客户端例外。登录后可访问工作台功能，建议再用 Cloudflare Access 限制入口。Cloudflare 可见解密后的 Web 请求与内容。若需对中间服务隐藏会话正文，使用下文的 Relay 配对模式。
+
 ## Owner 配对与端到端加密
 
 ![本人配对访问与 Bot 跨主机委派架构图](assets/host-access.svg)
@@ -173,31 +189,90 @@ default = "direct"
 
 `enable` 优先采用 `--proxy`，其次为 `PRAXIS_RELAY_PROXY`。这两种方式会把代理固定在注册记录中，后续连接优先使用该值。需要日后切换代理时，建议只在 `[relay.proxy]` 中配置，该表在注册和每次连接器启动时读取。两处都省略时沿用 HTTP 客户端默认行为。`direct` 显式禁用代理。支持 `http`、`https`、`socks5`（本机解析）和 `socks5h`（代理解析），地址不得包含凭证、路径、查询或片段。指定的代理不可用时，连接器保持离线并退避重连。
 
-## 托管网络客户端
+## 内置私网连接
 
-在主机全局 `config.toml` 中只添加需要的客户端。Daemon 从自己的 `PATH` 启动对应程序，请先安装它们。程序和登录凭证由你管理，Praxis 不自动下载、登录或修改系统路由。每个配置名遵循 Relay 站点命名规则。客户端随 Daemon 启停，可供多个站点共用。
+完整版 `praxis relay` 和独立服务端 `praxis-relay` 都带有实验性 Rust 网络客户端。两端可以各自选用内置客户端或系统已有的网络。使用系统网络的一端按原来的方式监听或连接可达地址，省略该端的私网参数即可。内置方式无需额外安装 VPN 程序，也不创建系统网卡。
 
-```toml
-[relay.clients.wg]
-kind = "wireguard"
-config = "/etc/praxis/wireproxy.conf"
+服务端 `serve` 仍按原配置监听 `bind`，同时在私网地址上监听同一 TCP 端口。只想通过私网接入主机时，把 `bind` 设为 `127.0.0.1:43879`。双入口时浏览器继续走 `public_bind`，在 `enable` 时用 `--public-url` 指定浏览器能访问的地址。原有注册令牌、设备配对、指纹确认和撤销流程保持不变。
 
-[relay.clients.tail]
-kind = "tailscale"
-port = 11081
+### Tailscale
 
-[relay.clients.edge]
-kind = "cloudflared"
-token_file = "/etc/praxis/tunnel.token"
+先在两台机器上分别登录。浏览器打开终端给出的授权链接，也可以在首次启动时设置 `TS_AUTH_KEY`。服务器登录和运行时请使用同一状态目录。以下示例假设已配置双入口和注册令牌。
+
+```sh
+# Relay 服务器
+export PRAXIS_RELAY_STATE_DIR=/var/lib/praxis-relay
+export TS_HOSTNAME=praxis-edge
+praxis-relay tailscale login
+praxis-relay serve --config /etc/praxis-relay.toml --tailscale
 ```
 
-- **WireGuard** 通过 `wireproxy` 提供用户态代理。使用受信任的配置文件，在已有 `[Interface]` 和 `[Peer]` 配置后添加 `[Socks5]` 节与 `BindAddress = 127.0.0.1:11080`，将站点代理指向 `socks5h://127.0.0.1:11080`。仅安装 `wg` 或 `wg-quick` 无法启动该客户端。
-- **Tailscale** 使用 `tailscaled` 的用户态网络，SOCKS5 只监听 `127.0.0.1`。首次启动后用 `tailscale --socket="$HOME/.local/state/praxis/relay-client-tail/tailscaled.sock" up` 登录，再将站点代理指向 `socks5h://127.0.0.1:11081`。自定义状态目录或客户端名时相应替换路径。登录状态保存在该套接字所在目录。
-- **Cloudflare Tunnel** 使用 `cloudflared tunnel --no-autoupdate run --token-file <文件>`。在 Cloudflare 配置已创建的隧道，将公开域名指向该机器可访问的 Relay 浏览器入口，例如 `http://127.0.0.1:43881`，并在注册时设置相应的 `--public-url`。隧道提供入站访问，无需把它写入 `[relay.proxy]`。切勿把主机注册与控制端口暴露到公网。
+```sh
+# 运行 Praxis Daemon 的主机
+praxis relay --site office tailscale login
+praxis relay --site office enable --tailscale \
+  --relay-url http://praxis-edge:43879 --public-url https://relay.example
+```
 
-私钥和令牌文件应仅允许运行 Daemon 的账户读取。回环代理可被本机其他进程访问，请留意多用户主机的权限。Daemon 启动后运行 `praxis daemon status` 查看 `relay-client-wg`、`relay-client-tail` 或 `relay-client-edge` 进程，使用 `praxis logs --bridge relay-client-tail` 查看对应日志。进程运行只表示客户端已启动。请用 `praxis relay status --site office` 检查注册站点的控制连接、最近建连耗时或错误、重连次数。建连耗时包含建立 HTTP 请求到收到响应头的时间。
+可以使用节点名或登录后显示的私网 IPv4。`--site` 区分本机身份。服务端密钥在 `<state_dir>/tailscale/server.json`，主机密钥在 `<state_dir>/tailscale/<site>.json`。妥善备份这两个目录。使用自定义控制服务器或设备名时，登录和后续运行进程都应设置相同的 `TS_CONTROL_URL`、`TS_HOSTNAME`。
 
-`praxis relay disable` 只移除选定站点。停止共享客户端时，先调整使用它的站点代理，再移除对应 `[relay.clients.<名称>]` 配置，空闲时重启 Daemon。
+`tailscale status` 会使用本地身份实际连接控制服务器，检查身份时先停止使用该身份的常驻连接。`tailscale logout` 只移除本地密钥。在管理控制台撤销已登记设备才能彻底取消访问权。SDK 尚在开发中，建议保留应用层认证和 HTTPS。
+
+### WireGuard
+
+双方分别使用标准 `.conf` 文件。服务端示例地址为 `10.81.3.1/24`，设置 `ListenPort = 51820`，对端 `AllowedIPs = 10.81.3.2/32`。主机使用 `10.81.3.2/24`，对端设置 `AllowedIPs = 10.81.3.1/32` 和 `Endpoint = vpn.example:51820`。配置各自的私钥和对方公钥。主机在 NAT 后时可设置 `PersistentKeepalive = 25`。
+
+```sh
+# Relay 服务器
+praxis-relay serve --config /etc/praxis-relay.toml --wireguard /etc/praxis/server.conf
+
+# Daemon 主机
+praxis relay enable --site lab --wireguard /etc/praxis/client.conf \
+  --relay-url http://10.81.3.1:43879 --public-url https://relay.example
+```
+
+程序使用配置中的第一个接口地址建立 TCP 连接，目标填写相同地址族的私网 IP。放行服务端 WireGuard UDP 端口。注册只记录配置文件绝对路径，连接器启动时重新读取。`PRAXIS_RELAY_WIREGUARD` 对应两端的 `--wireguard`。不要同时指定出站代理和私网连接。明文 HTTP 在私网隧道终点解密，浏览器入口仍建议使用 HTTPS。
+
+### 独立 TCP 映射
+
+两端也可以单独运行映射。以下示例中，第一条把本机已启用认证的 Web 服务开放给私网，第二条在另一台机器上连接该服务。已安装系统客户端的访问端可以直接访问私网地址。
+
+```sh
+praxis relay tailscale serve 127.0.0.1:39100 --port 8080
+praxis relay tailscale connect praxis-edge:8080 --bind 127.0.0.1:18080
+praxis relay wireguard --profile server.conf --serve 8080 127.0.0.1:39100
+praxis relay wireguard --profile client.conf --bind 127.0.0.1:18080 10.81.3.1:8080
+```
+
+映射会把对端流量转给本机服务，请确保该服务没有给回环来源免登录的权限。服务端可使用 `praxis-relay tailscale --state-dir <目录> …` 或 `praxis-relay wireguard …`。每个身份或 WireGuard 监听端口同时只供一个进程使用。
+
+## Cloudflare 命名隧道与 Relay
+
+`praxis-relay serve` 内置 `libcfd`，可以把双入口中的一个或两个接入已有的命名隧道。为每个入口分配独立隧道和域名。每条隧道的请求由对应 Relay 路由直接处理。请使用专用隧道，不要与其他业务共享域名路由。
+
+| 入口 | 服务端参数 | 环境变量 |
+| --- | --- | --- |
+| 浏览器 | `--cloudflare-token-file` | `PRAXIS_RELAY_CLOUDFLARE_TOKEN_FILE` |
+| 主机 | `--cloudflare-host-token-file` | `PRAXIS_RELAY_CLOUDFLARE_HOST_TOKEN_FILE` |
+
+参数值是存放隧道连接令牌的文件路径。配置 `public_bind` 后再使用。浏览器配对地址应包含 `public_path`。主机入口可使用 Cloudflare Access 的 Service Auth 策略。主机执行 `praxis relay enable --cf-access-file /etc/praxis/access.json …`，也可设置 `PRAXIS_RELAY_CF_ACCESS_FILE`。文件格式为 `{"client_id":"<ID>","client_secret":"<密钥>"}`。凭证只随主地址同源 HTTPS 请求发送，独立下载域名不会收到。Access 凭证与 Relay 注册令牌分别配置。
+
+容器部署时把密钥文件只读挂载给容器用户 `65532`，将上述参数加入 Compose 的 `command` 数组。WireGuard 需要额外映射相应的 UDP 端口。Tailscale 可用 `docker compose run --rm relay tailscale --state-dir /var/lib/praxis-relay login` 完成登录，随后使用同一数据卷运行 `serve --tailscale`。
+
+## 通用进程托管
+
+在 Daemon 全局 `config.toml` 使用 `[[process]]`。每项自选程序、参数与环境，和 `[[bridge]]` 可以共存，共享启停、异常重启、状态及日志机制。示例中的程序路径按本机实际情况填写。
+
+```toml
+[[process]]
+name = "worker"
+command = "/opt/tools/worker"
+args = ["--config", "/etc/worker.toml"]
+login_shell = false
+env = { LOG_LEVEL = "info" }
+```
+
+空闲时执行 `praxis daemon restart` 生效。用 `praxis daemon status` 查看进程，`praxis logs --bridge worker` 查看日志。子进程继承 Daemon 环境，可能包含密钥。只在用户全局配置中添加自己信任的命令。
 
 ## 用 Docker Compose 部署 Relay 与 Hosted Web
 

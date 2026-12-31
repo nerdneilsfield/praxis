@@ -1,6 +1,7 @@
 //! The relay connector is a supervised bridge. Only this process has access
 //! to both the local RPC socket and the endpoint's private Noise key.
 mod channel;
+use praxis_network as network;
 pub(crate) mod management;
 const INVITE_TTL: Duration = Duration::from_secs(180);
 #[cfg(feature = "web")]
@@ -44,6 +45,11 @@ pub struct Args {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Sign in or connect directly over a private Tailscale network
+    #[command(subcommand)]
+    Tailscale(network::Tailscale),
+    /// Connect through a WireGuard profile without a system VPN client
+    Wireguard(network::Wireguard),
     /// Register this host. Takes effect on the next daemon start.
     Enable {
         /// HTTP or HTTPS URL for registration, control and uploads (optional port)
@@ -58,6 +64,11 @@ enum Action {
         /// Optional connector download address. Shared by browsers unless --public-url is set.
         #[arg(long, env = "PRAXIS_RELAY_DOWN_URL", hide_env_values = true, value_parser = endpoint)]
         down_url: Option<String>,
+        #[command(flatten)]
+        link: network::Link,
+        /// Cloudflare Access service-token JSON for the primary HTTPS origin
+        #[arg(long, env = "PRAXIS_RELAY_CF_ACCESS_FILE")]
+        cf_access_file: Option<PathBuf>,
         /// Connector-only HTTP(S) or SOCKS5(H) proxy URL, or direct
         #[arg(long, env = "PRAXIS_RELAY_PROXY", hide_env_values = true)]
         proxy: Option<String>,
@@ -115,6 +126,10 @@ fn app_origin(raw: &str) -> std::result::Result<String, String> {
 
 #[derive(Serialize, Deserialize)]
 struct Settings {
+    #[serde(default)]
+    link: network::Link,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cf_access_file: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     proxy: Option<String>,
     relay: String,
@@ -252,58 +267,7 @@ fn registrations(state: &Path) -> Registrations {
     found
 }
 
-// Keep tunnel credentials and client processes local to the daemon. Use the
-// existing bridge supervisor for shutdown, crash backoff, status and logs.
-fn configure_clients(state: &Path, daemon: &mut Daemon) -> Result<()> {
-    use config::RelayClient;
-    for (id, client) in &daemon.relay.clients {
-        let name = format!("relay-client-{}", site_name(id)?);
-        if daemon.bridge.iter().any(|bridge| bridge.name == name) {
-            return Err(format!("duplicate relay client bridge {name}").into());
-        }
-        let (command, args) = match client {
-            RelayClient::Wireguard { config } => ("wireproxy", vec!["-c".into(), config.clone()]),
-            RelayClient::Tailscale { port } => {
-                let dir = state.join(&name);
-                fs::create_dir_all(&dir)?;
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-                let socket = dir.join("tailscaled.sock");
-                check_socket(&socket)?;
-                (
-                    "tailscaled",
-                    vec![
-                        "--tun=userspace-networking".into(),
-                        format!("--statedir={}", dir.display()),
-                        format!("--socket={}", socket.display()),
-                        format!("--socks5-server=127.0.0.1:{port}"),
-                    ],
-                )
-            }
-            RelayClient::Cloudflared { token_file } => (
-                "cloudflared",
-                vec![
-                    "tunnel".into(),
-                    "--no-autoupdate".into(),
-                    "run".into(),
-                    "--token-file".into(),
-                    token_file.clone(),
-                ],
-            ),
-        };
-        daemon.bridge.push(Bridge {
-            clear_env: true,
-            name,
-            command: command.into(),
-            args,
-            env: BTreeMap::new(),
-            login_shell: Some(false),
-        });
-    }
-    Ok(())
-}
-
 pub(crate) fn configure(state: &Path, daemon: &mut Daemon) -> Result<BTreeMap<String, PathBuf>> {
-    configure_clients(state, daemon)?;
     let mut configs = BTreeMap::new();
     let found = registrations(state);
     for error in found.errors {
@@ -335,7 +299,6 @@ pub(crate) fn configure(state: &Path, daemon: &mut Daemon) -> Result<BTreeMap<St
         }
         configs.insert(name.clone(), dir.join("config.json"));
         daemon.bridge.push(Bridge {
-            clear_env: false,
             name,
             command: std::env::current_exe()?.to_string_lossy().into_owned(),
             args,
@@ -377,13 +340,76 @@ fn remove_config(dir: &Path) -> Result<()> {
     fs::remove_file(dir.join("config.json"))?;
     store_devices(dir, &Devices::new())
 }
-fn http(proxy: Option<&str>) -> Result<reqwest::Client> {
+// reqwest keeps HTTP/TLS, pooling and timeouts. Only the underlying TCP dial
+// changes. The private Unix socket is scoped to this connector process.
+async fn http(
+    proxy: Option<&str>,
+    network: Option<&network::Network>,
+    base: &str,
+    access_file: Option<&Path>,
+) -> Result<reqwest::Client> {
     let mut client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .http2_adaptive_window(true)
         .connect_timeout(Duration::from_secs(12))
         .read_timeout(Duration::from_secs(70));
+    if let Some(file) = access_file {
+        #[derive(Deserialize)]
+        struct AccessToken {
+            client_id: String,
+            client_secret: String,
+        }
+        if !base.starts_with("https://") {
+            return Err("Cloudflare Access requires HTTPS".into());
+        }
+        let token: AccessToken = serde_json::from_slice(&fs::read(file)?)?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (key, value) in [
+            ("cf-access-client-id", token.client_id),
+            ("cf-access-client-secret", token.client_secret),
+        ] {
+            let mut header = reqwest::header::HeaderValue::from_str(&value)?;
+            header.set_sensitive(true);
+            headers.insert(key, header);
+        }
+        client = client.default_headers(headers);
+    }
+    if let Some(net) = network {
+        if proxy.is_some_and(|p| p != "direct") {
+            return Err("choose a private network or a proxy for this site".into());
+        }
+        let url = Url::parse(base)?;
+        let remote = net
+            .resolve(
+                url.host_str()
+                    .ok_or("missing relay host")?
+                    .trim_matches(['[', ']']),
+                url.port_or_known_default().ok_or("missing port")?,
+            )
+            .await?;
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let path = dir.path().join("relay");
+        let listener = UnixListener::bind(&path)?;
+        let network = net.clone();
+        tokio::spawn(async move {
+            let _dir = dir;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let network = network.clone();
+                tokio::spawn(async move {
+                    let Ok(Ok(mut peer)) =
+                        timeout(Duration::from_secs(12), network.dial(remote)).await
+                    else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut peer).await;
+                });
+            }
+        });
+        return Ok(client.no_proxy().unix_socket(path).build()?);
+    }
     match proxy {
         None => (),
         Some("direct") => client = client.no_proxy(),
@@ -410,6 +436,13 @@ fn http(proxy: Option<&str>) -> Result<reqwest::Client> {
 
 pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> {
     let Args { site, action } = args;
+    match action {
+        Action::Tailscale(command) => {
+            return network::tailscale(command, network::identity(state, &site)).await;
+        }
+        Action::Wireguard(command) => return network::wireguard(command).await,
+        _ => {}
+    }
     if let Action::Revoke { device } = action {
         revoke_all(state, &device).await?;
         println!("Device revoked across all relay sites");
@@ -420,6 +453,8 @@ pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> 
     let socket = control_socket(&dir);
     if let Action::Enable {
         relay_url,
+        mut link,
+        cf_access_file,
         proxy,
         public_url,
         public_down_url,
@@ -455,8 +490,19 @@ pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> 
             eprintln!("Warning: HTTP relay endpoints expose connection tickets to the network.");
         }
         let configured = Daemon::load(config)?.relay.proxy;
-        let mut request = http(proxy.as_ref().or(configured.get(&site)).map(String::as_str))?
-            .post(format!("{relay_url}/v1/register"));
+        if let Some(path) = &mut link.wireguard {
+            *path = path.canonicalize()?;
+        }
+        let cf_access_file = cf_access_file.map(fs::canonicalize).transpose()?;
+        let private = link.open(&network::identity(state, &site)).await?;
+        let client = http(
+            proxy.as_ref().or(configured.get(&site)).map(String::as_str),
+            private.as_ref(),
+            &relay_url,
+            cf_access_file.as_deref(),
+        )
+        .await?;
+        let mut request = client.post(format!("{relay_url}/v1/register"));
         if let Ok(token) = std::env::var("PRAXIS_RELAY_REGISTRATION_TOKEN") {
             request = request.bearer_auth(token);
         }
@@ -472,6 +518,8 @@ pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> 
         let mut public = keys.public;
         public.extend_from_slice(&Sha256::digest(signing.public_key().as_ref()));
         let settings = Settings {
+            link,
+            cf_access_file,
             proxy,
             public_url,
             public_down_url,
@@ -509,10 +557,29 @@ pub async fn run(args: Args, state: &Path, config: Option<&Path>) -> Result<()> 
             }
             let listener = UnixListener::bind(&socket)?;
             let configured = Daemon::load(config)?.relay.proxy;
-            let proxy = settings.proxy.as_ref().or(configured.get(&site));
+            let proxy = settings
+                .proxy
+                .as_ref()
+                .or(configured.get(&site))
+                .map(String::as_str);
+            let private = settings.link.open(&network::identity(state, &site)).await?;
+            let primary = http(
+                proxy,
+                private.as_ref(),
+                &settings.relay,
+                settings.cf_access_file.as_deref(),
+            )
+            .await?;
+            let down_http =
+                if Url::parse(&settings.down)?.origin() == Url::parse(&settings.relay)?.origin() {
+                    primary.clone()
+                } else {
+                    http(proxy, private.as_ref(), &settings.down, None).await?
+                };
             let host = Arc::new(Host {
                 instance: uuid::Uuid::new_v4().simple().to_string(),
-                http: http(proxy.map(String::as_str))?,
+                http: primary,
+                down_http,
                 signing: PqdsaKeyPair::from_seed(
                     &ML_DSA_65_SIGNING,
                     &B64.decode(&settings.signing_seed)?,
@@ -679,6 +746,7 @@ struct Host {
     settings: Settings,
     signing: PqdsaKeyPair,
     http: reqwest::Client,
+    down_http: reqwest::Client,
     access: Mutex<Access>,
 }
 struct Access {

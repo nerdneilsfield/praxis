@@ -49,12 +49,12 @@ struct Notice {
 }
 
 async fn download(host: &Host, path: &str, ticket: &str) -> Result<impl AsyncRead + Unpin + use<>> {
-    let base = if path == "control" {
-        &host.settings.relay
+    let (base, client) = if path == "control" {
+        (&host.settings.relay, &host.http)
     } else {
-        &host.settings.down
+        (&host.settings.down, &host.down_http)
     };
-    let mut request = host.http.get(format!("{base}/v1/{path}"));
+    let mut request = client.get(format!("{base}/v1/{path}"));
     if path == "control" {
         request = request.header("x-praxis-connector", &host.instance);
     }

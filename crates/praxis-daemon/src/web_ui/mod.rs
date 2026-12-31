@@ -1,6 +1,7 @@
 //! `praxis web` host adapter: command line, environment, the daemon path and the
 //! process lifecycle. The gateway itself is `praxis-web`.
 
+mod cloudflare;
 pub mod upstream;
 
 use crate::{Result, cli_style, rpc::client::RpcTarget};
@@ -22,6 +23,12 @@ pub struct WebArgs {
     /// Address and port to listen on (e.g. `127.0.0.1:3847` or `0.0.0.0:3847` for LAN/Tailscale)
     #[arg(long, default_value = "127.0.0.1:3847", value_name = "ADDR")]
     pub bind: SocketAddr,
+    /// Publish this authenticated Web gateway on a temporary trycloudflare.com URL
+    #[arg(long, conflicts_with = "cloudflare_token_file")]
+    pub cloudflare: bool,
+    /// Publish this authenticated Web gateway on a named tunnel (token file)
+    #[arg(long, env = "PRAXIS_WEB_CLOUDFLARE_TOKEN_FILE")]
+    pub cloudflare_token_file: Option<std::path::PathBuf>,
     /// Access token/password (also read from `PRAXIS_WEB_TOKEN`; auto-generated when omitted)
     #[arg(long, value_name = "TOKEN")]
     pub token: Option<String>,
@@ -114,6 +121,13 @@ pub async fn prepare(
     }
     let trusted_clients = parse_ip_rules(&client_specs)?;
 
+    if (args.cloudflare || args.cloudflare_token_file.is_some())
+        && (no_auth || unsafe_no_auth || !trusted_clients.is_empty())
+    {
+        return Err(
+            "Cloudflare Web requires login. Remove no-auth and trusted-client exceptions.".into(),
+        );
+    }
     let mut allowed_origins = args.allowed_origin.clone();
     if let Some(dev) = &args.dev_origin {
         allowed_origins.push(dev.clone());
@@ -207,13 +221,22 @@ pub async fn run(
         let _ = shutdown_tx.send(true);
     };
 
-    if let Err(err) = axum::serve(
+    let tunnel = cloudflare::run(
+        args.cloudflare,
+        args.cloudflare_token_file,
+        info.local_addr,
+        router.clone(),
+    );
+    let serve = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown)
-    .await
-    {
+    .with_graceful_shutdown(shutdown);
+    let result = tokio::select! {
+        result = serve => result,
+        result = tunnel => return result,
+    };
+    if let Err(err) = result {
         tracing::error!(addr = %info.local_addr, error = %err, "web server error");
         return Err(format!("web server error: {err}").into());
     }

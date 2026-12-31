@@ -21,6 +21,7 @@ use axum::{
 };
 use clap::Parser;
 use live::{Live, Offer, Side};
+use praxis_network as network;
 use registry::{Registration, Registry};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -33,11 +34,28 @@ const MAX_BATCH: usize = 256 * 1024;
 #[derive(Parser)]
 #[command(version)]
 enum Cli {
+    /// Manage the server's independent Tailscale identity
+    Tailscale {
+        #[arg(long, env = "PRAXIS_RELAY_STATE_DIR")]
+        state_dir: PathBuf,
+        #[command(subcommand)]
+        command: network::Tailscale,
+    },
+    /// Run a standalone WireGuard TCP mapping
+    Wireguard(network::Wireguard),
     /// Serve the relay over HTTP behind a TLS terminator.
     Serve {
         /// Optional TOML file. PRAXIS_RELAY_* settings override individual entries.
         #[arg(long, env = "PRAXIS_RELAY_CONFIG")]
         config: Option<PathBuf>,
+        /// Serve the browser router on a named Cloudflare Tunnel (connector token file)
+        #[arg(long, env = "PRAXIS_RELAY_CLOUDFLARE_TOKEN_FILE")]
+        cloudflare_token_file: Option<PathBuf>,
+        /// Named Cloudflare Tunnel for the host router (protect it with Access)
+        #[arg(long, env = "PRAXIS_RELAY_CLOUDFLARE_HOST_TOKEN_FILE")]
+        cloudflare_host_token_file: Option<PathBuf>,
+        #[command(flatten)]
+        link: network::Link,
     },
 }
 
@@ -105,19 +123,76 @@ struct Relay {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let Cli::Serve { config } = Cli::parse();
-    let config = Config::load(config)?;
-    let registration_token = std::env::var("PRAXIS_RELAY_REGISTRATION_TOKEN").ok();
-    let (host, public) = routers(&config, registration_token)?;
-    let listener = TcpListener::bind(config.bind).await?;
-    eprintln!("praxis-relay listening on {}", listener.local_addr()?);
-    if let Some(addr) = config.public_bind {
-        let browser = TcpListener::bind(addr).await?;
-        eprintln!("praxis-relay browser listener on {}", browser.local_addr()?);
-        tokio::try_join!(axum::serve(listener, host), axum::serve(browser, public))?;
-    } else {
-        axum::serve(listener, host).await?;
+    network::init_tls();
+    let (config, link, browser_token, host_token) = match Cli::parse() {
+        Cli::Tailscale { state_dir, command } => {
+            return network::tailscale(command, network::identity(&state_dir, "server")).await;
+        }
+        Cli::Wireguard(args) => return network::wireguard(args).await,
+        Cli::Serve {
+            config,
+            link,
+            cloudflare_token_file,
+            cloudflare_host_token_file,
+        } => (
+            Config::load(config)?,
+            link,
+            cloudflare_token_file,
+            cloudflare_host_token_file,
+        ),
+    };
+    if (browser_token.is_some() || host_token.is_some()) && config.public_bind.is_none() {
+        return Err(
+            "Cloudflare Tunnel requires a separate public_bind to isolate browser and host traffic"
+                .into(),
+        );
     }
+    let (host, public) = routers(
+        &config,
+        std::env::var("PRAXIS_RELAY_REGISTRATION_TOKEN").ok(),
+    )?;
+    let private = link
+        .open(&network::identity(&config.state_dir, "server"))
+        .await?;
+    let listener = TcpListener::bind(config.bind).await?;
+    let port = listener.local_addr()?.port();
+    eprintln!("praxis-relay listening on {}", listener.local_addr()?);
+    let browser = public.clone();
+    let internal = host.clone();
+    let host_edge = cloudflare(host_token, host.clone());
+    tokio::select! {
+        result = axum::serve(listener, host) => result?,
+        result = async {
+            let Some(addr) = config.public_bind else { return std::future::pending().await; };
+            let listener = TcpListener::bind(addr).await?;
+            eprintln!("praxis-relay browser listener on {}", listener.local_addr()?);
+            axum::serve(listener, browser).await
+        } => result?,
+        result = async {
+            let Some(net) = private.as_ref() else { return std::future::pending().await; };
+            let listener = net.listen(port).await?;
+            axum::serve(network::Listener::from(listener), internal).await?;
+            Ok::<_, Box<dyn Error>>(())
+        } => result?,
+        result = cloudflare(browser_token, public) => result?,
+        result = host_edge => result?,
+    }
+    Ok(())
+}
+
+async fn cloudflare(path: Option<PathBuf>, router: Router) -> Result<(), Box<dyn Error>> {
+    use libcfd::{AxumOrigin, EdgeConnector, EdgeOptions, NamedTunnel, Origin, Tunnel};
+    let Some(path) = path else {
+        return std::future::pending().await;
+    };
+    let tunnel = NamedTunnel::from_token(fs::read_to_string(path)?.trim())?;
+    let edge = EdgeConnector::new(EdgeOptions::default());
+    edge.run(
+        Tunnel::named(tunnel),
+        Origin::http(AxumOrigin::new(router)),
+        std::future::pending(),
+    )
+    .await?;
     Ok(())
 }
 

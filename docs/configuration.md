@@ -29,6 +29,7 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `PRAXIS_WEB_TOKEN` | 对应 `--token`，指定 Web 访问令牌/密码；启用认证且未提供令牌时自动生成口令。直连登录码在 30 分钟内可重复使用，见[配对说明](relay.md#直连登录与-relay-配对怎么选) |
 | `PRAXIS_WEB_NO_AUTH` | 设为真值（等效 `--no-auth`）时关闭鉴权，仅允许绑定回环地址（`127.0.0.1` / `::1`） |
 | `PRAXIS_WEB_UNSAFE_NO_AUTH` | 设为真值（等效 `--unsafe-no-auth`）时在非回环地址上也关闭鉴权（不安全） |
+| `PRAXIS_WEB_CLOUDFLARE_TOKEN_FILE` | 启用[公网 Web 命名隧道](relay.md#直接发布-praxis-web-到-cloudflare)，值为隧道令牌文件路径 |
 | `PRAXIS_WEB_TRUST_PROXY` | 设为真值（等效 `--trust-proxy`）时信任任意反向代理传入的 `X-Forwarded-*` 请求头 |
 | `PRAXIS_WEB_TRUST_PROXIES` | 对应 `--trust-proxies`，以逗号分隔的可信代理 IP、CIDR 或主机名列表 |
 | `PRAXIS_WEB_TRUST_CLIENT` / `PRAXIS_WEB_TRUST_CLIENTS` | 对应 `--trust-client` / `--trust-clients`，免登录访问的客户端 IP、CIDR、主机名列表或 `any` |
@@ -213,7 +214,7 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `[decisions.auto].on_timeout` | `"deny"` | 自主模式开启请求超时后的自动结论，取 `"accept"` 或 `"deny"`；默认 `"deny"`，无人应答不会开始消耗预算 |
 | `[decisions.question].timeout` | 未设置 | `praxis.ask_user` 等待用户回答的超时时长；未设置时一直等到用户回答或回合取消。超时一律按拒绝结案（`accepted=false`），这一节没有 `on_timeout` |
 | `[relay.proxy]` | 无 | 按注册站点名设置 HTTP(S)、SOCKS5(H) 或 `direct`，见[代理优先级](relay.md#按站点设置出站代理) |
-| `[relay.clients.<名称>]` | 无 | 由 Daemon 托管 WireGuard、Tailscale 或 Cloudflare Tunnel 客户端，见[配置示例](relay.md#托管网络客户端) |
+| `[[process]]` | 无 | 托管任意程序，字段与 `[[bridge]]` 相同，见[配置示例](relay.md#通用进程托管) |
 | `[relay].app_url` | 无 | `praxis relay pair` 与工作台「配对与设备」的默认可信 Hosted Web 站点来源（HTTPS 或回环 HTTP），见 [配对、Relay 与多主机部署](relay.md) |
 | `[[remote]].channel` | 必填 | 允许的远程渠道标识（如 `"feishu"`、`"telegram"`） |
 | `[[remote]].user` | 必填 | 该渠道允许接入的用户标识 |

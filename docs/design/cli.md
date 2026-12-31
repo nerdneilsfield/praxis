@@ -52,9 +52,9 @@ praxis logs [-n|--lines N] [-f|--follow] [--level LEVEL] [-g|--grep TEXT]... [-v
 praxis schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] <PROMPT | -> | list [--session ID] [--json] | rm <ID>
 praxis doctor [--json]
 praxis init [--global] [--update]           创建项目/全局配置；--update 增量合并新增默认配置项而不覆盖已有编辑
-praxis relay [--site SITE] enable --relay-url URL [--proxy URL_OR_DIRECT] [--down-url URL] [--public-url URL] [--public-down-url URL] [--app-url URL] [--name NAME]
+praxis relay [--site SITE] enable --relay-url URL [--tailscale] [--wireguard FILE] [--cf-access-file FILE] [--proxy URL_OR_DIRECT] [--down-url URL] [--public-url URL] [--public-down-url URL] [--app-url URL] [--name NAME]
 praxis relay [--site SITE] connect | pair [--app-url URL] | status | devices | revoke | disable
-praxis web [--bind <ADDR>] [--token TOKEN] [--no-auth] [--unsafe-no-auth] [--open] [--trust-proxy] [--trust-proxies LIST]... [--trust-clients|--trust-client LIST]... [--allowed-origin ORIGIN]... [--dev-origin ORIGIN] [--allow-daemon-stop] [--no-qr]
+praxis web [--cloudflare] [--cloudflare-token-file FILE] [--bind <ADDR>] [--token TOKEN] [--no-auth] [--unsafe-no-auth] [--open] [--trust-proxy] [--trust-proxies LIST]... [--trust-clients|--trust-client LIST]... [--allowed-origin ORIGIN]... [--dev-origin ORIGIN] [--allow-daemon-stop] [--no-qr]
 praxis acp
 praxis open <PATH> [--preview]              直接打开工作区文件（支持 `:LINE`），不创建会话
 praxis host <宿主操作>                       只供回合内的程序使用
