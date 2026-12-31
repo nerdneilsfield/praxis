@@ -6,7 +6,7 @@ publish = false
 
 [features]
 default = ["local", "web"]
-web = ["dep:praxis-web", "dep:axum", "dep:tower", "dep:webbrowser", "dep:libcfd", "dep:tokio-util", "dep:reqwest", "dep:rustls"]
+web = ["dep:praxis-web", "dep:praxis-network", "dep:axum", "dep:tower", "dep:webbrowser", "dep:libcfd", "dep:tokio-util", "dep:reqwest", "dep:rustls"]
 local = [
     "dep:praxis-network",
     "dep:lmfpd",

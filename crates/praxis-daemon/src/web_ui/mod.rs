@@ -6,7 +6,7 @@ pub mod upstream;
 
 use crate::{Result, cli_style, rpc::client::RpcTarget};
 use auth::{IpRule, parse_ip_rules};
-use axum::Router;
+use axum::{Router, serve::ListenerExt};
 use clap::Args;
 pub use praxis_web::{AppState, PreparedInfo, assets, auth, build_router, ports};
 use praxis_web::{GatewayOptions, format_local_url, open};
@@ -23,6 +23,12 @@ pub struct WebArgs {
     /// Address and port to listen on (e.g. `127.0.0.1:3847` or `0.0.0.0:3847` for LAN/Tailscale)
     #[arg(long, default_value = "127.0.0.1:3847", value_name = "ADDR")]
     pub bind: SocketAddr,
+    /// Sign in as an independent Tailscale device and also serve Web on its private IP
+    #[arg(long, env = "PRAXIS_WEB_TAILSCALE", value_parser = clap::builder::BoolishValueParser::new())]
+    pub tailscale: bool,
+    /// Skip Web login only on the built-in Tailscale listener (full owner access)
+    #[arg(long, requires = "tailscale")]
+    pub tailscale_no_auth: bool,
     /// Publish this authenticated Web gateway on a temporary trycloudflare.com URL
     #[arg(long, conflicts_with = "cloudflare_token_file")]
     pub cloudflare: bool,
@@ -86,7 +92,7 @@ pub async fn prepare(
     args: &WebArgs,
     target: RpcTarget,
     default_workspace: Option<String>,
-) -> Result<(TcpListener, Router, PreparedInfo)> {
+) -> Result<(TcpListener, Arc<AppState>, PreparedInfo)> {
     let no_auth = args.no_auth || env_flag("PRAXIS_WEB_NO_AUTH");
     let unsafe_no_auth = args.unsafe_no_auth || env_flag("PRAXIS_WEB_UNSAFE_NO_AUTH");
 
@@ -121,6 +127,12 @@ pub async fn prepare(
     }
     let trusted_clients = parse_ip_rules(&client_specs)?;
 
+    if args.tailscale
+        && !args.tailscale_no_auth
+        && (no_auth || unsafe_no_auth || !trusted_clients.is_empty())
+    {
+        return Err("Tailscale Web defaults to login. Remove global login exceptions or explicitly use --tailscale-no-auth for tailnet access.".into());
+    }
     if (args.cloudflare || args.cloudflare_token_file.is_some())
         && (no_auth || unsafe_no_auth || !trusted_clients.is_empty())
     {
@@ -175,7 +187,28 @@ pub async fn run(
     target: RpcTarget,
     default_workspace: Option<String>,
 ) -> Result<()> {
-    let (listener, router, info) = prepare(&args, target, default_workspace).await?;
+    let (listener, state, info) = prepare(&args, target, default_workspace).await?;
+    let router = build_router(state.clone());
+    let mut shutdown = Box::pin(shutdown_signal(args.exit_on_stdin_eof));
+    let private = if args.tailscale {
+        let keys = info
+            .state_dir
+            .as_ref()
+            .ok_or("Tailscale Web needs a local state directory")?
+            .join("web")
+            .join("tailscale.json");
+        let node = praxis_network::Tailnet::from_env();
+        let network = tokio::select! {
+            result = node.join(&keys, true) => result?,
+            () = &mut shutdown => return Ok(()),
+        };
+        let socket = network.listen(info.local_addr.port()).await?;
+        let url = format!("http://{}", socket.local_addr());
+        Some((network, praxis_network::Listener::from(socket), url))
+    } else {
+        None
+    };
+    let tail_url = private.as_ref().map(|(_, _, url)| url.as_str());
     let auth_mode = if info.no_auth {
         "none"
     } else if info.generated_token.is_some() {
@@ -194,10 +227,10 @@ pub async fn run(
         remote = ?info.remote_host,
         "praxis web listening"
     );
-    let open_url = print_startup_banner(&args, &info);
+    let open_url = print_startup_banner(&args, &info, tail_url);
     if args.ready_json {
         use std::io::Write as _;
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "url": format_local_url(info.local_addr),
             "port": info.local_addr.port(),
@@ -205,6 +238,10 @@ pub async fn run(
             "no_auth": info.no_auth,
             "remote": info.remote_host,
         });
+        if let Some(url) = tail_url {
+            payload["tailscale_url"] = url.into();
+            payload["tailscale_no_auth"] = args.tailscale_no_auth.into();
+        }
         let mut out = std::io::stdout().lock();
         writeln!(out, "{payload}")?;
         out.flush()?;
@@ -215,9 +252,8 @@ pub async fn run(
     }
 
     let shutdown_tx = info.shutdown_tx.clone();
-    let exit_on_stdin_eof = args.exit_on_stdin_eof;
     let shutdown = async move {
-        shutdown_signal(exit_on_stdin_eof).await;
+        shutdown.await;
         let _ = shutdown_tx.send(true);
     };
 
@@ -235,6 +271,12 @@ pub async fn run(
     let result = tokio::select! {
         result = serve => result,
         result = tunnel => return result,
+        result = async {
+            let Some((_device, socket, _)) = private else { return std::future::pending().await; };
+            let app = tailnet_router(state, info.local_addr.port(), args.tailscale_no_auth);
+            // Axum's TapIo forwards the virtual listener's remote address as ConnectInfo.
+            axum::serve(socket.tap_io(|_| {}), app.into_make_service_with_connect_info::<SocketAddr>()).await
+        } => result,
     };
     if let Err(err) = result {
         tracing::error!(addr = %info.local_addr, error = %err, "web server error");
@@ -242,6 +284,24 @@ pub async fn run(
     }
     tracing::info!(addr = %info.local_addr, "praxis web stopped");
     Ok(())
+}
+
+fn tailnet_router(state: Arc<AppState>, port: u16, no_auth: bool) -> Router {
+    if !no_auth {
+        return build_router(state);
+    }
+    let (auth, _, _) = auth::AuthManager::new(auth::AuthConfig {
+        port,
+        token: None,
+        no_auth: true,
+        trusted_proxies: vec![],
+        trusted_clients: vec![],
+        allowed_origins: vec![],
+    });
+    build_router(Arc::new(AppState {
+        auth: Arc::new(auth),
+        ..(*state).clone()
+    }))
 }
 
 async fn shutdown_signal(exit_on_stdin_eof: bool) {
@@ -313,7 +373,7 @@ fn detect_lan_ipv4() -> Option<String> {
     }
 }
 
-fn print_startup_banner(args: &WebArgs, info: &PreparedInfo) -> String {
+fn print_startup_banner(args: &WebArgs, info: &PreparedInfo, tail_url: Option<&str>) -> String {
     let s = cli_style::Style::stderr();
     let port = info.local_addr.port();
     let local_base = format_local_url(info.local_addr);
@@ -341,6 +401,16 @@ fn print_startup_banner(args: &WebArgs, info: &PreparedInfo) -> String {
         let lan_base = format!("http://{lan_host}:{port}");
         share_url = format!("{lan_base}{pair_suffix}");
         eprintln!("  {} {}", s.dim("network:"), s.accent(&lan_base));
+    }
+
+    if let Some(url) = tail_url {
+        eprintln!("  {} {}", s.dim("tailscale:"), s.accent(url));
+        if args.tailscale_no_auth {
+            eprintln!("  {}", s.warn("Every device that can reach this tailnet port has owner access without Web login."));
+            share_url = url.to_owned();
+        } else {
+            share_url = format!("{url}{pair_suffix}");
+        }
     }
 
     if !info.trusted_proxies.is_empty() {
@@ -373,10 +443,12 @@ fn print_startup_banner(args: &WebArgs, info: &PreparedInfo) -> String {
         } else {
             "DISABLED on non-loopback (--unsafe-no-auth / --trust-client any) — ANY reachable client has full owner access"
         };
-        eprintln!("  {} {}", s.dim("auth:"), s.warn(auth_note));
+        eprintln!("  {} {}", s.dim("local auth:"), s.warn(auth_note));
     } else {
         if let Some(code) = &info.pair_code {
-            let pair_url = if info.local_addr.ip().is_loopback() {
+            let pair_url = if args.tailscale_no_auth
+                || (tail_url.is_none() && info.local_addr.ip().is_loopback())
+            {
                 format!("{local_base}/?pair={code}")
             } else {
                 share_url.clone()
@@ -408,7 +480,7 @@ fn print_startup_banner(args: &WebArgs, info: &PreparedInfo) -> String {
     }
 
     if !args.no_qr
-        && !info.local_addr.ip().is_loopback()
+        && (tail_url.is_some() || !info.local_addr.ip().is_loopback())
         && !info.no_auth
         && let Some(qr) = auth::render_qr_terminal(&share_url)
     {
@@ -436,6 +508,67 @@ mod tests {
     struct Wrapper {
         #[command(flatten)]
         web: WebArgs,
+    }
+
+    #[tokio::test]
+    async fn tailscale_auth_is_scoped_to_the_private_listener() {
+        use axum::{
+            body::{Body, to_bytes},
+            extract::ConnectInfo,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let (auth, _, _) = auth::AuthManager::new(auth::AuthConfig {
+            port: 3847,
+            token: Some("owner".into()),
+            no_auth: false,
+            trusted_clients: vec![],
+            trusted_proxies: vec![],
+            allowed_origins: vec![],
+        });
+        let state = Arc::new(AppState {
+            auth: Arc::new(auth),
+            upstream: Arc::new(Upstream::new(RpcTarget::Remote {
+                host: "unused".into(),
+            })),
+            allow_daemon_stop: false,
+            default_workspace: None,
+            remote_host: None,
+            local_url: "http://127.0.0.1:3847".into(),
+            local_ports: Arc::new(ports::LocalPortForwards::new()),
+            shutdown: tokio::sync::watch::channel(false).1,
+        });
+        let peer = ConnectInfo("100.64.0.2:1234".parse::<SocketAddr>().unwrap());
+        let private = tailnet_router(state.clone(), 3847, true);
+        let protected = tailnet_router(state.clone(), 3847, false);
+        for (app, token, expected) in [
+            (private.clone(), "", true),
+            (build_router(state), "", false),
+            (protected.clone(), "", false),
+            (protected, "Bearer owner", true),
+        ] {
+            let req = Request::get("/api/auth/status")
+                .extension(peer)
+                .header("authorization", token)
+                .body(Body::empty())
+                .unwrap();
+            let res = app.oneshot(req).await.unwrap();
+            let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
+            let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status["authenticated"], expected);
+        }
+        let foreign = Request::post("/api/auth/login")
+            .extension(peer)
+            .header("host", "100.64.0.1:3847")
+            .header("origin", "https://foreign.example")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"token":"owner"}"#))
+            .unwrap();
+        assert_eq!(
+            private.oneshot(foreign).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[test]

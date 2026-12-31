@@ -29,6 +29,7 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `PRAXIS_WEB_TOKEN` | 对应 `--token`，指定 Web 访问令牌/密码；启用认证且未提供令牌时自动生成口令。直连登录码在 30 分钟内可重复使用，见[配对说明](relay.md#直连登录与-relay-配对怎么选) |
 | `PRAXIS_WEB_NO_AUTH` | 设为真值（等效 `--no-auth`）时关闭鉴权，仅允许绑定回环地址（`127.0.0.1` / `::1`） |
 | `PRAXIS_WEB_UNSAFE_NO_AUTH` | 设为真值（等效 `--unsafe-no-auth`）时在非回环地址上也关闭鉴权（不安全） |
+| `PRAXIS_WEB_TAILSCALE` | 设为 `1` 等同于 `--tailscale`，使用[内置客户端提供私网 Web](relay.md#用系统-tailscale-直接访问-praxis-web)。默认需要 Web 登录，私网免登录使用 `--tailscale-no-auth` |
 | `PRAXIS_WEB_CLOUDFLARE_TOKEN_FILE` | 启用[公网 Web 命名隧道](relay.md#直接发布-praxis-web-到-cloudflare)，值为隧道令牌文件路径 |
 | `PRAXIS_WEB_TRUST_PROXY` | 设为真值（等效 `--trust-proxy`）时信任任意反向代理传入的 `X-Forwarded-*` 请求头 |
 | `PRAXIS_WEB_TRUST_PROXIES` | 对应 `--trust-proxies`，以逗号分隔的可信代理 IP、CIDR 或主机名列表 |

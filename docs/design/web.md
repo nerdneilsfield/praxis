@@ -42,7 +42,9 @@
 
 | CLI 选项 | 对应环境变量 | 说明 |
 | --- | --- | --- |
-| `--bind <ADDR>` | — | 监听地址与端口，默认 `127.0.0.1:3847`（局域网/Tailscale 用 `0.0.0.0:3847`） |
+| `--bind <ADDR>` | — | 监听地址与端口，默认 `127.0.0.1:3847`，内置 Tailscale 复用实际端口 |
+| `--tailscale` | `PRAXIS_WEB_TAILSCALE=1` | 以独立设备身份[提供私网 Web](../relay.md#用系统-tailscale-直接访问-praxis-web)，`--ready-json` 增加 `tailscale_url` 和 `tailscale_no_auth` |
+| `--tailscale-no-auth` | — | 仅对内置 Tailscale 监听端口免登录，所有能访问它的设备都获得 Owner 权限 |
 | `--token <TOKEN>` | `PRAXIS_WEB_TOKEN` | 访问口令；省略且未关闭认证时自动生成随机高熵口令 |
 | `--no-auth` | `PRAXIS_WEB_NO_AUTH=1` | 关闭认证，仅允许绑定回环地址（`127.0.0.1` / `::1`） |
 | `--unsafe-no-auth` | `PRAXIS_WEB_UNSAFE_NO_AUTH=1` | 主动放弃认证，允许在非回环地址免登录访问（不安全，仅用于完全受控内网） |

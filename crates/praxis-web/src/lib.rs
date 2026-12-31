@@ -103,7 +103,7 @@ pub struct GatewayOptions {
 pub async fn open(
     options: GatewayOptions,
     upstream: Arc<dyn DaemonLink>,
-) -> Result<(TcpListener, Router, PreparedInfo)> {
+) -> Result<(TcpListener, Arc<AppState>, PreparedInfo)> {
     let listener = match TcpListener::bind(options.bind).await {
         Ok(listener) => listener,
         Err(err)
@@ -155,8 +155,8 @@ pub async fn open(
         local_ports: Arc::new(ports::LocalPortForwards::new()),
         shutdown: shutdown_rx,
     });
-    let router = build_router(state);
     let info = PreparedInfo {
+        state_dir: options.state_dir,
         local_addr,
         generated_token,
         pair_code,
@@ -166,10 +166,11 @@ pub async fn open(
         remote_host: options.remote_host,
         shutdown_tx,
     };
-    Ok((listener, router, info))
+    Ok((listener, state, info))
 }
 
 pub struct PreparedInfo {
+    pub state_dir: Option<PathBuf>,
     pub local_addr: SocketAddr,
     pub generated_token: Option<String>,
     pub pair_code: Option<String>,

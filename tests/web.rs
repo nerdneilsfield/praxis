@@ -59,6 +59,8 @@ fn spawn_daemon(state: &Path, config: &Path) -> Result<DaemonGuard> {
 fn default_web_args(bind: SocketAddr) -> WebArgs {
     WebArgs {
         bind,
+        tailscale: false,
+        tailscale_no_auth: false,
         cloudflare: false,
         cloudflare_token_file: None,
         token: None,
@@ -120,8 +122,9 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
         state_dir: state.clone(),
         config: Some(config_path.clone()),
     };
-    let (listener, router, info) =
+    let (listener, app, info) =
         web_ui::prepare(&args, target, Some(workspace.display().to_string())).await?;
+    let router = web_ui::build_router(app);
     let addr = info.local_addr;
     let pair_code = info.pair_code.expect("pair code generated");
 
@@ -743,8 +746,9 @@ async fn web_gateway_streams_session_file_uploads_to_temp_dir() -> Result<()> {
         state_dir: state.clone(),
         config: Some(config_path.clone()),
     };
-    let (listener, router, info) =
+    let (listener, app, info) =
         web_ui::prepare(&args, target, Some(workspace.display().to_string())).await?;
+    let router = web_ui::build_router(app);
     let addr = info.local_addr;
     let server_task = tokio::spawn(async move {
         let _ = axum::serve(
@@ -903,8 +907,9 @@ async fn web_gateway_local_tcp_port_forward_lifecycle() -> Result<()> {
         state_dir: state.clone(),
         config: Some(config_path.clone()),
     };
-    let (listener, router, info) =
+    let (listener, app, info) =
         web_ui::prepare(&args, target, Some(workspace.display().to_string())).await?;
+    let router = web_ui::build_router(app);
     let addr = info.local_addr;
     let server_task = tokio::spawn(async move {
         let _ = axum::serve(

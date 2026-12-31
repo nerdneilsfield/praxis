@@ -15,6 +15,28 @@
 
 **保护登录链接和二维码。** 直连链接在有效期内可再次换取 Cookie。不要把终端截图、二维码或带有 `pair` 参数的 URL 发到公共频道。若另一台设备扫到的是回环地址，它只会访问自己。请使用该设备能访问的可信网关地址，或按下文配置 Relay。
 
+## 用系统 Tailscale 直接访问 Praxis Web
+
+访问电脑已经登录 Tailscale 时，只需打开浏览器。提供工作台的电脑用 Praxis 内置客户端独立加入同一个 Tailnet。无需在该电脑安装系统 Tailscale，也无需运行 Relay、端口映射或公网隧道。
+
+在提供工作台的电脑上任选一条命令。
+
+```sh
+# 自动生成 Web Token，或读取已有的 PRAXIS_WEB_TOKEN
+praxis web --tailscale
+
+# 仅在 Tailscale 入口免登录
+praxis web --tailscale --tailscale-no-auth
+```
+
+首次启动时打开终端给出的 Tailscale 授权链接，选择访问电脑所在的 Tailnet。看到 `tailscale` 一行后，在访问电脑打开它显示的地址，例如 `http://100.80.12.34:3847`。使用认证模式时输入 Web Token，或使用终端给出的 30 分钟配对链接。要固定密码，可设置 `PRAXIS_WEB_TOKEN` 或传入 `--token`。Tailscale 的 `TS_AUTH_KEY` 仅用于设备入网。
+
+**启用 `--tailscale-no-auth` 后，任何能连接该私网端口的设备都拥有工作台 Owner 权限。** 仅在允许这些设备访问工作区和终端时使用。该选项不改变本机、局域网或 Cloudflare 入口的登录要求。`--no-auth` 是本机回环设置，无法单独开启私网免登录。
+
+- 本机仍默认监听 `127.0.0.1:3847`，私网在独立的 Tailscale 地址使用相同端口。可用 `--bind 127.0.0.1:8080` 更换端口，无需绑定到所有网卡。
+- 设备密钥保存在 `<state_dir>/web/tailscale.json`，下次启动复用。它与系统客户端和 Relay 站点的身份相互独立。可用 `TS_HOSTNAME` 指定设备名。停止 `praxis web` 即关闭这个入口。
+- 如无法访问，请先核对终端上的私网地址、端口和 Tailnet 对该设备的访问权限。地址使用 HTTP，跨设备流量由 Tailscale 隧道加密。浏览器对安全上下文有要求的功能可能受限。
+
 ## 直接发布 Praxis Web 到 Cloudflare
 
 访问者只需浏览器。主机运行 `praxis web`，无需 Relay 服务、Relay 连接器或单独安装 `cloudflared`。只有显式启用隧道时才会对公网开放。

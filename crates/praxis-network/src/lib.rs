@@ -80,6 +80,13 @@ pub fn identity(state: &Path, site: &str) -> PathBuf {
 }
 
 impl Tailnet {
+    pub fn from_env() -> Self {
+        Self {
+            hostname: std::env::var("TS_HOSTNAME").ok(),
+            control_url: std::env::var("TS_CONTROL_URL").ok(),
+        }
+    }
+
     pub async fn join(&self, keys: &Path, login: bool) -> Result<Network> {
         if !login && !keys.try_exists()? && std::env::var_os("TS_AUTH_KEY").is_none() {
             return Err("Tailscale login required: run tailscale login for this profile".into());
@@ -240,10 +247,7 @@ impl Link {
             return Network::wireguard(path).await.map(Some);
         }
         if self.tailscale {
-            let node = Tailnet {
-                hostname: std::env::var("TS_HOSTNAME").ok(),
-                control_url: std::env::var("TS_CONTROL_URL").ok(),
-            };
+            let node = Tailnet::from_env();
             return node.join(keys, false).await.map(Some);
         }
         Ok(None)
