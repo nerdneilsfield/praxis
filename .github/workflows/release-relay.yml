@@ -4,6 +4,11 @@ on:
   push:
     tags: ["relay-v*"]
   workflow_dispatch:
+    inputs:
+      repair_tag:
+        description: 'Rebuild a failed stable release from its original relay-vX.Y.Z tag using the current Docker ignore file and publish latest'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -14,3 +19,4 @@ jobs:
     uses: ./.github/workflows/publish-image.yml
     with:
       component: relay
+      repair_tag: ${{ inputs.repair_tag }}

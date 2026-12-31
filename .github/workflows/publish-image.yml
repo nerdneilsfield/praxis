@@ -6,6 +6,9 @@ on:
       component:
         required: true
         type: string
+      repair_tag:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -13,6 +16,8 @@ permissions:
 
 jobs:
   build:
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
     strategy:
       matrix:
         arch: ${{ fromJSON(inputs.component == 'relay' && '["amd64","arm64"]' || '["multi"]') }}
@@ -21,6 +26,19 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Select source revision
+        id: source
+        env:
+          REPAIR_TAG: ${{ inputs.repair_tag }}
+        run: |
+          if [[ -n "$REPAIR_TAG" ]]; then
+            [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/master && "$REPAIR_TAG" =~ ^relay-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+            cp relay/Dockerfile.dockerignore "$RUNNER_TEMP/relay.dockerignore"
+            git fetch --depth=1 origin "refs/tags/$REPAIR_TAG"
+            git checkout --detach FETCH_HEAD
+            cp "$RUNNER_TEMP/relay.dockerignore" relay/Dockerfile.dockerignore
+          fi
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Set image name
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/praxis-${{ inputs.component }}" >> "$GITHUB_ENV"
       - uses: docker/setup-qemu-action@v4
@@ -42,7 +60,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ inputs.component }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ steps.source.outputs.revision }}
       - name: Record immutable image reference
         run: echo "$IMAGE@${{ steps.image.outputs.digest }}" > "image-${{ matrix.arch }}.txt"
       - uses: actions/upload-artifact@v7
@@ -59,10 +77,14 @@ jobs:
         id: image
         env:
           COMPONENT: ${{ inputs.component }}
+          REVISION: ${{ needs.build.outputs.revision }}
+          REPAIR_TAG: ${{ inputs.repair_tag }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/praxis-$COMPONENT"
-          tags="$image:sha-$GITHUB_SHA"
-          if [[ $GITHUB_REF_TYPE == tag ]]; then
+          tags="$image:sha-$REVISION"
+          if [[ -n "$REPAIR_TAG" ]]; then
+            tags="$tags,$image:${REPAIR_TAG#relay-v},$image:latest"
+          elif [[ $GITHUB_REF_TYPE == tag ]]; then
             if [[ ! $GITHUB_REF_NAME =~ ^${COMPONENT}-v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
               echo "Expected $COMPONENT-vX.Y.Z with an optional prerelease suffix" >&2
               exit 1
